@@ -182,17 +182,21 @@ def clean(text):
 
 
 def xml_unescape(text):
-    """Only XML's own entities, so a query string such as ?a=1&copy=2 in a link stays as it is."""
-    def char(m, base):
-        try:
-            return chr(int(m[1], base))
-        except (ValueError, OverflowError):
+    """Only XML's own entities, in one pass, so a query string such as ?a=1&copy=2 in a link stays as it
+    is and &#38;amp; becomes &amp;, not &."""
+    named = {"lt": "<", "gt": ">", "quot": '"', "apos": "'", "amp": "&"}
+
+    def one(m):
+        if m[3]:
+            return named[m[3]]
+        digits, base = (m[1], 16) if m[1] else (m[2], 10)
+        if len(digits) > 7:
             return m[0]
-    text = re.sub(r"&#x([0-9A-Fa-f]+);", lambda m: char(m, 16), text)
-    text = re.sub(r"&#(\d+);", lambda m: char(m, 10), text)
-    for entity, char in (("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&apos;", "'"), ("&amp;", "&")):
-        text = text.replace(entity, char)
-    return text
+        code = int(digits, base)
+        if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+            return m[0]
+        return chr(code)
+    return re.sub(r"&(?:#x([0-9A-Fa-f]+)|#(\d+)|(lt|gt|quot|apos|amp));", one, text)
 
 
 def feed_items(body):
@@ -211,19 +215,22 @@ def feed_items(body):
         for child in element:
             name = local(child.tag)
             if name == "link":
-                href = child.get("href")
-                if href and child.get("rel", "alternate") == "alternate":
+                href = (child.get("href") or "").strip()
+                if href and (child.get("rel") or "alternate").lower() == "alternate":
                     link = link or href
                 elif child.text and child.text.strip():
                     link = link or child.text.strip()
             else:
-                fields.setdefault(name, "".join(child.itertext()))
-        raw_updated = (fields.get("updated") or "").strip()
-        updated = parse_date(raw_updated) or (UNREADABLE if raw_updated else None)
-        date = first_date(fields.get("pubDate"), fields.get("published"), fields.get("date")) \
+                fields.setdefault(name, []).append("".join(child.itertext()).strip())
+
+        def values(*names):
+            return [v for name in names for v in fields.get(name, []) if v]
+        raw_updated = values("updated")
+        updated = first_date(*raw_updated) or (UNREADABLE if raw_updated else None)
+        date = first_date(*values("pubDate", "published", "date")) \
             or (updated if updated != UNREADABLE else None)
         # The parser has already decoded the XML, so the title is kept as written, "<thinking>" and all.
-        title = " ".join(html.unescape(fields.get("title", "")).split())
+        title = " ".join(html.unescape((values("title") or [""])[0]).split())
         items.append((date, updated, title, link.strip()))
     if local(root.tag) not in ("rss", "feed", "RDF"):
         raise ValueError(f"not a feed (its root is <{local(root.tag)}>)")
@@ -238,21 +245,18 @@ def feed_items_lenient(body):
         raise ValueError("not a feed (no <item> or <entry>; an HTML page?)")
     items = []
     for _, block in blocks:
-        def field(*names):
-            for name in names:
-                m = re.search(rf"<{name}\b[^/>]*>(.*?)</{name}>", block, flags=re.S | re.I)
-                if m and m[1].strip():
-                    return m[1]
-            return ""
-
         def fields(*names):
+            # An opening tag that isn't self-closing ("/" may sit inside its attributes).
             return [m[1] for name in names
-                    for m in re.finditer(rf"<{name}\b[^/>]*>(.*?)</{name}>", block, flags=re.S | re.I)]
+                    for m in re.finditer(rf"<{name}\b[^>]*?(?<!/)>(.*?)</{name}>", block, flags=re.S | re.I)]
+
+        def field(*names):
+            return next((v for v in fields(*names) if v.strip()), "")
         link = ""
         for tag in re.findall(r"<link\b[^>]*>", block, flags=re.I):
             href = re.search(r"""\bhref\s*=\s*(["'])(.*?)\1""", tag, flags=re.I)
             rel = re.search(r"""\brel\s*=\s*(["'])(.*?)\1""", tag, flags=re.I)
-            if href and (not rel or rel[2].lower() == "alternate"):
+            if href and href[2].strip() and (not rel or rel[2].lower() == "alternate"):
                 link = href[2]
                 break
         if not link:
@@ -297,19 +301,22 @@ def report_feed(row, since, body):
     unreadable = [i for i in items if i[1] == UNREADABLE]
     revised = sorted((i for i in dated if i[0] < since and i[1] and i[1] != UNREADABLE and i[1] >= since),
                      key=lambda i: i[1], reverse=True)
-    lines = [f"== {row['name']} (feed {row['url']}): {len(recent)} since {since_asked} (from {since}, for time zones)"
-             + (f", {len(revised)} older revised since" if revised else "")]
-    for date, _, title, link in recent:
-        lines.append(f"{date}  {title or '(no title)'}  {link}")
     trouble = False
+    rebuild = None
     if len(revised) >= REBUILD_MIN_PAGES:
         day, count = max(((d, sum(1 for i in revised if i[1] == d)) for d in {i[1] for i in revised}),
                          key=lambda x: x[1])
         if count / len(revised) >= REBUILD_SHARE:
-            lines.append(f"   ! {count} older posts were all updated on {day}, likely a feed rebuild: "
-                         f"revisions can't be told apart here; read {index} for revised posts")
+            rebuild = (f"   ! {count} of {len(revised)} older posts were updated on {day}, likely a feed rebuild: "
+                       f"those revisions can't be told apart here; read {index} for revised posts")
             revised = [i for i in revised if i[1] != day]
             trouble = True
+    lines = [f"== {row['name']} (feed {row['url']}): {len(recent)} since {since_asked} (from {since}, for time zones)"
+             + (f", {len(revised)} older revised since" if revised else "")]
+    for date, _, title, link in recent:
+        lines.append(f"{date}  {title or '(no title)'}  {link}")
+    if rebuild:
+        lines.append(rebuild)
     for date, updated, title, link in revised:
         lines.append(f"{updated}  revised (first out {date})  {title or '(no title)'}  {link}")
     if lenient:
