@@ -773,7 +773,7 @@ Measuring pairwise Pearson correlation ($r$) across the known-defect score vecto
 
 In one Standard gate on a visible UI change, each of three rounds' reviewers named states the captures didn't show (seven in all: other places the view appears, other appearances and modes, and native size). Each round meant another capture session and, after round 1, a separate visual look: about 45 minutes in all. Nothing defined "every required state", so reviewers found the missing ones one round at a time.
 
-→ *review-gate 8.12.0 (owner, 2026-11-29, `L-RC79`): before round 1 the author lists the states the diff draws in, captures each or leaves one uncaptured only where the diff draws it as a captured state, and keeps the list current; that list is what "every required state" means, and a reviewer reports a gap only for a false `rendered is enough` claim, a state the list leaves out or misstates, an uncaptured state whose reason doesn't hold, or a listed state whose capture is missing or unrepresentative.*
+→ *review-gate 8.12.0 (owner, 2026-11-29, `L-RC79`): before round 1 the author lists the states the diff draws in, captures each or leaves one uncaptured only where the diff draws it as a captured state, and keeps the list current for each head; that list is what "every required state" means, and a reviewer reports a gap only for a false `rendered is enough` claim, a state the list leaves out or misstates, a state left uncaptured for any other reason, or a listed state whose capture is missing or unrepresentative.*
 
 ## Left out
 
