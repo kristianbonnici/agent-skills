@@ -2,7 +2,7 @@
 name: skill-evidence
 description: Keep the evidence behind agent skills current, with the owner deciding every change. Search for new top-tier, recent work that bears on each skill's rules, recheck the sources its evidence file already cites (revised, published, contradicted, dated or gone), prepare the evidence edits on a branch for the owner to merge, and turn findings that undercut a rule into skill-evolution proposals. Never changes a skill or pushes. Use on its schedule, and when the user asks to check, update or refresh a skill's evidence or sources, or whether its evidence still holds.
 metadata:
-  version: 1.2.0
+  version: 1.3.0
 ---
 
 # Skill Evidence
