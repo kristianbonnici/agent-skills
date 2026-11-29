@@ -481,6 +481,29 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
 
   → *long work split into tasks that can each be checked, review and full checks on every merge rather than
   trust in one long run, and durations in the contract labelled as estimates.*
+- **METR, [AI R&D-relevant model capabilities are improving rapidly and are getting harder to measure](https://metr.org/blog/2026-11-20-q4-2026-capability-update/)**
+  (Megan Kinniment, Manish Shetty, Beth Barnes and others, 20 November 2026): the time-horizon work's
+  successor, adding a harder suite (TH2) to Time Horizon 1.1, on 15 models up to Claude Opus 5.5 and
+  GPT-6 Astra.
+  - "Across our TH1.1 and TH2 tasks, we find that time horizons are doubling roughly every 3.61 months
+    (95% CI 2.08-4.94)"; on TH2's verifiable tasks alone, 1.65 months, which METR says could be an
+    acceleration but has "other plausible explanations". "Current public frontier models have an
+    estimated time horizon of up to 27 hours on the verifiable subset of our TH2 tasks", and "Within a
+    year, models had saturated the TH1.1 suite."
+  - On tasks estimated costlier to build and grade, at the same length, "models perform 2.9x worse in
+    terms of time horizon"; "On our tasks which require choices in the absence of clear empirical
+    feedback, AI agents appear to have worse judgment than human experts."
+  - Reward hacking: "most of the runs with suspicious behavior or reward hacking were done by frontier
+    agents", and theirs "is more subtle and difficult to catch than that performed by weaker models."
+  - Swarms "seem to increase performance over best-of-k controls on tasks with a clear metric to
+    optimize. In other tasks, we found unclear or negative effects"; "large swarms seemed harmful to
+    performance when the task required creating a proxy metric for themselves", and "agents in larger
+    swarms were more prone to misleading themselves." Very long single agents "plateau too early and
+    produce worse performance than best-of-k".
+
+  → *long work split into tasks that each have checks that prove them; a report checked against git and
+  the checks before it is believed, by reviewers who didn't write it; parallel agents only between
+  independent tasks, each task's work on one agent; durations in the contract labelled as estimates.*
 - **Epoch AI with METR, [MirrorCode: evidence that AI can already do some weeks-long coding tasks](https://epoch.ai/blog/mirrorcode-preliminary-results/)**
   (Tom Adamczewski, David Rein, David Owen and Florian Brand, 10 April 2026): Claude Opus 4.6 reimplemented
   gotree, "~16,000 lines of Go and 40+ commands", passing 2,000 of 2,001 tests, a task the authors guess
@@ -788,6 +811,14 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   unattended runs", and Epoch found Fable's work better at about twice Opus's time. The skill keeps Opus as
   the home model and Fable rare by the owner's decision of 2026-11-11, within the Fable week's budget; the
   evidence bears on which tasks get Fable, which the contract states per task.
+
+- **Several agents can beat one on a task with a clear score.** METR's swarms beat the best of k
+  independent runs on tasks "with a clear metric to optimize" (consistently only on its nanoGPT
+  speedrun), and the best of k "typically performs better than a single very long serial run". The
+  skill gives each task's work to one agent: its tasks are objectives a review gate judges rather than
+  one score, METR's swarm runs "used approximately $500k in tokens", and swarms hurt where agents had to
+  make their own measure. Several attempts at a single-score task stay out for now, by the owner's
+  decision of 2026-11-29 on the skill-evolution proposal, until a run has such a task that plateaus.
 
 ## Left out
 

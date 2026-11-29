@@ -113,6 +113,21 @@ map. `acp-mcp-call`, which the same task had used before, reaches every T3 tool 
   pass first, and a review that doesn't converge doesn't merge. Its backbones are a generation or more behind
   the reviewers here, and each judged one labeled defect per instance. → *checking every claim either way,
   and running the gate only once the change's checks pass.*
+- **METR, [AI R&D-relevant model capabilities are improving rapidly and are getting harder to measure](https://metr.org/blog/2026-11-20-q4-2026-capability-update/)**
+  (Megan Kinniment, Manish Shetty, Beth Barnes and others, 20 November 2026):
+  - Models scored evaluation tasks other models had made, against METR's own ratings. "Frontier models
+    show high agreement with our own ratings when the task is made by a weaker model than themselves, but
+    give inappropriately high scores when the task is made by a stronger, or similarly strong, model."
+    Opus 5.5, the judge closest to METR's human scorer, "scores Astra's tasks on average about 0.2 (out
+    of 1) more highly than our human."
+  - METR's reading: as judges, models "systematically overestimate the quality of their own solutions,
+    and those of stronger models."
+
+  It measured scoring a whole task's quality, not finding defects in a diff, which the gate's replay
+  benchmark measures for its reviewers directly. It is a reason to weigh a weaker model's clean report on
+  a stronger model's change less, the report Light's free reviewers give on Opus and Fable changes. →
+  *a reviewer of another family by default, and a review never taken as proof: the change's checks pass
+  first and every finding is checked either way.*
 - **David Ondrej's [public skills](https://github.com/davidondrej/skills)** (`gpt-review`,
   `total-review`, read 2026-10-30): reviews run by hand, one skill per reviewer model.
   - Each reviewer gets the same neutral brief, which never hints at suspected bugs or mentions the
