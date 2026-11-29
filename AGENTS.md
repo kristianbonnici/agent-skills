@@ -62,6 +62,7 @@ Before saying a skill is installed, run:
 ./tests/skill-versions-test         # every skill's version and its changelog agree
 ./tests/skill-evolution-test        # skill-evolution's lessons script: two computers sharing the private lessons, one file per entry
 ./tests/evidence-test               # every evidence file has skill-evidence's "Last checked" line and "Left out" section
+./tests/evidence-watch-test         # skill-evidence's watch script on made-up feeds and sitemaps: posts since a date, a broken or truncated feed, a sitemap filtered or rebuilt in a day, an unreadable publisher, and its table checks
 ./tests/disk-cleanup-test           # disk-cleanup's scan script in a made-up home folder, and scripts/decisions: per-computer decisions, the migration and its refusals, two writers at once, CRLF kept
 ./tests/reviewer-benchmark-test     # reviewer-benchmark's bench script with a made-up set: the copy holds the change and nothing after it, a review is saved, skipped or stopped at its time, scoring is blind, and the totals add up
 ./tests/computer-use-benchmark-test # computer-use-benchmark's bench script, tui wrapper and Harbor Desk compile/selftest: relative CODEX_HOME, recovered Codex rate limits, out-of-workspace agy staging, Cua Driver manifest scope/SHA-256 verification, recording and totals

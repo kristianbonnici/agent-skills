@@ -2,7 +2,7 @@
 name: skill-evidence
 description: Keep the evidence behind agent skills current, with the owner deciding every change. Search for new top-tier, recent work that bears on each skill's rules, recheck the sources its evidence file already cites (revised, published, contradicted, dated or gone), prepare the evidence edits on a branch for the owner to merge, and turn findings that undercut a rule into skill-evolution proposals. Never changes a skill or pushes. Use on its schedule, and when the user asks to check, update or refresh a skill's evidence or sources, or whether its evidence still holds.
 metadata:
-  version: 1.1.1
+  version: 1.2.0
 ---
 
 # Skill Evidence
@@ -26,12 +26,16 @@ Read the evidence file whole, and the skill it explains (`skills/<skill>/SKILL.m
 
 ## 3. Search for new work
 
-For each file, look for work published or substantially revised since its new-work date. Search by the rules, not by the cited titles: what would support, contradict or refine each one. Use web search at its most thorough setting for recent work, and open every candidate yourself and read it in full, not its abstract: [references/reading.md](references/reading.md) says how, for papers, for pages that refuse automated reading, and for indexes without dates. Where to look:
+For each file, look for work published or substantially revised since its new-work date.
+
+**First, the watched publishers.** Run this skill's `scripts/watch <date>` with the oldest new-work date among the files you check. It lists every post since then from the publishers in [references/watch.md](references/watch.md), with its date and link, and names each publisher it couldn't read or whose dates it can't use, with the index page to read by hand instead. Screen every post it lists, and every post on those index pages since the date, against each file you check, and weigh each that could bear on one of its rules as below. A search that didn't surface a watched post is no reason to skip it.
+
+Then search by the rules, not by the cited titles: what would support, contradict or refine each one. Use web search at its most thorough setting for recent work, and open every candidate yourself and read it in full, not its abstract: [references/reading.md](references/reading.md) says how, for papers, for pages that refuse automated reading, and for indexes without dates. Where to look:
 
 - the engineering and research posts of the AI labs and the makers of coding agents;
 - arXiv (cs.SE, cs.AI, cs.CL, cs.MA) and the accepted papers of the main venues;
 - evaluation organizations such as METR and Epoch AI;
-- forward from each cited source: its newer versions, its authors' follow-ups, and published responses to it.
+- forward from each cited source: its newer versions, its authors' follow-ups, the publishing organization's newer reports on the same measure, and published responses to it.
 
 Keep a candidate only if it passes the bar in [references/bar.md](references/bar.md). Skip what the file already cites or lists under "Left out", unless it changed since (a new version, a venue, a withdrawal), except a "Left out" line marked "(not yet read: <why>)": weigh that one first, whatever its date or the rest of this section says, and replace the line with your decision, or, if you still can't read it, keep the mark with today's reason. A candidate you couldn't read in full this run gets such a line, not a judgment from its abstract.
 
@@ -68,6 +72,7 @@ Short and plain, in the thread or your reply:
 - **Per file checked:** what changed (sources added, updated, marked dated or gone, left out), or "nothing new".
 - **The branch:** its name and worktree, and how to take it: `git merge --ff-only evidence/<date>` in the repository's checkout of `main`; if that refuses because `main` moved since, `git rebase main` in the branch's worktree first. To drop an item, the owner says which, and it moves to "Left out", now or on the next run, as "owner declined", with their reason only in public terms (a private reason stays out of this public repository).
 - **Proposals:** in skill-evolution's form, with the IDs `lessons add` printed, and anything `lessons` printed as dropped, moved or not pushed, word for word.
+- **Watched publishers:** how many posts of each you screened, and each the script couldn't read or date, with how you read it instead.
 - **What you couldn't check,** and why.
 
 Call for the owner's attention (the host's notification, or one spoken sentence) only when there is a proposal or a new or changed entry, never for dates alone. A quiet run ends with its one line.

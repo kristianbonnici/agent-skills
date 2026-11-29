@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""List every post the watched publishers put out since a date, so an evidence run screens them all
+instead of trusting web search to surface them.
+
+  watch YYYY-MM-DD [--table FILE]   posts dated on or after that day, per publisher
+  watch --check [--table FILE]      check the table only, without reading any feed
+
+The table is references/watch.md (the rows of its Markdown table); SKILL.md section 3 says how to
+use the output. Exit codes: 0 every publisher read; 2 at least one couldn't be read, or gave dates the
+run can't rely on (each named in the output, the rest still listed); 64 a mistake in the command or
+the table.
+"""
+
+import datetime as dt
+import email.utils
+import html
+import os
+import re
+import sys
+import urllib.request
+import xml.etree.ElementTree as ET
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+DEFAULT_TABLE = os.path.join(HERE, "..", "references", "watch.md")
+KINDS = ("feed", "sitemap")
+USER_AGENT = "Mozilla/5.0 (compatible; skill-evidence-watch)"
+TIMEOUT = 30
+# A sitemap whose dated pages mostly share one day was probably rebuilt that day: its dates say
+# nothing about when posts appeared.
+REBUILD_MIN_PAGES = 10
+REBUILD_SHARE = 0.8
+
+
+class TableError(Exception):
+    pass
+
+
+def usage(message):
+    print(f"watch: {message}", file=sys.stderr)
+    print("usage: watch YYYY-MM-DD [--table FILE] | watch --check [--table FILE]", file=sys.stderr)
+    sys.exit(64)
+
+
+def read_table(path):
+    """The rows of the Markdown table: publisher, kind, url, path filter, index."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        raise TableError(f"can't read the table {path}: {e.strerror}")
+    rows = []
+    header_seen = False
+    for number, line in enumerate(lines, 1):
+        if not line.startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if not header_seen:
+            if [c.lower() for c in cells] != ["publisher", "kind", "url", "filter", "index"]:
+                raise TableError(f"{path}:{number}: the table's header must be | Publisher | Kind | URL | Filter | Index |")
+            header_seen = True
+            continue
+        if all(set(c) <= set("-: ") for c in cells):
+            continue
+        if len(cells) != 5:
+            raise TableError(f"{path}:{number}: a row needs 5 cells, found {len(cells)}")
+        name, kind, url, path_filter, index = (c.strip("`") for c in cells)
+        if not name:
+            raise TableError(f"{path}:{number}: no publisher")
+        if kind not in KINDS:
+            raise TableError(f"{path}:{number}: kind {kind!r} is not one of {', '.join(KINDS)}")
+        if not re.match(r"^(https|file)://", url):
+            raise TableError(f"{path}:{number}: url {url!r} must start with https://")
+        if kind == "feed" and path_filter not in ("", "-"):
+            raise TableError(f"{path}:{number}: a feed takes no filter")
+        if kind == "sitemap" and (not index or index == "-"):
+            raise TableError(f"{path}:{number}: a sitemap needs an index page to read when its dates can't be used")
+        rows.append({
+            "name": name,
+            "kind": kind,
+            "url": url,
+            "filter": "" if path_filter == "-" else path_filter,
+            "index": "" if index == "-" else index,
+        })
+    if not header_seen:
+        raise TableError(f"{path}: no table")
+    if not rows:
+        raise TableError(f"{path}: the table has no rows")
+    return rows
+
+
+def fetch(url):
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        return response.read()
+
+
+def local(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def parse_date(text):
+    """The calendar day as the publisher wrote it, in its own time zone."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", text)
+    if m:
+        try:
+            return dt.date(int(m[1]), int(m[2]), int(m[3]))
+        except ValueError:
+            return None
+    try:
+        return email.utils.parsedate_to_datetime(text).date()
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def clean(text):
+    text = re.sub(r"^\s*<!\[CDATA\[(.*)\]\]>\s*$", r"\1", text or "", flags=re.S)
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", "", text)).split())
+
+
+def feed_items(body):
+    """(date, title, link) for each item of an RSS or Atom feed."""
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        return feed_items_lenient(body)
+    items = []
+    for element in root.iter():
+        if local(element.tag) not in ("item", "entry"):
+            continue
+        fields = {}
+        link = ""
+        for child in element:
+            name = local(child.tag)
+            if name == "link":
+                href = child.get("href")
+                if href and child.get("rel", "alternate") == "alternate":
+                    link = link or href
+                elif child.text and child.text.strip():
+                    link = link or child.text.strip()
+            else:
+                fields.setdefault(name, "".join(child.itertext()))
+        date = parse_date(fields.get("pubDate") or fields.get("published") or fields.get("date")
+                          or fields.get("updated"))
+        items.append((date, clean(fields.get("title", "")), link.strip()))
+    if not items and local(root.tag) not in ("rss", "feed", "RDF"):
+        raise ValueError(f"not a feed (its root is <{local(root.tag)}>)")
+    return items
+
+
+def feed_items_lenient(body):
+    """A feed that isn't well-formed XML (an unescaped & in a title, say), read item by item."""
+    text = body.decode("utf-8", errors="replace")
+    blocks = re.findall(r"<(item|entry)\b[^>]*>(.*?)</\1>", text, flags=re.S | re.I)
+    if not blocks:
+        raise ValueError("not a feed (no <item> or <entry>; an HTML page?)")
+    items = []
+    for _, block in blocks:
+        def field(*names):
+            for name in names:
+                m = re.search(rf"<{name}\b[^>]*>(.*?)</{name}>", block, flags=re.S | re.I)
+                if m:
+                    return m[1]
+            return ""
+        link = field("link").strip()
+        if not link:
+            m = re.search(r"<link\b[^>]*href=\"([^\"]+)\"", block, flags=re.I)
+            link = m[1] if m else ""
+        date = parse_date(clean(field("pubDate", "published", "dc:date", "updated")))
+        items.append((date, clean(field("title")), clean(link)))
+    return items
+
+
+def sitemap_pages(body, path_filter):
+    """(date, url) for each page of a sitemap whose address contains the filter."""
+    root = ET.fromstring(body)
+    if local(root.tag) == "sitemapindex":
+        raise ValueError("a sitemap index; the table must name one of its sitemaps")
+    if local(root.tag) != "urlset":
+        raise ValueError(f"not a sitemap (its root is <{local(root.tag)}>)")
+    pages = []
+    for element in root:
+        if local(element.tag) != "url":
+            continue
+        fields = {local(c.tag): (c.text or "").strip() for c in element}
+        loc = fields.get("loc", "")
+        if loc and path_filter in loc:
+            pages.append((parse_date(fields.get("lastmod")), loc))
+    return pages
+
+
+def report_feed(row, since, body):
+    items = feed_items(body)
+    dated = [i for i in items if i[0]]
+    undated = len(items) - len(dated)
+    recent = sorted((i for i in dated if i[0] >= since), key=lambda i: i[0], reverse=True)
+    lines = [f"== {row['name']} (feed {row['url']}): {len(recent)} since {since}"]
+    for date, title, link in recent:
+        lines.append(f"{date}  {title or '(no title)'}  {link}")
+    trouble = False
+    if dated and min(i[0] for i in dated) > since:
+        index = row["index"] or "the publisher's index"
+        lines.append(f"   ! the feed's oldest post is from {min(i[0] for i in dated)}, after {since}: "
+                     f"older posts may have fallen off it; read {index} for the days between")
+        trouble = True
+    if undated:
+        lines.append(f"   ! {undated} post(s) in the feed have no date it can read: check them by hand")
+        trouble = True
+    if not items:
+        lines.append("   ! the feed is empty")
+        trouble = True
+    return lines, trouble
+
+
+def report_sitemap(row, since, body):
+    pages = sitemap_pages(body, row["filter"])
+    where = f"sitemap {row['url']}" + (f", pages under {row['filter']}" if row["filter"] else "")
+    dated = [p for p in pages if p[0]]
+    undated = len(pages) - len(dated)
+    recent = sorted((p for p in dated if p[0] >= since), key=lambda p: p[0], reverse=True)
+    trouble = False
+    if not pages:
+        return [f"== {row['name']} ({where}): no pages match", f"   ! read {row['index']} by hand"], True
+    if len(recent) >= REBUILD_MIN_PAGES:
+        day, count = max(((d, sum(1 for p in recent if p[0] == d)) for d in {p[0] for p in recent}),
+                         key=lambda x: x[1])
+        if count / len(recent) >= REBUILD_SHARE:
+            return [f"== {row['name']} ({where}): {count} of {len(recent)} pages changed on {day}, "
+                    f"likely a site rebuild, so its dates can't be used",
+                    f"   ! read {row['index']} for posts since {since}"], True
+    lines = [f"== {row['name']} ({where}): {len(recent)} changed since {since} "
+             f"(a change date, not a publication date: check each page's own)"]
+    for date, loc in recent:
+        lines.append(f"{date}  changed  {loc}")
+    if undated:
+        lines.append(f"   ! {undated} page(s) have no date: read {row['index']} for posts since {since}")
+        trouble = True
+    return lines, trouble
+
+
+def main(argv):
+    table = DEFAULT_TABLE
+    args = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--table":
+            if i + 1 >= len(argv):
+                usage("--table needs a file")
+            table = argv[i + 1]
+            i += 2
+        elif argv[i] in ("-h", "--help"):
+            print(__doc__.strip())
+            return 0
+        else:
+            args.append(argv[i])
+            i += 1
+    if len(args) != 1:
+        usage("give one date, or --check")
+    try:
+        rows = read_table(table)
+    except TableError as e:
+        print(f"watch: {e}", file=sys.stderr)
+        return 64
+    if args[0] == "--check":
+        print(f"watch table: ok ({len(rows)} publishers)")
+        return 0
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", args[0]):
+        usage(f"{args[0]!r} is not a date (YYYY-MM-DD)")
+    try:
+        since = dt.date.fromisoformat(args[0])
+    except ValueError:
+        usage(f"{args[0]!r} is not a date")
+    status = 0
+    print(f"watch: posts since {since} from {len(rows)} publishers")
+    for row in rows:
+        try:
+            body = fetch(row["url"])
+            if row["kind"] == "feed":
+                lines, trouble = report_feed(row, since, body)
+            else:
+                lines, trouble = report_sitemap(row, since, body)
+        except Exception as e:  # one publisher's failure must not hide the others
+            reason = getattr(e, "reason", None) or e
+            lines = [f"== {row['name']}: couldn't read {row['url']}: {reason}"]
+            if row["index"]:
+                lines.append(f"   ! read {row['index']} by hand")
+            trouble = True
+        if trouble:
+            status = 2
+        print("\n".join(lines))
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

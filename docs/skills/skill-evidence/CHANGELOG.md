@@ -1,5 +1,9 @@
 # skill-evidence changelog
 
+## 1.2.0 (2026-11-29)
+
+- **Every run reads the watched publishers' feeds and screens every post since the file's date** (owner, 2026-11-29: METR's report of 20 November 2026, the successor to the Time Horizon 1.1 work the orchestrator's evidence cites, was neither cited nor left out by the run of 27 November; its title names none of the orchestrator's rules, so the rule-by-rule search missed it, while METR's own feed listed it with its date). The new `scripts/watch <date>` lists each post since that date, with its date and link, from the publishers in `references/watch.md`: METR, Epoch AI, OpenAI, Google DeepMind and GitHub's AI blog by their feeds, and Anthropic's research and engineering posts, the Claude developer blog, Cognition and Cursor by their sitemaps, whose change dates are only leads. It names a publisher it couldn't read, a feed whose oldest post is after the date (older ones may have fallen off it), undated posts, and a sitemap rebuilt in a day (most of its pages changed on one day), each with the index page to read by hand, and exits 2 so none goes unnoticed. The search forward from a cited source now covers the publishing organization's newer reports on the same measure, and the report says how many posts of each publisher were screened. `tests/evidence-watch-test` checks the script on made-up feeds and sitemaps.
+
 ## 1.1.1 (2026-11-21)
 
 - No longer says `skill-evolution` records at most three proposals at once: from `skill-evolution` 1.3.0 it proposes every change worth making, and how many it shows is its own rule.
