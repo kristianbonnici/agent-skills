@@ -145,7 +145,7 @@ map. `acp-mcp-call`, which the same task had used before, reaches every T3 tool 
     changes", and the team grades its reviewers by replaying past incidents against a one-sentence answer key.
 
   It argues against more than one reviewer, but gives no figures for that; on the gate's own replay set a
-  second reviewer of another family added blockers (Sol alone 19 of 27, Sol and Neon 24, above). →
+  second reviewer of another family added blockers (Sol alone 19 of 27, Sol and Neon 24, below). →
   *running the gate once the change is committed and its checks pass, levels set by what the diff touches,
   re-reviews that start from what earlier rounds raised, a stop after rounds that don't converge, and the
   replay benchmark.*
@@ -777,7 +777,7 @@ Weighed and not cited, so later checks don't weigh them again unless they change
   repairs and unrelated edits; a technique for checking findings from one small lab, where the gate's author
   checks each finding against the code.
 - **[CodeReviewBench: An Automated Benchmark for Evaluating the Software Factory](https://arxiv.org/abs/2611.26942)**
-  (Martian, Greptile, Augment; 20 November 2026): ranks 18 commercial review tools by whether developers act on
+  (Martian, Greptile, Augment and the University of Oxford; 20 November 2026): ranks 18 commercial review tools by whether developers act on
   their comments; it compares products, not models or any rule of the gate.
 - **[Thinking-in-Bets at Test Time Reduces Sycophantic Revisions in LLM Agents](https://arxiv.org/abs/2610.34654)**
   (26 October 2026): bears on how a reviewer answers a challenge to its finding, but has a single author.
