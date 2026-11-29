@@ -3,6 +3,7 @@
 ## 5.23.0 (2026-11-29)
 
 - **Align `references/routing.md` with `review-gate 8.10.0` (`L-P6CU`):** update the required `review-gate` floor to `8.10.0+`, defer free-reviewer ordering to `review-gate`, and note that Codex-short Claude-only Standard/Deep rounds lead with `opencode-go/kimi-k3.1-pro` (~7.7% of Go's 5-hour window and ~1.56% of Go's month per review, gated on a live Go headroom check under 85%) so runs where Codex may go short account for Go headroom alongside helpers and free-pool tasks.
+- **Review:** reviewed with `reviewer-benchmark 1.3.0` and `review-gate 8.10.0` in one Standard gate (3 rounds, blockers 2, 0, 0; Codex GPT-6.2 Sol and Claude Sonnet 5.5); nothing open in this skill.
 
 ## 5.22.0 (2026-11-29)
 
