@@ -125,7 +125,8 @@ map. `acp-mcp-call`, which the same task had used before, reaches every T3 tool 
 
   It measured scoring a whole task's quality, not finding defects in a diff, which the gate's replay
   benchmark measures for its reviewers directly. It is a reason to weigh a weaker model's clean report on
-  a stronger model's change less, the report Light's free reviewers give on Opus and Fable changes. →
+  a stronger model's change less, the report Light's Hydrogen, or its free reviewers when Hydrogen can't,
+  give on Opus and Fable changes. →
   *a reviewer of another family by default, and a review never taken as proof: the change's checks pass
   first and every finding is checked either way.*
 - **David Ondrej's [public skills](https://github.com/davidondrej/skills)** (`gpt-review`,

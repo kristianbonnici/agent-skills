@@ -2,7 +2,9 @@
 
 Every run reads these publishers' feeds with `scripts/watch`, and screens every post they put out since the oldest new-work date it checks, so a report that bears on a rule is never missed because a search didn't surface it. A feed lists posts with their publication dates. A sitemap lists pages with the date each last changed: a lead, checked against the page's own date. When the script can't read a publisher or use its dates, it names the index page to read by hand.
 
-Add a publisher when an evidence file cites its work twice or more, or the bar names it; check its feed or sitemap reads with `scripts/watch <date> --table <a copy with only its row>` before adding it, and run `scripts/watch --check` after.
+Add a publisher when an evidence file cites its work twice or more, or the bar names it; check its feed or sitemap reads with `scripts/watch <date> --table <a copy of this file whose table keeps its header and only the new row>` before adding it, and run `scripts/watch --check` after.
+
+Anthropic's engineering posts moved under `/research/` (its old `/engineering/` addresses redirect there), so one row covers both. Not watched: Anthropic's articles at `claude.com/resources/articles/`, whose sitemap gives no dates; a run that needs them reads that index by hand.
 
 | Publisher | Kind | URL | Filter | Index |
 |---|---|---|---|---|
