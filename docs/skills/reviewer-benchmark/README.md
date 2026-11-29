@@ -12,9 +12,10 @@ Version and history: [CHANGELOG.md](CHANGELOG.md). Why it works this way: [evide
 ```mermaid
 flowchart TD
   set[("The set, private:<br/>past changes, each with its answer key")] --> copies["bench setup<br/>a copy of each change:<br/>two commits, nothing after the review"]
-  copies --> run["bench run, one command per model<br/>the gate's brief, 15 or 30 minutes,<br/>read-only, no approval prompts"]
+  copies --> run["bench run, one command per model<br/>the gate's brief, 15 or 30 minutes,<br/>read-only, no approval prompts,<br/>kept to its copy where the host allows"]
   run -->|"out of time, or no report"| none(["Recorded: no report"])
   run --> blind["bench blind<br/>reports named by letter"]
+  blind -->|"repeats the key or a fix,<br/>or names a later commit"| void(["Recorded: voided, with why"])
   blind --> first["First pass, per change:<br/>each report against the key<br/>1, a half or 0 for each known defect"]
   first --> second["Second pass, the strongest model:<br/>every other blocker or follow-up<br/>against the code: real, minor or false"]
   second --> unblind["bench unblind<br/>scores saved under the models' names"]
@@ -28,7 +29,7 @@ flowchart TD
 
 | Column | What it counts |
 |---|---|
-| Reports | Reviews that came back with a report, of those tried. One that ran out of time counts as none. |
+| Reports | Reviews that came back with a report, of those tried. One that ran out of time, or was voided for using an answer, counts as none. |
 | Known found | Defects of the key the report described: 1 each, a half for the right code without the failing case. |
 | Blockers | The same, for the key's blockers alone. |
 | Alone | Known defects only that model found in full, among the models that tried every change. |

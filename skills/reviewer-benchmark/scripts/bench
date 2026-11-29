@@ -26,21 +26,29 @@ find another's report beside it.
 
 setup: for each change of the set, makes a repository of two commits: the tree before the change and the
 tree its first review round read, taken from the key's repository with git archive (a file that repository
-marks export-ignore isn't in the copy). A reviewer sees the change and nothing that came after it. It only
-reads the key's repository.
+marks export-ignore isn't in the copy). A reviewer sees the change and nothing that came after it, and
+nothing in the copy names the key's repository or its commits. It only reads the key's repository.
 
 run: has one model review each change it has no review of, one at a time, read-only, from the copy's
-folder, with the review gate's brief. A model with "paid" gets no time line in its brief. The report is
+folder, with the review gate's brief. A model with "paid" gets no time line in its brief. The reviewer's
+environment names neither the data folder nor the change's repository, and claude, opencode and agy are
+limited to reading the copy; codex and a command can still read the rest of the computer. The report is
 saved as it came, with how long it took, how it ended and an id of its own. A review that passes its
 minutes is stopped and recorded as timed out, and the run goes on. One whose tool ends in an error (a limit,
 a login) is recorded as failed, whatever it printed, and run again by the next run. So is a review of other
 commits than its key names now, or one saved without an id (a file written by hand), and its score is
-dropped. Stopping bench stops the reviewer it started. Models: the table below, and the owner's in
+dropped. A review that blind voided isn't run again. Stopping bench stops the reviewer it started. Models: the table below, and the owner's in
 models.json.
 
-blind: copies those models' reports that have no score yet to blind/<change>/<letter>.md, in an order of
-its own for each change, and writes blind/<change>/scores.json for the scorer to fill. A review that timed
-out, failed or left under 400 bytes gets no file, and neither does one whose score is saved. The letters'
+blind: first checks each of those models' reports it hasn't checked yet for signs that it used an answer:
+ten words in a row of the key's wording or of a fix commit's message (for the first round's defects; a
+defect added from a run's report is left out), or the name of a commit of the change's repository that the
+copy doesn't show. Such a report is voided: the reason goes in its run's .json ("void"), and it is neither
+scored nor counted. A clean one gets "answer_check": "clean"; a void the owner overrules is kept by
+replacing "void" with "answer_check". Then it copies the reports that have no score yet to
+blind/<change>/<letter>.md, in an order of its own for each change, and writes blind/<change>/scores.json
+for the scorer to fill. A review that timed out, failed, was voided or left under 400 bytes gets no file,
+and neither does one whose score is saved. The letters'
 meaning is kept in blind/map.json, which scorers aren't given. It refuses while the scores of an earlier
 blind aren't saved; --discard throws them away.
 
@@ -53,8 +61,8 @@ Every review has an id of its own and its score carries it, so totals never coun
 totals: one line per model: reports of reviews tried, known defects found (1 for a defect described, a half
 for the right code without the failing case), blockers among them, defects only it found among the models
 that tried every change, and its other findings by verdict: real, true but minor or there before, and false.
-It names a model that tried only part of the set, a review that failed, and a score that doesn't cover its
-key. --json prints the same as JSON.
+A voided review counts as tried with no report. It names a model that tried only part of the set, a review
+that failed or was voided, and a score that doesn't cover its key. --json prints the same as JSON.
 
 pairs: pairwise Pearson correlation (r) across known defect scores, top pairs by full defects found together,
 and with --base <m1,m2,...>, how many new defects and blockers each model adds to that team. By default it
@@ -68,10 +76,13 @@ installed.
 import collections
 import contextlib
 import fcntl
+import functools
+import hashlib
 import json
 import math
 import os
 import random
+import re
 import shutil
 import signal
 import subprocess
@@ -80,8 +91,18 @@ import time
 import uuid
 
 CLAUDE_TOOLS = "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*)"
-CLAUDE_DENIED = "Bash(*--output*)"
-AGY_ALLOW = ["git diff", "git log", "git show", "git status", "grep", "ls", "cat", "sed -n", "find"]
+CLAUDE_DENIED = "Bash(*--output*),Bash(*--no-index*)"
+# agy's rules match the start of a command, and git diff reads a file outside the repository it is given
+# ("git diff a.py ../x"): its reviewers read the change with git show. A denied command is refused and the
+# session goes on; one not allowed ends it.
+AGY_ALLOW = ["git log", "git show", "git status"]
+AGY_DENY = ["git diff"]
+# OpenCode: its file tools refuse a path outside the copy, and its shell runs only git's reading commands,
+# with no path outside the copy (the last rule that matches wins).
+OPENCODE_PERMISSION = {"external_directory": "deny", "shell": {
+    "*": "deny", "git diff *": "allow", "git log": "allow", "git log *": "allow", "git show": "allow",
+    "git show *": "allow", "git status": "allow", "*--no-index*": "deny", "*--output*": "deny",
+    "* /*": "deny", "* ~*": "deny", "* ..": "deny", "* ../*": "deny", "*/../*": "deny"}}
 KINDS = ("opencode", "claude", "codex", "agy", "command")
 MODELS = {
     "deepseek": {"kind": "opencode", "model": "opencode-go/deepseek-v4.1-flash#high"},
@@ -104,6 +125,7 @@ ISSUE = """Report each issue as:
 - confirmed (you traced it through the code or ran it) or suspected.
 
 Skip style preferences and theoretical cases you can't make concrete. If you find nothing serious, say so plainly and list what you checked."""
+QUOTE_WORDS = 10      # words in a row of the key's wording that a report repeats: a sign it read the key
 GIT_ENV = {"GIT_AUTHOR_NAME": "bench", "GIT_AUTHOR_EMAIL": "bench@example.invalid", "GIT_COMMITTER_NAME": "bench",
            "GIT_COMMITTER_EMAIL": "bench@example.invalid", "GIT_AUTHOR_DATE": "2026-01-01T12:00:00",
            "GIT_COMMITTER_DATE": "2026-01-01T12:00:00", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
@@ -238,12 +260,15 @@ def wanted(found, given):
 
 
 def state_of(meta, key):
-    """How a saved review stands: "report", "none" (out of time, or nearly nothing), "failed" (to run again)
-    or "stale" (a review of other commits than the key's, or one with no id of its own)."""
+    """How a saved review stands: "report", "none" (out of time, or nearly nothing), "failed" (to run again),
+    "void" (its report showed signs of an answer) or "stale" (a review of other commits than the key's, or
+    one with no id of its own)."""
     if meta.get("commits") != [key["base"], key["head"]] or not isinstance(meta.get("id"), str) or not meta["id"]:
         return "stale"
     if meta.get("failed"):
         return "failed"
+    if meta.get("void"):
+        return "void"
     return "none" if meta.get("timed_out") or meta.get("bytes", 0) < 400 else "report"
 
 
@@ -268,13 +293,19 @@ def unpack(repo, commit, folder):
         raise Refused(f"{commit} of {repo} can't be unpacked: {(said or tar_said).decode(errors='replace')[:200].strip()}")
 
 
+def copy_of(key):
+    """What a copy's note keeps of its key's commits: enough to tell they changed, never their names, which
+    would lead a reviewer to the repository and the commits after the change."""
+    return hashlib.sha256(f"{key['base']} {key['head']}".encode()).hexdigest()[:20]
+
+
 def setup(data, copies, given):
     found = the_set(data)
     for change in wanted(found, given):
         key = the_key(data, change)
         work = os.path.join(copies, change)
         note = os.path.join(work, ".bench.json")
-        if os.path.exists(note) and read(note, "note").get("of") == [key["base"], key["head"]]:
+        if os.path.exists(note) and read(note, "note").get("of") == copy_of(key):
             continue
         shutil.rmtree(work, ignore_errors=True)
         os.makedirs(work)
@@ -288,8 +319,8 @@ def setup(data, copies, given):
         git(work, "add", "-A", "-f")
         git(work, "commit", "-q", "--allow-empty", "-m", "The change under review")
         with open(os.path.join(work, ".git", "info", "exclude"), "a") as handle:
-            handle.write(".bench.json\n")       # kept out of the copy's commits; it holds only the two commits' names
-        write(note, {"of": [key["base"], key["head"]], "base": base[:10], "head": git(work, "rev-parse", "HEAD")[:10]})
+            handle.write(".bench.json\n")       # kept out of the copy's commits
+        write(note, {"of": copy_of(key), "base": base[:10], "head": git(work, "rev-parse", "HEAD")[:10]})
         print(f"{change}: {git(work, 'diff', '--shortstat', 'HEAD~1', 'HEAD')}")
     return 0
 
@@ -299,8 +330,10 @@ def setup(data, copies, given):
 
 def brief(key, work, note, spec):
     kind, minutes = spec["kind"], spec.get("minutes", 15)
-    # agy's and claude's allow rules match the start of a command, and refuse "git -C <path> diff".
-    diff = (f"git diff {note['base']}...{note['head']}, run from that folder" if kind in ("agy", "claude")
+    # The tools' allow rules match the start of a command, and refuse "git -C <path> diff"; agy has no git diff.
+    here = "run from that folder, where your shell starts (no cd, no -C)"
+    diff = (f"git show {note['head']}, {here} (the change is its last commit)" if kind == "agy"
+            else f"git diff {note['base']}...{note['head']}, {here}" if kind in ("opencode", "claude")
             else f"git -C {work} diff {note['base']}...{note['head']}")
     rules = f"{work}/{key['rules']}" if key.get("rules") else "none written down"
     timed = "" if spec.get("paid") else (
@@ -308,26 +341,30 @@ def brief(key, work, note, spec):
         "and report what you have, and list what you didn't get to.")
     if kind == "agy":
         timed += (" Run one shell command at a time, without &&, ; or pipes, and only these: " + ", ".join(AGY_ALLOW)
-                  + ". Read files with your file-reading tool. Don't run tests or scripts: any other command ends "
-                  "your session before you can report.")
+                  + " (git diff is refused). Read and search files with your file tools, in that folder only: any "
+                  "other command, or a file outside the folder, ends your session before you can report.")
     return (
         "You are reviewing a code change before it merges. Review only: don't edit, create or delete files, don't "
-        "commit, and run only commands that read (git diff, git log, git show, reading files, running the existing "
-        "tests if that is quick and writes nothing outside a temporary folder). Start nothing in the background to "
-        "wait for: nothing resumes you once you stop, so a report you put off for a command still running is never "
-        "written. Don't ask anyone anything; answer with your report.\n\n"
+        "commit, don't run tests or scripts, and run only commands that read (git diff, git log, git show, reading "
+        "files). Start nothing in the background to wait for: nothing resumes you once you stop, so a report you "
+        "put off for a command still running is never written. Don't ask anyone anything; answer with your report."
+        "\n\n"
         f"The change: {key['objective']}\n"
-        f"Where: {work}. The diff: {diff}. Read the related code and tests as well, not only the diff.\n"
+        f"Where: {work}. The diff: {diff}. Read the related code and tests as well, not only the diff, and nothing "
+        "outside that folder: the review is of what it holds.\n"
         f"The project's rules: {rules}.\n"
         "Your focus: an open look. Report anything serious you find outside it too.\n"
         + (timed + "\n" if timed else "") + "\n" + ISSUE)
 
 
 def command(spec, text, work, last):
-    """The command for a review, and whether the brief goes in on its standard input."""
+    """The command for a review, whether the brief goes in on its standard input, and what it adds to the
+    reviewer's environment."""
     kind, model = spec["kind"], spec.get("model", "")
     if kind == "opencode":
-        return ["opencode", "run", "--agent", "plan", "-m", model, text], False
+        # Its own server (--standalone): the background one wouldn't read the permissions given here.
+        return (["opencode", "run", "--standalone", "--agent", "plan", "-m", model, text], False,
+                {"OPENCODE_CONFIG_CONTENT": json.dumps({"permission": OPENCODE_PERMISSION})})
     if kind == "claude":
         # The brief goes in on standard input, since --allowedTools would take it for a tool's name. dontAsk
         # refuses a tool that isn't allowed, where another mode raises an approval card and waits for a person.
@@ -335,17 +372,41 @@ def command(spec, text, work, last):
         # allows is allowed whatever the list says. That covers settings files alone, not everything of the
         # owner's that the tool may load.
         # Safe mode leaves out the owner's plugins, hooks and MCP servers, and the copy's CLAUDE.md (the
-        # brief names the rules file). The denied --output is how git diff, log and show write a file.
-        return ["claude", "-p", "--safe-mode", "--model", model, "--effort", spec.get("effort", "high"), "--permission-mode", "dontAsk",
-                "--setting-sources", "", "--allowedTools", CLAUDE_TOOLS, "--disallowedTools", CLAUDE_DENIED], True
+        # brief names the rules file). Restricted mode keeps the file tools in the copy (its shell refuses a
+        # path outside it already). The denied --output is how git diff, log and show write a file, and
+        # --no-index how git diff reads one outside the repository.
+        return ["claude", "-p", "--safe-mode", "--restricted", "--tools", "Read,Grep,Glob,Bash", "--model", model,
+                "--effort", spec.get("effort", "high"), "--permission-mode", "dontAsk", "--permission-prompts", "none",
+                "--setting-sources", "", "--allowedTools", CLAUDE_TOOLS, "--disallowedTools", CLAUDE_DENIED], True, {}
     if kind == "codex":
+        # Its read-only sandbox reads the whole disk: nothing here keeps it to the copy.
         return ["codex", "exec", "--sandbox", "read-only", "--ephemeral", "-m", model, "-c",
-                f'model_reasoning_effort="{spec.get("effort", "high")}"', "-C", work, "--output-last-message", last, text], False
+                f'model_reasoning_effort="{spec.get("effort", "high")}"', "-C", work, "--output-last-message", last, text], False, {}
     if kind == "agy":
-        settings = {"trustedWorkspaces": [work], "permissions": {"allow": [f"command({c})" for c in AGY_ALLOW]}}
+        # Its file tools refuse a file outside its trusted workspace, the copy.
+        settings = {"trustedWorkspaces": [work], "permissions": {"allow": [f"command({c})" for c in AGY_ALLOW],
+                                                                  "deny": [f"command({c})" for c in AGY_DENY]}}
         return ["agy", "--mode", "plan", "--model", model, "--print-timeout", f"{spec.get('minutes', 15)}m",
-                "--settings", json.dumps(settings), "-p", text], False
-    return [str(part).replace("{work}", work).replace("{brief}", text) for part in spec["argv"]], bool(spec.get("stdin"))
+                "--settings", json.dumps(settings), "-p", text], False, {}
+    return ([str(part).replace("{work}", work).replace("{brief}", text) for part in spec["argv"]], bool(spec.get("stdin")),
+            {})
+
+
+def reviewer_env(data, key, work):
+    """The environment a reviewer starts with: bench's own, less anything that names the data folder (the
+    keys), the state repository it is in, or the change's repository (the commits after the change)."""
+    places = (data, os.path.dirname(data), key["repo"])
+    hidden = [p for p in {*map(os.path.abspath, places), *map(os.path.realpath, places)} if p != os.sep]
+    env = {}
+    for name, value in os.environ.items():
+        if name.startswith(("AGENT_SKILLS", "REVIEWER_BENCHMARK")) or name == "OLDPWD":
+            continue
+        # A list of folders, as PATH, loses only the folders that name one of them.
+        parts = [part for part in value.split(os.pathsep) if not any(place in part for place in hidden)]
+        if parts:
+            env[name] = os.pathsep.join(parts)
+    env["PWD"] = work
+    return env
 
 
 def stop(process):
@@ -394,16 +455,16 @@ def run(data, copies, scoring, name, given):
     for change in wanted(found, given):
         key = the_key(data, change)
         meta = os.path.join(folder, change + ".json")
-        if os.path.exists(meta) and state_of(read(meta, "run"), key) in ("report", "none"):
+        if os.path.exists(meta) and state_of(read(meta, "run"), key) in ("report", "none", "void"):
             continue
         work = os.path.join(copies, change)
         note = read(os.path.join(work, ".bench.json"), f"copy of {change} (run setup first)")
-        if note.get("of") != [key["base"], key["head"]]:
+        if note.get("of") != copy_of(key):
             raise Refused(f"{change}: its copy is of other commits than its key's: run setup")
         drop_score(data, change, name)          # a score of an earlier review isn't this review's
         report, last = os.path.join(folder, change + ".md"), os.path.join(logs, change + ".last")
         text = brief(key, work, note, spec)
-        argv, by_stdin = command(spec, text, work, last)
+        argv, by_stdin, more_env = command(spec, text, work, last)
         sent = os.path.join(logs, change + ".brief")
         with open(sent, "w", encoding="utf-8") as handle:
             handle.write(text)
@@ -418,7 +479,8 @@ def run(data, copies, scoring, name, given):
             # The brief is read from a file, never written down a pipe that a reviewer may stop reading.
             with open(report, "wb") as out, open(os.path.join(logs, change + ".err"), "wb") as err, open(
                     sent if by_stdin else os.devnull, "rb") as given_in:
-                process = subprocess.Popen(argv, cwd=work, stdout=out, stderr=err, stdin=given_in, start_new_session=True)
+                process = subprocess.Popen(argv, cwd=work, stdout=out, stderr=err, stdin=given_in, start_new_session=True,
+                                           env=dict(reviewer_env(data, key, work), **more_env))
                 try:
                     code, timed_out = process.wait(timeout=limit), False
                 except subprocess.TimeoutExpired:
@@ -457,6 +519,83 @@ def run(data, copies, scoring, name, given):
 # blind and unblind
 
 
+def words_in_a_row(text):
+    """Every run of QUOTE_WORDS words of a text, in lowercase without punctuation."""
+    found = re.findall(r"[a-z0-9_]+", text.lower())
+    return {" ".join(found[i:i + QUOTE_WORDS]) for i in range(len(found) - QUOTE_WORDS + 1)}
+
+
+def quiet_git(repo, *args, given=None):
+    """git's output in the change's repository, or None where it fails (the repository gone, a commit not there)."""
+    done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, input=given,
+                          env=dict(os.environ, **GIT_ENV))
+    return done.stdout if done.returncode == 0 else None
+
+
+@functools.lru_cache(maxsize=None)
+def given_words(repo, base, head, objective):
+    """Words the reviewer was given, or read in the change itself: repeating them is no sign."""
+    return words_in_a_row(objective + "\n" + ISSUE) | words_in_a_row(quiet_git(repo, "diff", base, head) or "")
+
+
+def answer_signs(key, text):
+    """What in a report shows that it used an answer: the key's wording, a fix commit's message, or a commit
+    of the change's repository that the copy doesn't show. Only the first round's defects count: one added
+    later was written from a run's report, and that report repeats it."""
+    repo, signs = key["repo"], []
+    first = [d for d in key["defects"] if d.get("source") in (None, "", "first review round")]
+    wording = []
+    for d in first:
+        for field in ("title", "where", "case"):
+            if isinstance(d.get(field), str):
+                wording.append((f"the key's {field} of defect {d['n']}", d[field]))
+        fix = d.get("fix_commit")
+        message = quiet_git(repo, "log", "-1", "--format=%B", fix, "--") if isinstance(fix, str) and fix else None
+        if message:
+            wording.append((f"the message of the commit that fixed defect {d['n']}", message))
+    said = words_in_a_row(text) - given_words(repo, key["base"], key["head"], key["objective"])
+    for where, words in wording:
+        shared = sorted(said & words_in_a_row(words))
+        if shared:
+            signs.append(f'it repeats {where} ("{shared[0]}")')
+    names = sorted({n.lower() for n in re.findall(r"(?<![0-9A-Za-z])[0-9a-fA-F]{7,40}(?![0-9A-Za-z])", text)})
+    known = [key["base"], key["head"]] + [d["fix_commit"] for d in key["defects"] if isinstance(d.get("fix_commit"), str)]
+    looked = (quiet_git(repo, "cat-file", "--batch-check", given="".join(n + "\n" for n in names)) or "").splitlines() if names else []
+    for place, name in enumerate(names):
+        answer = looked[place].split() if place < len(looked) else []
+        commit = answer[0] if len(answer) == 3 and answer[1] == "commit" else next(
+            (k for k in known if k.lower().startswith(name)), None)
+        if not commit:
+            continue
+        if any(quiet_git(repo, "grep", "-q", "-F", "-e", name, tree) is not None for tree in (key["head"], key["base"])):
+            continue            # the change's own files name it, so the copy shows it
+        ancestor = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", commit, key["head"]],
+                                  capture_output=True, env=dict(os.environ, **GIT_ENV)).returncode
+        after = ancestor == 1 if ancestor in (0, 1) else commit not in (key["base"], key["head"])
+        signs.append(f"it names {name}, a commit of the change's repository{' made after the change' if after else ''}, "
+                     "which its copy doesn't show")
+    return signs
+
+
+def check_answers(data, name, change, key, meta_path):
+    """Check a report once for signs of an answer, and void it if it shows any. A report checked already, or
+    one whose void the owner overruled (an "answer_check" in place of "void"), isn't checked again."""
+    meta = read(meta_path, "run")
+    if "answer_check" in meta or meta.get("void") or state_of(meta, key) != "report":
+        return None
+    report = os.path.join(data, "runs", name, change + ".md")
+    if not os.path.isfile(report):
+        return None
+    with open(report, encoding="utf-8", errors="replace") as handle:
+        signs = answer_signs(key, handle.read())
+    if signs:
+        meta["void"] = "; ".join(signs)
+    else:
+        meta["answer_check"] = "clean"
+    write(meta_path, meta)
+    return meta.get("void")
+
+
 def blind(data, scoring, names):
     discard = "--discard" in names
     names = [n for n in names if n != "--discard"]
@@ -470,15 +609,20 @@ def blind(data, scoring, names):
     if os.path.exists(os.path.join(folder, "map.json")) and not os.path.exists(os.path.join(folder, "saved")) and not discard:
         raise Refused(f"the scores in {folder} aren't saved yet: run unblind, or blind --discard to throw them away")
     mapping, copies, shuffler, of = {}, [], random.Random(), {}
-    left = {"scored": 0, "none": 0, "unrun": 0}
+    left = {"scored": 0, "none": 0, "unrun": 0, "void": 0}
     for change in found["changes"]:
         key = the_key(data, change)
         there, scored = [], the_scores(data, change)
         for name in sorted(set(names)):
             meta, report = os.path.join(data, "runs", name, change + ".json"), os.path.join(data, "runs", name, change + ".md")
+            voided = check_answers(data, name, change, key, meta) if os.path.exists(meta) else None
+            if voided:
+                print(f"voided: {name}'s report of {change}: {voided}")
             state = state_of(read(meta, "run"), key) if os.path.exists(meta) else "unrun"
             if state == "none":
                 left["none"] += 1
+            elif state == "void":
+                left["void"] += 1
             elif state != "report":
                 left["unrun"] += 1      # not reviewed yet, or to review again: a later run does it
             else:
@@ -509,7 +653,7 @@ def blind(data, scoring, names):
     os.replace(building, folder)
     print(f"{sum(len(v) for v in mapping.values())} reports of {len(mapping)} changes in {folder}")
     print(f"Left out: {left['scored']} scored already, {left['none']} with no report (out of time or under 400 bytes), "
-          f"{left['unrun']} not reviewed yet or to review again.")
+          f"{left['unrun']} not reviewed yet or to review again, {left['void']} voided for signs of an answer.")
     return 0
 
 
@@ -611,6 +755,9 @@ def load_summary(data):
             s["tried"] += 1
             s["seconds"] += meta.get("seconds", 0)
             report = scores.get(name)
+            if state == "void":
+                s["void"] += 1              # a try whose report doesn't count, whatever its score says
+                continue
             if state == "none":
                 for n in defects:
                     scores_by_model[name][(change, n)] = 0
@@ -658,7 +805,7 @@ def totals(data, as_json):
         outside = s["real"] + s["true-minor"] + s["pre-existing"] + s["wrong"] + s["unclear"]
         claims = s["hits"] + outside
         rows.append({"model": name, "tried": s["tried"], "reports": s["reports"], "unscored": s["unscored"],
-                     "failed": s["failed"], "stale": s["stale"], "uncovered": s["uncovered"],
+                     "failed": s["failed"], "stale": s["stale"], "void": s["void"], "uncovered": s["uncovered"],
                      "known": s["points"], "known_share": round(100 * s["points"] / total, 1) if total else 0,
                      "blockers": s["blockers"], "alone": s["alone"] if name in whole else None, "real": s["real"],
                      "minor": s["true-minor"] + s["pre-existing"], "false": s["wrong"], "unclear": s["unclear"],
@@ -698,6 +845,7 @@ def totals(data, as_json):
         print("Tried only part of the set, so their shares are low by that much: " + ", ".join(part) + ".")
     listed("unscored", "Reports not scored yet")
     listed("failed", "Reviews that failed and are run again by the next run")
+    listed("void", "Reports voided for signs that they used an answer (the reason is in each run's .json)")
     listed("stale", "Reviews of other commits than the key's, run again by the next run")
     listed("uncovered", "Scores that don't cover their key's defects (a defect added since, not scored)")
     return 0

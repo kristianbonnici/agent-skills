@@ -2,7 +2,7 @@
 name: reviewer-benchmark
 description: Measure how well a model reviews code, by having it review past changes whose defects are known and scoring its reports blind. Run models through the owner's private set of past changes, score each report against the set's answer key, check every other finding against the code (real, minor or false), add the confirmed finds to the key, and report one table for the set's version. Use when the owner asks how good a model is as a reviewer, wants reviewers compared or a new model tested before it reviews in the review gate, or wants changes added to the benchmark. It never changes who reviews in the review gate.
 metadata:
-  version: 1.4.0
+  version: 1.5.0
 ---
 
 # Reviewer Benchmark
@@ -13,7 +13,8 @@ The set, its keys, the reports and the scores are the owner's private data: `scr
 
 ## Rules that never bend
 
-- **Reviewers only read.** Each reviews a copy that holds the change and nothing made after it. The repositories the changes came from are never checked out, changed or committed to. Reading only is held by each tool's read-only mode, its list of allowed commands and the brief, not by a sandbox: a reviewer can still read files elsewhere on the computer.
+- **Reviewers read only their copy.** Each reviews a copy that holds the change and nothing made after it, in a folder outside the owner's repositories, and runs no tests or scripts. Nothing in its brief, its environment or its copy names the keys or the repository the change came from, and that repository is never checked out, changed or committed to. Claude, OpenCode and Antigravity are held to the copy by their own read limits and lists of allowed commands. Codex's read-only sandbox and a `command` model can still read the rest of the computer, the keys included: for them only the brief and the check in step 4 stand in the way.
+- **A report that used an answer doesn't count.** One that repeats the key's wording or a fix commit's message, or names a commit its copy doesn't show, is voided with its reason (step 4).
 - **No command that can wait for a person.** Run reviewers only through `bench run`, whose forms refuse a tool that isn't allowed where others raise an approval card and stall.
 - **Say what a paid model's run spends before you start it** (one review of every change in the set), unless the owner asked for that model.
 - **Scoring is blind.** Whoever scores sees letters, never the models' names, and isn't the model under test when another is available.
@@ -38,10 +39,11 @@ Run `scripts/bench run <model>` once for each model, in the background, the mode
 - A review that left almost nothing and no error counts as tried with no report. Read its log in the scoring folder: when it was a usage limit or a login, delete that review's `.json` in `runs/<model>/` and run the model again.
 - A model with saved reports of the set isn't run again to be compared with a new one: its reports are scored, and stay scored.
 - Models side by side review the same copies. Don't run two commands of one model on the same change.
+- A review voided for using an answer (step 4) isn't run again: that is its result. Delete its `.json` only to run it again on purpose.
 
 ## 4. Score the reports blind
 
-1. Run `scripts/bench blind <model> ...` once, for all the models to score. It copies their reports that have no score yet to `blind/<change>/<letter>.md` in the scoring folder and leaves a `scores.json` to fill beside them. Filled scores exist only there until step 3: a second `blind` before it is refused. A report with a saved score isn't shown again: to score one again, delete its model's entry in `scores/<change>.json` first.
+1. Run `scripts/bench blind <model> ...` once, for all the models to score. It first checks each report once for signs that it used an answer: ten words in a row of the key's wording or of a fix commit's message (for the first round's defects only, since a defect added in step 5 was written from a report), or the name of a commit of the change's repository that the copy doesn't show. Such a report is voided: it prints `voided:` with the reason, keeps it as `void` in the run's `.json`, and the report is neither shown nor counted. Read each void against its report and the key: one voided by mistake is kept by replacing `void` with `"answer_check": "kept: <why>"`. Then it copies their reports that have no score yet to `blind/<change>/<letter>.md` in the scoring folder and leaves a `scores.json` to fill beside them. Filled scores exist only there until step 3: a second `blind` before it is refused. A report with a saved score isn't shown again: to score one again, delete its model's entry in `scores/<change>.json` first.
 2. For each change, have a scorer fill that file, with the two briefs in [references/scoring.md](references/scoring.md): first each report against the key, then every other finding the report calls a blocker or follow-up against the code. Give the second pass to the strongest model you have.
 3. Run `scripts/bench unblind`. It checks each `scores.json` against its key and saves the scores under the models' names; one that doesn't fit is refused with its reasons, and nothing is saved until it does. A report whose change was reviewed again since step 1 is left out and named, and the others are saved: run `blind` for that model again and score its new report.
 
@@ -61,6 +63,7 @@ Run `scripts/bench totals` and give the owner its table, all of it: reports deli
 
 - what the numbers can't carry: a share is good to about four points either way on a hundred defects, so name tiers, not an order, and treat small differences in pairwise counts or correlation as noise;
 - which models didn't report in time, and how often;
+- which reports were voided for using an answer, and on which hosts;
 - what wasn't checked (the findings a model itself called nits);
 - the defects still in today's code.
 

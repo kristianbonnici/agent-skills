@@ -8,7 +8,7 @@
 |---|---|
 | `set.json` | The set's `version`, its `changes` (their names) and a `history` line per version |
 | `keys/<change>.json` | The change's answer key |
-| `runs/<model>/<change>.md` and `.json` | A model's report as it came, and how long it took and how it ended. `bench run` writes both: a `.json` written by hand lacks the id a review needs, and that review is run again |
+| `runs/<model>/<change>.md` and `.json` | A model's report as it came, and how long it took and how it ended. `bench run` writes both: a `.json` written by hand lacks the id a review needs, and that review is run again. `bench blind` adds `answer_check` (`clean`) or `void` (why the report was voided) |
 | `scores/<change>.json` | Each model's score for that change |
 | `models.json` | The owner's own models |
 | `results.md` | The table of each run, with its date and the set's version |
@@ -33,7 +33,7 @@ Spread the set over the kinds of change the owner's gates see, and name each cha
   "repo": "<the repository the change is in>",
   "base": "<the commit the change started from, in full>",
   "head": "<the last commit the first review round read, in full>",
-  "objective": "<two to four sentences: what the change is meant to do, for whom, and what it must not change, with no hint of any defect>",
+  "objective": "<two to four sentences: what the change is meant to do, for whom, and what it must not change, with no hint of any defect, and naming neither the repository's place nor any commit>",
   "rules": "<the path of the rules file in the repository at head, such as AGENTS.md, or empty>",
   "defects": [
     {"n": 1, "title": "<a few words>", "where": "<file and function or area>",
@@ -48,7 +48,8 @@ Spread the set over the kinds of change the owner's gates see, and name each cha
 - **`head` is what the first round read,** not what merged: the last commit before the first fix of a review finding. A branch rebased after its review has other commit names than its handoff gives; use the commits the round read when they still exist, and check that the change is the same.
 - **`defects` are the first round's only:** the findings the author accepted as a blocker or a follow-up (a must-fix, in gates before review-gate 3.0.0). Not nits, not pre-existing or rejected findings, and not findings of later rounds, which are about fixes that `head` doesn't have.
 - **Confirm each defect in the code at `head`,** from the code or the diff of the commit that fixed it. Mark one you couldn't settle `"sure": false`.
-- **`objective` is the reviewer's whole brief on the change.** Write it from the task's brief, neutrally.
+- **`objective` is the reviewer's whole brief on the change.** Write it from the task's brief, neutrally. It must not lead to the answers: no path of the repository, no commit name.
+- **`fix_commit` and `source` are read by `bench blind`'s check:** a report that repeats ten words in a row of a first-round defect's `title`, `where` or `case`, or of its fix commit's message, is voided. Leave `source` as `first review round` for those, and name the run for a defect added later, whose wording came from a report.
 - **A defect added later** (SKILL.md, section 5) has `source` naming the run that found it and `raised_by` naming the models.
 
 ## Keeping the commits
@@ -82,7 +83,7 @@ Add a `history` line saying what changed and why.
 }
 ```
 
-- `kind`: `opencode` (its read-only `plan` agent), `claude` (`claude -p`, with only reading tools allowed and a mode that refuses the rest), `codex` (`codex exec` in its read-only sandbox), `agy` (Antigravity's `plan` mode with its list of allowed commands), or `command` with `argv`, a list in which `{work}` is the copy's folder and `{brief}` the brief (`"stdin": true` sends the brief on standard input instead). A command given as a path is read from the copy's folder, where it runs.
+- `kind`: `opencode` (its read-only `plan` agent on a server of its own, its file tools refused outside the copy and its shell limited to `git diff`, `log`, `show` and `status` with no path outside it), `claude` (`claude -p`, with only reading tools allowed, restricted mode keeping them to the copy, and a mode that refuses the rest), `codex` (`codex exec` in its read-only sandbox, which reads the whole disk), `agy` (Antigravity's `plan` mode, its file tools kept to the copy, its commands `git log`, `show` and `status`, and `git diff` refused, since it reads a file outside the repository it is given), or `command` with `argv`, a list in which `{work}` is the copy's folder and `{brief}` the brief (`"stdin": true` sends the brief on standard input instead). A command given as a path is read from the copy's folder, where it runs.
 - `model`: the model's name as that tool takes it, with its reasoning level where the tool has one (`#high` on OpenCode). A model with no such level is named bare: asking for one it lacks fails at once.
 - `effort`: the reasoning level for `claude` and `codex`, `high` when left out, as the gate runs paid reviewers. Set it to try a model at another level, as `"sol-medium": {"kind": "codex", "model": "gpt-6.2-sol", "effort": "medium", "minutes": 30, "paid": true}`. OpenCode's level stays in `model`. Each review saves the level it ran at. Give a new level a name of its own: a model's saved reviews aren't run again when its `effort` changes.
 - An entry with a built-in model's name replaces the built-in's whole entry: repeat its `minutes` and `paid`, or the paid model is briefed and timed as a free one.
@@ -91,4 +92,6 @@ Add a `history` line saying what changed and why.
 ## What a copy leaves out
 
 - A file its repository marks `export-ignore` isn't in the copy, since the copy is made with `git archive`.
+- The commits' names: the copy's two commits are its own, and its note (`.bench.json`) keeps only a digest of the key's commits, so nothing in it leads to the repository or the commits after the change. The change's own files may still name a commit; the check in `bench blind` leaves those alone.
+- What a host can't limit: Codex's read-only sandbox and a `command` model read the whole computer. OpenCode still loads the owner's global instructions, which may name the owner's repositories; it can't read there.
 - Models running side by side share a change's copy. A reviewer that runs the tests may leave build files there for the next one to see.
