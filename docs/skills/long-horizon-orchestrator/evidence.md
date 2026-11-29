@@ -530,6 +530,25 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   or milestones directly. → *a large task split into milestones that each pass review and merge on their
   own; a dependent starts only after its prerequisite merges; a report checked rather than believed, by
   reviewers who didn't write the change.*
+- **Cuadron and Gupta (Amazon), [Built on Broken Assumptions (BOBA): Why Coding Agents Cannot Be Left Alone](https://arxiv.org/abs/2611.02207)**
+  (preprint, 1 November 2026; two authors, below the bar's "several", cited on the owner's call of
+  2026-11-29 for its scale): 280 chains of 20 consecutive requests from 140 open-source projects, each
+  request in a fresh conversation on the code the last one left, ten agents up to Claude Opus 5.5, eight
+  attempts per chain.
+  - "On average, they complete 95% of requests taken one at a time, but when requests are chained together,
+    they complete 51%." "Once checked, agent code is nearly as good a base for later requests as human
+    code"; the cause is that "Coding agents declare a request done once their own tests pass", and "The next
+    request then builds on broken code and fails about twice as often."
+  - Asked to review a finished implementation without knowing its author, "they are right 53% of the time,
+    barely better than a coin flip": the four Claude models and three others "accept 77–95% of wrong
+    implementations", the three GPT models "reject 41–58% of correct ones".
+  - "A single external “that’s wrong” after a failed request and one repair round lift chain completion
+    from 51% to 59%"; the authors' advice: "If a request is the foundation of the next, run it or try the
+    feature before issuing the next request rather than after".
+
+  → *a dependent starts only after its prerequisite has passed its checks and merged; a report checked
+  against git and the checks before it is believed; checks on the real screen, not only the task's own
+  tests.* Its review result argues against relying on review alone: see below.
 - **Zhang, Zhu and others (Cornell University, Alibaba Group), [Rethinking Verification in Agent Harnesses](https://arxiv.org/abs/2610.34577)**
   (preprint, 25 October 2026): 17 verification designs on Terminal-Bench and SWE-bench Verified with seven
   open-weight coding models, the critic Qwen3.7-Plus for all of them. Only "6.2–13.6% of detected editing
@@ -875,6 +894,11 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   writers, and Anthropic used 15× the tokens of chat. On repository construction, a single agent matched or
   beat Codex's subagents at equal cost. The skill runs agents in
   parallel only between independent tasks, keeps each task's work on one agent, and chains dependents.
+- **Agents reviewing agents barely beat chance.** In BOBA, models judging a finished implementation were
+  right 53% of the time, the Claude models accepting most wrong code. Those reviewers had the request and the
+  code alone. The skill doesn't merge on review alone: the checks run on the task's final commit, a required
+  live UI check runs on the real screen, and a reviewer can run the code, which is the setup where an
+  independent critic did help (5.9–9.5 points on Terminal-Bench in Rethinking Verification).
 - **Anthropic now advises folding subagents into one loop.** Its October 2026 article finds one agent with
   skills often better, and wants a longer-running agent's tasks to "sit in the main context window". It
   studies enterprise agents that talk to users, not runs of many coding tasks over hours, which don't fit one
@@ -994,6 +1018,3 @@ Weighed and not cited, so later checks don't weigh them again unless they change
   how the sandbox works, with no figures on prompts or unattended runs.
 - [OpenAI: Scaling Git at OpenAI](https://openai.com/index/scaling-git-at-openai) (2 November 2026):
   server-side Git for many concurrent pushes; bears on no rule at one checkout's scale.
-- [Built on Broken Assumptions (BOBA): Why Coding Agents Cannot Be Left Alone](https://arxiv.org/abs/2611.02207)
-  (arXiv 2611.02207, 1 November 2026): bears on chained dependents and on agents reviewing agents, but two
-  authors, below "several authors".

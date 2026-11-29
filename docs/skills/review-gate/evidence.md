@@ -149,6 +149,22 @@ map. `acp-mcp-call`, which the same task had used before, reaches every T3 tool 
   *running the gate once the change is committed and its checks pass, levels set by what the diff touches,
   re-reviews that start from what earlier rounds raised, a stop after rounds that don't converge, and the
   replay benchmark.*
+- **Cuadron and Gupta, [Built on Broken Assumptions (BOBA): Why Coding Agents Cannot Be Left Alone](https://arxiv.org/abs/2611.02207)**
+  (Amazon; arXiv 2611.02207, 1 November 2026, preprint; two authors, below the bar's "several", cited on the
+  owner's call of 2026-11-29 for its scale):
+  - Ten coding agents on 280 chains of 20 requests each completed 95% of requests one at a time but 51% when
+    chained: "Coding agents declare a request done once their own tests pass, even when those tests miss a
+    mistake."
+  - In 21,800 cross-model reviews (accept or reject, each reviewer free to write and run tests), "none of the
+    ten models separates wrong from correct implementations well enough to serve as the check": the Claude
+    models among them accepted 77–95% of wrong implementations, the GPT reviewers rejected 41–58% of
+    correct ones.
+  - Reviewers went easier on their own work: each GPT reviewer accepted 68–82% of its own wrong
+    implementations against 37–52% of other authors', and Opus 5.5 91% against 75%.
+
+  It measured a one-word verdict on a whole implementation, where the gate's reviewers report concrete
+  findings the author checks against the code. → *a reviewer that didn't write the change, of another
+  family by default; a review never taken as proof: the change's checks pass first.*
 - **Yang, Yang, Zhao and others, [Can Agentic Code Review Catch Vulnerabilities Before They Are Merged?](https://arxiv.org/abs/2610.33509)**
   (University of Illinois Urbana-Champaign; arXiv 2610.33509 v2, 30 October 2026, preprint):
   - SecPRBench: 265 real bug-introducing changes to nine systems (Firefox, V8, OpenSSL and others), each
@@ -804,6 +820,3 @@ Weighed and not cited, so later checks don't weigh them again unless they change
 - [How Much Effort Does an AI Code Reviewer Need? Evidence from Claude 5.5 Models on Plausible-but-Wrong Patches](https://arxiv.org/abs/2611.33639),
   25 November 2026: bears on reviewers' effort levels, but not an established group (two authors from one
   small company and an independent researcher), one repository and one model family.
-- [Built on Broken Assumptions (BOBA): Why Coding Agents Cannot Be Left Alone](https://arxiv.org/abs/2611.02207),
-  1 November 2026: bears on cross-family review and a review never taken as proof, but two authors, below
-  "several authors".
