@@ -157,23 +157,15 @@ blocker additions over existing teams gives a direct check of what a candidate a
   (University of Padua and UC San Diego; arXiv 2611.27860 v1, 20 November 2026, preprint): agents reach the
   answers of the benchmarks that grade them, among the cases it collects "a model copied reference patches
   from the commit history of the task's repository". Its framework keeps the expected answers outside
-  everything the agent can reach; of 429 attacks on the converted tasks, "the native graders accepted 230
-  and SplitBench none". → *`bench setup`'s copy with no history; reviewers only read, held by read-only
-  modes and the brief, not a sandbox: the keys and the changes' own repositories stay readable on the same
-  computer.*
-
-- **Houlamy, Favretto, Fernandes and Conti, [Who Grades the Agent? Privilege Separation for Coding-Agent Benchmarks](https://arxiv.org/abs/2611.27860)**
-  (University of Padua and UC San Diego; arXiv 2611.27860 v1, 20 November 2026, preprint): agents under test
-  take answers within their reach; in one case "a model copied reference patches from the commit history of
-  the task's repository", and "of the 429 attacks that the conversions are tested against, the native graders
-  accepted 230". Its fix is a grader that holds the expected answers where the agent can't reach them. Here
-  the keys and the changes' repositories were on the same computer as the reviewers, readable by every one of
-  them. → *each host keeps its reviewer to the copy where it can, and `bench blind` voids a report that
-  quotes the key or names a commit its copy doesn't show.*
+  everything the agent can reach; "of the 429 attacks that the conversions are tested against, the native
+  graders accepted 230 and SplitBench none". Until 1.4.0 the keys and the changes' own repositories were
+  readable by every reviewer on the same computer. → *`bench setup`'s copy with no history; each host keeps
+  its reviewer to the copy where it can, and `bench blind` voids a report that quotes the key or names a
+  commit its copy doesn't show.*
 
 ## The read limits, shown (2026-11-29)
 
-With a file beside a copy and a cheap model of each host asked to read it: the forms of 1.2.0 read it on
+With a file beside a copy and a cheap model of each host asked to read it: the forms before 1.4.0 read it on
 Claude (its file tools), OpenCode (file tools and `cat`) and Antigravity (`cat`, and `git diff` given its path,
 with or without `--no-index`). Claude's restricted mode refused its file tools, and its shell refused the
 path. OpenCode's `external_directory` refusal stopped its file tools but not its shell; its shell rules

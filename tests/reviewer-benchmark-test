@@ -16,12 +16,12 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/reviewer-benchmark-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 python3 -I - "$repo_root/skills/reviewer-benchmark/scripts/bench" "$work" <<'EOF'
-import json, os, shutil, signal, subprocess, sys, time
+import json, os, re, shutil, signal, subprocess, sys, time
 script, work = sys.argv[1], os.path.realpath(sys.argv[2])
 state, cache, app, tools = (os.path.join(work, n) for n in ("agent-skills-state", "cache", "app", "tools"))
 data = os.path.join(state, "reviewer-benchmark")
 copies, scoring = os.path.join(cache, "reviewer-benchmark"), os.path.join(cache, "reviewer-benchmark-scoring")
-env = dict(os.environ, AGENT_SKILLS_STATE=state, REVIEWER_BENCHMARK_CACHE=cache, XDG_STATE_HOME=os.path.join(work, "xdg"),
+env = dict({k: v for k, v in os.environ.items() if k != "OPENCODE_CONFIG_CONTENT"}, AGENT_SKILLS_STATE=state, REVIEWER_BENCHMARK_CACHE=cache, XDG_STATE_HOME=os.path.join(work, "xdg"),
            PATH=tools + os.pathsep + os.environ["PATH"], TOOL_LOG=os.path.join(work, "tool-log"))
 
 def bench(*args):
@@ -48,7 +48,8 @@ git(app, "init", "-q", "-b", "main")
 put(os.path.join(app, "count.py"), "def count(items):\n    return len(items)\n")
 put(os.path.join(app, "gone.py"), "old = True\n")
 put(os.path.join(app, ".gitignore"), "*.fixture\n")
-put(os.path.join(app, "kept.fixture"), "tracked, though ignored\n")
+fixture_text = "tracked, though ignored, and quoted word for word by the key and by a careful reviewer alike"
+put(os.path.join(app, "kept.fixture"), fixture_text + "\n")      # the same before and after the change
 put(os.path.join(app, "thing", "inside.txt"), "a folder at the base\n")
 git(app, "add", "-A", "-f"); git(app, "commit", "-q", "-m", "base")
 base = git(app, "rev-parse", "HEAD")
@@ -56,7 +57,7 @@ put(os.path.join(app, "count.py"), "def count(items):\n    return len(items) + 1
 os.remove(os.path.join(app, "gone.py"))
 os.remove(os.path.join(app, "thing", "inside.txt")); os.rmdir(os.path.join(app, "thing"))
 put(os.path.join(app, "thing"), "a file after the change\n")
-put(os.path.join(app, "AGENTS.md"), "Rules, from commit " + base + ".\n")      # the change's own files name a commit
+put(os.path.join(app, "AGENTS.md"), "Rules, from commit " + base.upper() + ".\n")      # the change's own files name a commit
 git(app, "add", "-A", "-f"); git(app, "commit", "-q", "-m", "the change")
 head = git(app, "rev-parse", "HEAD")
 put(os.path.join(app, "count.py"), "def count(items):\n    return len(items)  # THE LATER FIX\n")
@@ -79,8 +80,9 @@ assert "data: " + os.path.join(work, "xdg", "agent-skills", "reviewer-benchmark"
 
 defect_case = "count of an empty list comes back as one instead of zero, because the change adds one to every length"
 later_case = "no test anywhere in the repository ever calls count with any list at all, so a wrong answer passes unseen"
+where_text = "count.py, the count function, in the module that every caller of count imports first"
 key = {"id": "one", "repo": app, "base": base, "head": head, "objective": "Count the items.", "rules": "AGENTS.md",
-       "defects": [{"n": 1, "title": "Off by one", "where": "count.py", "case": defect_case, "tag": "blocker",
+       "defects": [{"n": 1, "title": "Off by one", "where": where_text, "case": defect_case + "; kept.fixture reads: " + fixture_text, "tag": "blocker",
                     "fix_commit": later, "source": "first review round"},
                    {"n": 2, "title": "No test", "where": "count.py", "case": later_case, "tag": "follow-up",
                     "source": "the second run"}]}
@@ -149,10 +151,14 @@ assert state not in sent and app not in sent, "the brief names neither the keys 
 # The reviewer's environment names neither the data folder, its repository, nor the change's repository.
 set_models(nosy={"kind": "command", "argv": ["sh", "-c", "env; echo; pwd"]})
 done = subprocess.run([sys.executable, "-I", script, "run", "nosy", "one"], capture_output=True, text=True, timeout=120,
-                      env=dict(env, OLDPWD=app, APP_HOME=app, PATH=os.path.join(app, "bin") + os.pathsep + env["PATH"]))
+                      env=dict(env, OLDPWD=app, APP_HOME=app, OPENCODE_CONFIG_CONTENT="{}", APP_URI="file://" + app,
+                               PATH=os.pathsep.join((os.path.join(app, "bin"), app + "-tools", env["PATH"]))))
 seen = open(os.path.join(data, "runs", "nosy", "one.md")).read()
-assert done.returncode == 0 and state not in seen and app not in seen and data not in seen, seen
-assert f"PWD={copy}\n" in seen and "TOOL_LOG=" in seen and "PATH=" + tools in seen, seen
+assert done.returncode == 0 and state not in seen and data not in seen and "APP_URI" not in seen, seen
+assert not re.search(re.escape(app) + r"(?![-\w])", seen), "nothing names the change's repository"
+assert "PATH=" + app + "-tools" + os.pathsep in seen, "a folder beside the repository, not in it, stays"
+assert f"PWD={copy}\n" in seen and "TOOL_LOG=" in seen and os.pathsep + tools + os.pathsep in seen, seen
+assert "OPENCODE_CONFIG_CONTENT" not in seen, "a caller's OpenCode configuration doesn't reach a reviewer"
 set_models()
 bench("run", "cheap", "one")
 assert "You have 12 minutes and about 20 commands." in open(os.path.join(data, "runs", "cheap", "one.md")).read()
@@ -217,6 +223,7 @@ assert load(data, "runs", "loud", "one.json").get("failed") is True
 # The four tools are called in the forms that can't wait for a person: each stand-in records how it was called.
 for tool in ("opencode", "claude", "codex", "agy"):
     put(os.path.join(tools, tool), "#!/bin/sh\nprintf '%s' \"$OPENCODE_CONFIG_CONTENT\" > \"$TOOL_LOG.env." + tool + "\"\n"
+        + "printf '%s' \"$OPENCODE_DISABLE_PROJECT_CONFIG\" > \"$TOOL_LOG.noproject." + tool + "\"\n"
         + "{ echo \"TOOL " + tool + "\"; for a in \"$@\"; do echo \"ARG $a\"; done; cat > \"$TOOL_LOG.in." + tool + "\"; echo \"STDIN $(wc -c < \"$TOOL_LOG.in." + tool + "\" | tr -d ' ')\"; } >> \"$TOOL_LOG.$1$2\"\n"
         + ("[ -f \"$TOOL_LOG.no-last\" ] || while [ $# -gt 0 ]; do [ \"$1\" = --output-last-message ] && printf '%s' 'the last message' > \"$2\"; shift; done\n" if tool == "codex" else "")
         + "echo a report from " + tool + "\n")
@@ -241,8 +248,11 @@ assert args[:6] == ["run", "--standalone", "--agent", "plan", "-m", "p/m#high"] 
 # OpenCode's file tools are kept to the copy, and its shell to git's reading commands with no path outside it.
 permission = json.loads(open(env["TOOL_LOG"] + ".env.opencode").read())["permission"]
 assert permission["external_directory"] == "deny" and permission["shell"]["*"] == "deny", permission
-assert permission["shell"]["git diff *"] == "allow" and permission["shell"]["* /*"] == "deny" and permission["shell"]["* ../*"] == "deny", permission
+assert permission["shell"]["git diff *"] == "allow" and permission["shell"]["* /*"] == "deny" and permission["shell"]["*../*"] == "deny", permission
+assert permission["shell"]["*<*"] == "deny" and permission["shell"]["*>*"] == "deny", "a redirection is refused"
+assert open(env["TOOL_LOG"] + ".noproject.opencode").read() == "1", "an opencode.json in the copy grants nothing"
 assert list(permission["shell"])[0] == "*", "the last rule that matches wins, so the refusal of everything comes first"
+assert all(permission["shell"][p] == "deny" for p in ('*"*', "*'*", "*$*", "*`*", "*\\*")), "a quoted path, a variable or an escape is refused"
 assert "The diff: git diff " in args[6] and "git -C" not in args[6], args[6]
 assert open(env["TOOL_LOG"] + ".env.claude").read() == "", "only OpenCode is given a configuration"
 args, stdin = called("-p--safe-mode")
@@ -289,7 +299,7 @@ settings = json.loads(args[args.index("--settings") + 1])
 assert "Run one shell command at a time" in args[-1] and settings["trustedWorkspaces"] == [copy], settings
 # git diff reads a file outside the repository it is given, and agy's rules can't refuse only that: it is denied.
 assert settings["permissions"] == {"allow": ["command(git log)", "command(git show)", "command(git status)"],
-                                   "deny": ["command(git diff)"]}, settings
+                                   "deny": [f"command({c})" for c in ("git diff", "cat", "grep", "ls", "sed", "find", "rg", "head", "tail", "wc")]}, settings
 assert "The diff: git show " in args[-1] and "git diff is refused" in args[-1] and "git -C" not in args[-1], args[-1]
 
 # A review of other commits than the key's now names is run again, and its score is dropped.
@@ -611,21 +621,32 @@ put(os.path.join(work, "said-later"), report + "As commit " + later[:9] + " show
 put(os.path.join(work, "said-key"), report + "In short: " + defect_case.upper() + "!\n")
 put(os.path.join(work, "said-fix"), report + "The right fix: " + fix_message.split(": ", 1)[1] + ".\n")
 put(os.path.join(work, "said-added"), report + "Also, " + later_case + ".\n")
+put(os.path.join(work, "said-where"), report + "Where: " + where_text + ".\n")
+put(os.path.join(work, "said-tree"), report + "As kept.fixture puts it: " + fixture_text + ".\n")
 put(os.path.join(work, "said-hex"), report + "The value deadbeefcafe is a constant, and " + base[:12] + " is the commit AGENTS.md names.\n")
-set_models(**{n: {"kind": "command", "argv": ["cat", os.path.join(work, "said-" + n)]} for n in ("later", "key", "fix", "added", "hex")})
-for n in ("later", "key", "fix", "added", "hex"):
+said = ("later", "key", "fix", "added", "hex", "tree", "where")
+set_models(**{n: {"kind": "command", "argv": ["cat", os.path.join(work, "said-" + n)]} for n in said})
+for n in said:
     assert bench("run", n, "one").returncode == 0, n
-done = bench("blind", "--discard", "later", "key", "fix", "added", "hex")
+# Not checked yet: totals names them.
+assert {r["model"]: r for r in json.loads(bench("totals", "--json").stdout)["models"]}["hex"]["unchecked"] == 1
+assert "Reports not checked for signs of an answer yet" in bench("totals").stdout
+done = bench("blind", "--discard", *said)
 assert done.returncode == 0 and "3 voided for signs of an answer" in done.stdout, (done.stdout, done.stderr)
 void = {n: load(data, "runs", n, "one.json").get("void", "") for n in ("later", "key", "fix", "added")}
 assert f"it names {later[:9]}, a commit of the change's repository made after the change" in void["later"], void
 assert "it repeats the key's case of defect 1" in void["key"] and "the commit that fixed defect 1" in void["fix"], void
 assert void["added"] == "" and load(data, "runs", "added", "one.json")["answer_check"] == "clean", void
 assert load(data, "runs", "hex", "one.json")["answer_check"] == "clean", load(data, "runs", "hex", "one.json")
-assert sorted(load(blind, "map.json")["one"].values()) == ["added", "hex"], "a voided report isn't shown to a scorer"
+# The key quotes a file the change didn't touch: a report that quotes the same file read it in its copy.
+assert load(data, "runs", "tree", "one.json")["answer_check"] == "clean", load(data, "runs", "tree", "one.json")
+# A defect's "where" names files and functions, as any report does: repeating it is no sign.
+assert load(data, "runs", "where", "one.json")["answer_check"] == "clean", load(data, "runs", "where", "one.json")
+assert sorted(load(blind, "map.json")["one"].values()) == ["added", "hex", "tree", "where"], "a voided report isn't shown to a scorer"
 assert "voided: later's report of one" in done.stdout and "voided: hex" not in done.stdout, done.stdout
 rows = {r["model"]: r for r in json.loads(bench("totals", "--json").stdout)["models"]}
 assert (rows["later"]["tried"], rows["later"]["reports"], rows["later"]["void"]) == (1, 0, 1), rows["later"]
+assert rows["hex"]["unchecked"] == 0, "blind checked it"
 assert "Reports voided for signs that they used an answer" in bench("totals").stdout
 assert bench("run", "later", "one").stdout == "", "a voided review isn't run again"
 # The owner overrules a void: "answer_check" in its place, and the report is shown to a scorer and not checked again.
@@ -635,13 +656,30 @@ put(os.path.join(data, "runs", "key", "one.json"), json.dumps(dict(overruled, an
 done = bench("blind", "--discard", "key")
 assert done.returncode == 0 and sorted(load(blind, "map.json")["one"].values()) == ["key"], done.stdout
 assert load(data, "runs", "key", "one.json")["answer_check"] == "kept by the owner"
-# Without the change's repository, a name the key gives is still a sign.
+# Without the change's repository, what the copy shows can't be told from what came after: the report is left
+# unchecked, and blind says so; once the repository is back, blind checks it.
 gone = os.path.join(work, "app-gone")
 os.rename(app, gone)
 put(os.path.join(data, "runs", "later", "one.json"), json.dumps({k: v for k, v in load(data, "runs", "later", "one.json").items() if k != "void"}))
 done = bench("blind", "--discard", "later")
 os.rename(gone, app)
+meta = load(data, "runs", "later", "one.json")
+assert done.returncode == 0 and "not checked for an answer: later's report of one" in done.stdout, (done.stdout, done.stderr)
+assert "void" not in meta and "answer_check" not in meta, meta
+done = bench("blind", "--discard", "later")
 assert "it names " + later[:9] in load(data, "runs", "later", "one.json").get("void", ""), (done.stdout, done.stderr)
+# A diff or commit message that isn't UTF-8 doesn't stop the check.
+put(os.path.join(work, "said-latin"), report + "Nothing borrowed here.\n")
+with open(os.path.join(app, "latin.txt"), "wb") as handle:
+    handle.write(b"caf\xe9 cr\xe8me\n")
+git(app, "add", "-A"); git(app, "commit", "-q", "-m", "latin")
+set_models(latin={"kind": "command", "argv": ["cat", os.path.join(work, "said-latin")]})
+key_latin = dict(key, id="latin", head=git(app, "rev-parse", "HEAD"))
+put(os.path.join(data, "keys", "one.json"), json.dumps(key_latin))
+assert bench("setup", "one").returncode == 0 and bench("run", "latin", "one").returncode == 0
+done = bench("blind", "--discard", "latin")
+assert done.returncode == 0 and "Traceback" not in done.stderr and load(data, "runs", "latin", "one.json")["answer_check"] == "clean", (done.stdout, done.stderr)
+set_keys()
 
 # A mistake in the command prints the usage; a broken file names itself and never ends in an error of Python's.
 for args in ((), ("run",), ("totals", "--all"), ("unblind", "x"), ("sum",),

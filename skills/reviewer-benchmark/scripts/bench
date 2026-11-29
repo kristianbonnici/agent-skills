@@ -41,10 +41,11 @@ dropped. A review that blind voided isn't run again. Stopping bench stops the re
 models.json.
 
 blind: first checks each of those models' reports it hasn't checked yet for signs that it used an answer:
-ten words in a row of the key's wording or of a fix commit's message (for the first round's defects; a
-defect added from a run's report is left out), or the name of a commit of the change's repository that the
+ten words in a row of the key's title or case or of a fix commit's message that the copy's own files
+don't hold (for the first round's defects; a defect added from a run's report is left out), or the name of a commit of the change's repository that the
 copy doesn't show. Such a report is voided: the reason goes in its run's .json ("void"), and it is neither
-scored nor counted. A clean one gets "answer_check": "clean"; a void the owner overrules is kept by
+scored nor counted. One whose change's repository can't be read is left unchecked, and said so. A clean
+one gets "answer_check": "clean"; a void the owner overrules is kept by
 replacing "void" with "answer_check". Then it copies the reports that have no score yet to
 blind/<change>/<letter>.md, in an order of its own for each change, and writes blind/<change>/scores.json
 for the scorer to fill. A review that timed out, failed, was voided or left under 400 bytes gets no file,
@@ -62,7 +63,7 @@ totals: one line per model: reports of reviews tried, known defects found (1 for
 for the right code without the failing case), blockers among them, defects only it found among the models
 that tried every change, and its other findings by verdict: real, true but minor or there before, and false.
 A voided review counts as tried with no report. It names a model that tried only part of the set, a review
-that failed or was voided, and a score that doesn't cover its key. --json prints the same as JSON.
+that failed or was voided, a report not checked for an answer yet, and a score that doesn't cover its key. --json prints the same as JSON.
 
 pairs: pairwise Pearson correlation (r) across known defect scores, top pairs by full defects found together,
 and with --base <m1,m2,...>, how many new defects and blockers each model adds to that team. By default it
@@ -96,13 +97,15 @@ CLAUDE_DENIED = "Bash(*--output*),Bash(*--no-index*)"
 # ("git diff a.py ../x"): its reviewers read the change with git show. A denied command is refused and the
 # session goes on; one not allowed ends it.
 AGY_ALLOW = ["git log", "git show", "git status"]
-AGY_DENY = ["git diff"]
+AGY_DENY = ["git diff", "cat", "grep", "ls", "sed", "find", "rg", "head", "tail", "wc"]
 # OpenCode: its file tools refuse a path outside the copy, and its shell runs only git's reading commands,
 # with no path outside the copy (the last rule that matches wins).
 OPENCODE_PERMISSION = {"external_directory": "deny", "shell": {
     "*": "deny", "git diff *": "allow", "git log": "allow", "git log *": "allow", "git show": "allow",
     "git show *": "allow", "git status": "allow", "*--no-index*": "deny", "*--output*": "deny",
-    "* /*": "deny", "* ~*": "deny", "* ..": "deny", "* ../*": "deny", "*/../*": "deny"}}
+    "* /*": "deny", "* ~*": "deny", "* ..": "deny", "*../*": "deny", "*=/*": "deny", "*<*": "deny", "*>*": "deny",
+    # A path in quotes, a variable or an escape hides from the rules above; git's reading commands need none.
+    '*"*': "deny", "*'*": "deny", "*$*": "deny", "*`*": "deny", "*\\*": "deny"}}
 KINDS = ("opencode", "claude", "codex", "agy", "command")
 MODELS = {
     "deepseek": {"kind": "opencode", "model": "opencode-go/deepseek-v4.1-flash#high"},
@@ -351,7 +354,9 @@ def brief(key, work, note, spec):
         "\n\n"
         f"The change: {key['objective']}\n"
         f"Where: {work}. The diff: {diff}. Read the related code and tests as well, not only the diff, and nothing "
-        "outside that folder: the review is of what it holds.\n"
+        "outside that folder: the review is of what it holds."
+        + (" Write shell commands without quotes, $, < or >, or backslashes: they are refused." if kind == "opencode" else "")
+        + "\n"
         f"The project's rules: {rules}.\n"
         "Your focus: an open look. Report anything serious you find outside it too.\n"
         + (timed + "\n" if timed else "") + "\n" + ISSUE)
@@ -364,7 +369,8 @@ def command(spec, text, work, last):
     if kind == "opencode":
         # Its own server (--standalone): the background one wouldn't read the permissions given here.
         return (["opencode", "run", "--standalone", "--agent", "plan", "-m", model, text], False,
-                {"OPENCODE_CONFIG_CONTENT": json.dumps({"permission": OPENCODE_PERMISSION})})
+                {"OPENCODE_CONFIG_CONTENT": json.dumps({"permission": OPENCODE_PERMISSION}),
+                 "OPENCODE_DISABLE_PROJECT_CONFIG": "1"})      # an opencode.json in the copy grants nothing
     if kind == "claude":
         # The brief goes in on standard input, since --allowedTools would take it for a tool's name. dontAsk
         # refuses a tool that isn't allowed, where another mode raises an approval card and waits for a person.
@@ -399,12 +405,17 @@ def reviewer_env(data, key, work):
     hidden = [p for p in {*map(os.path.abspath, places), *map(os.path.realpath, places)} if p != os.sep]
     env = {}
     for name, value in os.environ.items():
-        if name.startswith(("AGENT_SKILLS", "REVIEWER_BENCHMARK")) or name == "OLDPWD":
+        if name.startswith(("AGENT_SKILLS", "REVIEWER_BENCHMARK")) or name in ("OLDPWD", "OPENCODE_CONFIG_CONTENT"):
             continue
-        # A list of folders, as PATH, loses only the folders that name one of them.
-        parts = [part for part in value.split(os.pathsep) if not any(place in part for place in hidden)]
-        if parts:
-            env[name] = os.pathsep.join(parts)
+        if not any(place in value for place in hidden):
+            env[name] = value
+            continue
+        # A list of folders, as PATH, loses only the folders in one of them; any other value goes whole.
+        parts = value.split(os.pathsep)
+        if all(part.startswith(os.sep) for part in parts):
+            kept = [part for part in parts if not any(part == place or part.startswith(place + os.sep) for place in hidden)]
+            if kept:
+                env[name] = os.pathsep.join(kept)
     env["PWD"] = work
     return env
 
@@ -465,13 +476,14 @@ def run(data, copies, scoring, name, given):
         report, last = os.path.join(folder, change + ".md"), os.path.join(logs, change + ".last")
         text = brief(key, work, note, spec)
         argv, by_stdin, more_env = command(spec, text, work, last)
+        run_env = dict(reviewer_env(data, key, work), **more_env)
         sent = os.path.join(logs, change + ".brief")
         with open(sent, "w", encoding="utf-8") as handle:
             handle.write(text)
         if os.path.exists(last):
             os.remove(last)                     # an earlier try's last message isn't this one's
         # A path is looked for from the copy's folder, where the tool runs; a name, among the installed tools.
-        if not (os.path.exists(os.path.join(work, argv[0])) if os.sep in argv[0] else shutil.which(argv[0])):
+        if not (os.path.exists(os.path.join(work, argv[0])) if os.sep in argv[0] else shutil.which(argv[0], path=run_env.get("PATH"))):
             print(f"bench: {argv[0]} isn't installed", file=sys.stderr)
             return 69
         started = time.time()
@@ -480,7 +492,7 @@ def run(data, copies, scoring, name, given):
             with open(report, "wb") as out, open(os.path.join(logs, change + ".err"), "wb") as err, open(
                     sent if by_stdin else os.devnull, "rb") as given_in:
                 process = subprocess.Popen(argv, cwd=work, stdout=out, stderr=err, stdin=given_in, start_new_session=True,
-                                           env=dict(reviewer_env(data, key, work), **more_env))
+                                           env=run_env)
                 try:
                     code, timed_out = process.wait(timeout=limit), False
                 except subprocess.TimeoutExpired:
@@ -527,7 +539,7 @@ def words_in_a_row(text):
 
 def quiet_git(repo, *args, given=None):
     """git's output in the change's repository, or None where it fails (the repository gone, a commit not there)."""
-    done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, input=given,
+    done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, errors="replace", input=given,
                           env=dict(os.environ, **GIT_ENV))
     return done.stdout if done.returncode == 0 else None
 
@@ -538,6 +550,14 @@ def given_words(repo, base, head, objective):
     return words_in_a_row(objective + "\n" + ISSUE) | words_in_a_row(quiet_git(repo, "diff", base, head) or "")
 
 
+@functools.lru_cache(maxsize=None)
+def tree_words(repo, commit):
+    """Every word of the text files at a commit, in order, as one string: what the copy shows. Read only when
+    a report shares words with the key."""
+    words = quiet_git(repo, "grep", "-h", "-I", "-o", "-i", "-E", "[a-z0-9_]+", commit, "--") or ""
+    return " " + " ".join(words.lower().split()) + " "
+
+
 def answer_signs(key, text):
     """What in a report shows that it used an answer: the key's wording, a fix commit's message, or a commit
     of the change's repository that the copy doesn't show. Only the first round's defects count: one added
@@ -546,7 +566,7 @@ def answer_signs(key, text):
     first = [d for d in key["defects"] if d.get("source") in (None, "", "first review round")]
     wording = []
     for d in first:
-        for field in ("title", "where", "case"):
+        for field in ("title", "case"):         # "where" names files and functions, as any report does
             if isinstance(d.get(field), str):
                 wording.append((f"the key's {field} of defect {d['n']}", d[field]))
         fix = d.get("fix_commit")
@@ -555,23 +575,23 @@ def answer_signs(key, text):
             wording.append((f"the message of the commit that fixed defect {d['n']}", message))
     said = words_in_a_row(text) - given_words(repo, key["base"], key["head"], key["objective"])
     for where, words in wording:
-        shared = sorted(said & words_in_a_row(words))
+        # The copy's own files (its rules, code the change didn't touch) are no sign either.
+        shared = sorted(run for run in said & words_in_a_row(words)
+                        if not any(f" {run} " in tree_words(repo, tree) for tree in (key["head"], key["base"])))
         if shared:
             signs.append(f'it repeats {where} ("{shared[0]}")')
     names = sorted({n.lower() for n in re.findall(r"(?<![0-9A-Za-z])[0-9a-fA-F]{7,40}(?![0-9A-Za-z])", text)})
-    known = [key["base"], key["head"]] + [d["fix_commit"] for d in key["defects"] if isinstance(d.get("fix_commit"), str)]
     looked = (quiet_git(repo, "cat-file", "--batch-check", given="".join(n + "\n" for n in names)) or "").splitlines() if names else []
     for place, name in enumerate(names):
         answer = looked[place].split() if place < len(looked) else []
-        commit = answer[0] if len(answer) == 3 and answer[1] == "commit" else next(
-            (k for k in known if k.lower().startswith(name)), None)
+        commit = answer[0] if len(answer) == 3 and answer[1] == "commit" else None
         if not commit:
             continue
-        if any(quiet_git(repo, "grep", "-q", "-F", "-e", name, tree) is not None for tree in (key["head"], key["base"])):
+        if any(quiet_git(repo, "grep", "-q", "-i", "-F", "-e", name, tree) is not None for tree in (key["head"], key["base"])):
             continue            # the change's own files name it, so the copy shows it
         ancestor = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", commit, key["head"]],
                                   capture_output=True, env=dict(os.environ, **GIT_ENV)).returncode
-        after = ancestor == 1 if ancestor in (0, 1) else commit not in (key["base"], key["head"])
+        after = ancestor == 1
         signs.append(f"it names {name}, a commit of the change's repository{' made after the change' if after else ''}, "
                      "which its copy doesn't show")
     return signs
@@ -582,6 +602,10 @@ def check_answers(data, name, change, key, meta_path):
     one whose void the owner overruled (an "answer_check" in place of "void"), isn't checked again."""
     meta = read(meta_path, "run")
     if "answer_check" in meta or meta.get("void") or state_of(meta, key) != "report":
+        return None
+    if any(quiet_git(key["repo"], "cat-file", "-e", commit + "^{commit}") is None for commit in (key["head"], key["base"])):
+        # Without the change's repository, what the copy shows can't be told from what came after: unchecked.
+        print(f"not checked for an answer: {name}'s report of {change} (can't read {key['repo']})")
         return None
     report = os.path.join(data, "runs", name, change + ".md")
     if not os.path.isfile(report):
@@ -757,8 +781,9 @@ def load_summary(data):
             report = scores.get(name)
             if state == "void":
                 s["void"] += 1              # a try whose report doesn't count, whatever its score says
-                continue
-            if state == "none":
+            elif state == "report" and "answer_check" not in meta:
+                s["unchecked"] += 1         # saved before reports were checked: blind checks it
+            if state in ("none", "void"):
                 for n in defects:
                     scores_by_model[name][(change, n)] = 0
                 continue
@@ -805,7 +830,8 @@ def totals(data, as_json):
         outside = s["real"] + s["true-minor"] + s["pre-existing"] + s["wrong"] + s["unclear"]
         claims = s["hits"] + outside
         rows.append({"model": name, "tried": s["tried"], "reports": s["reports"], "unscored": s["unscored"],
-                     "failed": s["failed"], "stale": s["stale"], "void": s["void"], "uncovered": s["uncovered"],
+                     "failed": s["failed"], "stale": s["stale"], "void": s["void"], "unchecked": s["unchecked"],
+                     "uncovered": s["uncovered"],
                      "known": s["points"], "known_share": round(100 * s["points"] / total, 1) if total else 0,
                      "blockers": s["blockers"], "alone": s["alone"] if name in whole else None, "real": s["real"],
                      "minor": s["true-minor"] + s["pre-existing"], "false": s["wrong"], "unclear": s["unclear"],
@@ -846,6 +872,7 @@ def totals(data, as_json):
     listed("unscored", "Reports not scored yet")
     listed("failed", "Reviews that failed and are run again by the next run")
     listed("void", "Reports voided for signs that they used an answer (the reason is in each run's .json)")
+    listed("unchecked", "Reports not checked for signs of an answer yet (bench blind for that model checks them)")
     listed("stale", "Reviews of other commits than the key's, run again by the next run")
     listed("uncovered", "Scores that don't cover their key's defects (a defect added since, not scored)")
     return 0
