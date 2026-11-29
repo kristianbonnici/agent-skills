@@ -680,7 +680,9 @@ Measuring pairwise Pearson correlation ($r$) across the known-defect score vecto
 | `Opus 5.5 + Sonnet 5.5` | 75 / 13 | **+17 / +4** (92 / 17; mean $r$ 0.22) | +10 / +1 (85 / 14; mean $r$ 0.41) | +13 / +1 (88 / 14; mean $r$ 0.14) | +8 / +2 (83 / 15; mean $r$ 0.23) | – |
 | `Sonnet 5.5` alone | 49 / 6 | **+23 / +7** (72 / 13; $r$ 0.23) | +12 / +2 (61 / 8; $r$ 0.51) | +17 / +3 (66 / 9; $r$ 0.12) | +15 / +6 (64 / 12; $r$ 0.22) | +26 / +7 (75 / 13; $r$ 0.43) |
 
-- **Limits:** 16 changes and 197 defects with one run per model means 3–5 defect gaps between pairs are within noise, and Pearson $r$ is sensitive to differences in base recall rate. Read correlation together with marginal full-defect and blocker gains; this evidence informs future `skill-evolution` proposals without changing `review-gate`'s static tables on its own.
+- **Limits:** 16 changes and 197 defects with one run per model means 3–5 defect gaps between pairs are within noise, and Pearson $r$ is sensitive to differences in base recall rate. Read correlation together with marginal full-defect and blocker gains.
+
+→ *review-gate 8.10.0 (owner, 2026-11-29, `L-P6CU`, paired with `long-horizon-orchestrator 5.23.0`): on Standard or Deep rounds while Codex is short whose paid reviewers are all Claude (at least one Claude reviewer, and neither Sol nor Neon), lead the free-reviewer order with `Kimi K3.1 Pro` (`opencode-go/kimi-k3.1-pro`, `high`, 30 minutes, no 20-command cap, round 1 only, no pictures, only when `provider-usage --only opencode_go` succeeds and every `opencode_go` window is under ~85%), followed by `GLM-5.3 Flash` ahead of `DeepSeek V4.1 Flash` (free then Go); keep normal rounds, Light rounds, and `GLM-5.3`/`HungerG Free` exclusions unchanged.*
 
 ## Left out
 

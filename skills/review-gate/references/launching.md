@@ -2,7 +2,7 @@
 
 Launch every reviewer of a round at once, read-only, with the brief from [reviewer-brief.md](reviewer-brief.md) as its whole message. Then follow each reviewer's checkpoints until every one has reported or been stopped:
 
-- **Its deadline:** 30 minutes after its launch for a paid reviewer, 15 for a free reviewer, Hydrogen or Haiku (each model a free reviewer tries gets its own 15). One still running then is limited (SKILL.md, section 2). Its brief gives such a reviewer 12 minutes and about 20 commands, so it reports before its deadline.
+- **Its deadline:** 30 minutes after its launch for a paid reviewer or `Kimi K3.1 Pro (Go)`, 15 for any other free reviewer, Hydrogen or Haiku (each model a free reviewer tries gets its own deadline). One still running then is limited (SKILL.md, section 2). The brief gives 15-minute reviewers 12 minutes and about 20 commands, so they report before their deadline; `Kimi K3.1 Pro (Go)` omits that line, matching its benchmarked brief.
 - **Its pace check,** for a free reviewer, Hydrogen or Haiku launched through T3, the one host that shows when each of its steps happened: 5 minutes after its launch, look at its activity (the commands it ran, the files it read, its messages). Activity a few seconds apart is one turn of the model. No turn yet, or turns typically more than a minute apart, means it won't finish in its time: it is limited then. A healthy reviewer takes a turn every few seconds to half a minute; a provider too slow to finish takes a minute or more for each.
 - **Time comes from the launch:** the time left to a checkpoint is launch time + allowance − now, with the launch time read from the host (in T3, the thread's `createdAt` from `t3_thread_read`), never carried from memory.
 - **Its report** is saved when it arrives, whole and unedited, in the gate's record folder ([record.md](record.md)): from a reviewer launched through T3 or as a subagent, the text of its final message; from a command-line reviewer, the report in its output.
@@ -59,13 +59,14 @@ Launch every reviewer, a single one too, with mode `"async"`. Before a round's f
 | GLM-5.3 Flash (free) | `{providerInstanceId: "opencode", model: "opencode/glm-5.3-flash-free", options: [{id: "variant", value: "high"}]}` | No — omit pictures |
 | DeepSeek V4.1 Flash (Go) | `{providerInstanceId: "opencode", model: "opencode-go/deepseek-v4.1-flash", options: [{id: "variant", value: "high"}]}` | No — omit pictures |
 | GLM-5.3 Flash (Go) | `{providerInstanceId: "opencode", model: "opencode-go/glm-5.3-flash", options: [{id: "variant", value: "high"}]}` | No — omit pictures |
+| Kimi K3.1 Pro (Go, Codex-short Claude-only rounds) | `{providerInstanceId: "opencode", model: "opencode-go/kimi-k3.1-pro", options: [{id: "variant", value: "high"}]}` | No — omit pictures |
 | Gemini 4 Neon (Neon) | `{providerInstanceId: "antigravity", model: "gemini-4-neon", options: [{id: "thought_level", value: "xhigh"}]}` (with `interactionMode: "plan"`; set the level, as Antigravity defaults it to `high`; in T3 the level is an option, on `agy`'s command line it is in the model's name) | Yes (read tool) |
 | Gemini 4 Hydrogen | `{providerInstanceId: "antigravity", model: "gemini-4-hydrogen", options: [{id: "thought_level", value: "high"}]}` (in T3 the level is an option; on `agy`'s command line, below, it is in the model's name) | Yes (read tool) |
 | Claude Haiku 5.5 (the free order's last) | `{providerInstanceId: "claudeAgent", model: "claude-haiku-5-5", options: [{id: "effort", value: "high"}]}` | No — omit pictures (free order) |
 
 A reviewer that is limited shows it in its result or its thread: a quota or rate-limit error, "Free usage limit reached", or "Upstream request failed".
 
-The Go targets start with `opencode-go/`. `opencode/deepseek-v4.1-flash`, without `-free`, is a different model that bills per request, and so are `opencode/gemini-4-neon` and `opencode/gemini-4-hydrogen`: Neon and Hydrogen go through Antigravity only.
+The Go targets start with `opencode-go/`. `opencode/deepseek-v4.1-flash`, `opencode/kimi-k3.1-pro`, `opencode/gemini-4-neon`, and `opencode/gemini-4-hydrogen` (without `-free` or `-go`) are paid models that bill per request: Neon and Hydrogen go through Antigravity only, and Kimi K3.1 Pro goes through `opencode-go/` only.
 
 ## In Claude Code without T3
 
@@ -94,7 +95,7 @@ A subagent can't launch agents of its own: there, use the command-line forms for
   cd <worktree> && opencode run --agent plan -m 'opencode/deepseek-v4.1-flash-free#high' "<brief>"
   ```
 
-  (GLM: `opencode/glm-5.3-flash-free#high`. On Go: `opencode-go/deepseek-v4.1-flash#high`, `opencode-go/glm-5.3-flash#high`.)
+  (GLM: `opencode/glm-5.3-flash-free#high`. On Go: `opencode-go/deepseek-v4.1-flash#high`, `opencode-go/glm-5.3-flash#high`, `opencode-go/kimi-k3.1-pro#high`.)
 
 ## In Codex without T3
 
