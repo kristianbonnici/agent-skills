@@ -4,8 +4,8 @@ T3 runs every task as its own top-level thread, bound to its own worktree. A tas
 
 Tool names may carry a harness prefix such as `mcp__t3-code__t3_thread_launch`; their meaning is the same. When a T3 tool (`delegate_task`, `schedule_task`, `delete_scheduled_task`, `t3_thread_launch`, `t3_thread_send`, `t3_thread_read`, `t3_thread_organize`, `html_preview`, `html_render`, any other) is missing from your tool list:
 
-1. **T3's deferred tools first.** T3 Code 0.1.14 and later declares only a few tools up front and defers the rest: when a tool search is in your list (`tool_search`, or your harness's own, such as `ToolSearch`), search for the missing tool to load its schema, then run it through `tool_call({ name: "<tool>", arguments: { … } })` when `tool_call` is in your list, or by its name once loaded otherwise, with the same `clientRequestId`.
-2. **`acp-mcp-call` only when the search can't give you the tool** (no tool search, or it finds nothing) and `T3_ACP_MCP_NODE` is set: run `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool> '<its arguments as JSON>'` as the whole shell command, on its own: never inside `python3`, a subshell, a script or a pipeline of several commands, which hide it from the T3 code that turns the call into a tool result (`html_render` then draws nothing). For `html_preview` and `html_render`, pass the page's `path`, not its HTML.
+1. **T3's deferred tools first.** T3 Code 0.1.14 and later declares only a few tools up front and defers the rest: when a tool search is in your list (`tool_search`, or your harness's own, such as `ToolSearch`), search for the missing tool to load its schema (when your harness's search gives you T3's own `tool_search` rather than the tool, search that for it), then run it through `tool_call({ name: "<tool>", arguments: { … } })` when `tool_call` is in your list, or by its name once loaded otherwise, with the same `clientRequestId`.
+2. **`acp-mcp-call` only when the search can't give you the tool** (no tool search, or neither search finds it) and `T3_ACP_MCP_NODE` is set: run `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call <tool> '<its arguments as JSON>'` as the whole shell command, on its own: never inside `python3`, a subshell, a script or a pipeline of several commands, which hide it from the T3 code that turns the call into a tool result (`html_render` then draws nothing). For `html_preview` and `html_render`, pass the page's `path`, not its HTML.
 
 Either way, before any command-line fallback.
 
@@ -72,7 +72,7 @@ unchecked=<...>
 prompts=<...>
 summary: <...>
 (each line as the brief's "Report-back message" describes)
-If the t3_thread_send tool is not in your tool list, load it with your tool search (tool_search, or ToolSearch), then call it through tool_call({ name: "t3_thread_send", arguments: <the same arguments> }) when tool_call is in your list, or by its name otherwise.
+If the t3_thread_send tool is not in your tool list, load it with your tool search (tool_search, or ToolSearch, and T3's tool_search when that is what ToolSearch gives you), then call it through tool_call({ name: "t3_thread_send", arguments: <the same arguments> }) when tool_call is in your list, or by its name otherwise.
 Only if no tool search gives you t3_thread_send and the environment variable T3_ACP_MCP_NODE is set, run this as the whole shell command, on its own (not inside python3, a subshell or a pipeline):
 ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call t3_thread_send '<the same arguments as JSON>'
 ```
