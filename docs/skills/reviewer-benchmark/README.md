@@ -48,7 +48,7 @@ Solo recall hides which models catch the same bugs and which ones complement eac
 
 By default `bench pairs` includes only complete models (tried every change, at least one scored review, zero unscored or uncovered reports). Explicit comparisons evaluate only defects covered by every compared model and print the covered count when partial; pass `--json` for machine-readable output.
 
-`scripts/heatmap` turns `bench totals --json` and `bench pairs --json` into an Excalidraw heatmap (via `excalidraw-drawing`, refusing incomplete models and unknown model IDs without `--label`), rebuilt into `docs/skills/reviewer-benchmark/correlation-heatmap.png` on a branch of the skills repository whenever a full-set model is added or the set's version changes:
+`scripts/heatmap` turns one `bench pairs --json` snapshot into an Excalidraw heatmap (via `excalidraw-drawing`, refusing incomplete models and unknown model IDs without `--label`, keeping every complete active `review-gate` reviewer plus any other complete model at or above the default 15% floor, and logging omitted models to stderr), rebuilt in a separate worktree with `--out` into `docs/skills/reviewer-benchmark/correlation-heatmap.png` whenever a full-set model is added or the set's version changes:
 
 ![Reviewer overlap by model family](correlation-heatmap.png)
 

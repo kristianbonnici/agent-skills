@@ -433,8 +433,8 @@ assert inc_base["bases"][0]["compared"] == 2 and inc_base["bases"][0]["compared_
      "compared": 2, "compared_blockers": 1, "mean_r": None, "max_r": None}], inc_base["bases"]
 inc_txt = bench("pairs", "--base", "good", "echo")
 assert inc_txt.returncode == 0 and "1 of 1 blockers, 2 of 3 defects covered" in inc_txt.stdout, inc_txt.stdout
-# Team correlation uses the team's common defect sample, not pairwise samples: with good missing `two` and echo
-# missing `one`, `good + echo` has 0 common defects (and if echo covers only `two`, 1 defect -> r is None).
+# Team correlation uses the team's common defect sample, not pairwise samples: with `good` covering both changes
+# and `echo` missing `one`, `good + echo + cheap` shares only 1 defect (`two`), so team r must be None.
 kept_echo_one = open(os.path.join(data, "runs", "echo", "one.json")).read()
 put(os.path.join(data, "runs", "echo", "one.json"), json.dumps(dict(json.loads(kept_echo_one), id="unscored-echo-one")))
 put(os.path.join(data, "runs", "good", "two.json"), kept_good_two)
@@ -477,14 +477,19 @@ els = spec["panels"][0]["elements"]
 labels = {e["id"]: e["label"]["text"] for e in els if e["id"].startswith("c_")}
 assert set(labels.values()) == {"-1.00", "0.50", "-0.50"}, labels
 assert all(e["text"] != "0.2 (avg)" for e in els if e["type"] == "text"), els
-# 2-model layout (including a long --label): legend stays inside x >= 0, and real PNG renders cleanly.
+# 2-model layout (including a long --label and multiline --label): legend stays inside x >= 0, variant suffix is
+# kept in column headers, multiline labels normalize to <=2 lines, and real PNG renders cleanly.
 spec2_out = os.path.join(work, "heatmap2.json")
 done2 = subprocess.run([sys.executable, "-I", heatmap_script, "--spec-only", spec2_out, "--date", "2026-11-29",
-                        "--label", "good=Gemini 4 Carbon (high)", "--label", "cheap=Model B", "good", "cheap"],
+                        "--label", "good=Gemini 4 Carbon (high)", "--label", "cheap=Line1\nLine2\nLine3\nLine4", "good", "cheap"],
                        capture_output=True, text=True, env=env, timeout=120)
 assert done2.returncode == 0, (done2.stdout, done2.stderr)
 spec2 = json.load(open(spec2_out))
-assert all(e["x"] >= 0 for e in spec2["panels"][0]["elements"] if "x" in e), spec2["panels"][0]["elements"]
+els2 = spec2["panels"][0]["elements"]
+assert all(e["x"] >= 0 for e in els2 if "x" in e), els2
+col_texts = [e["text"] for e in els2 if e.get("id", "").startswith("col_")]
+assert any("(high)" in t for t in col_texts), col_texts
+assert all(t.count("\n") <= 1 for t in col_texts), col_texts
 common = subprocess.run(["git", "-C", os.path.dirname(script), "rev-parse", "--path-format=absolute", "--git-common-dir"],
                         capture_output=True, text=True)
 roots = [os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(script)))))]
@@ -497,26 +502,53 @@ if any(os.path.isdir(os.path.join(r, "runtime", "excalidraw", "node_modules")) f
                               capture_output=True, text=True, env=env, timeout=120)
     assert rendered.returncode == 0 and os.path.isfile(png_out), (rendered.stdout, rendered.stderr)
     assert open(png_out, "rb").read(8) == b"\x89PNG\r\n\x1a\n"
-# Simulate a score disappearing between `bench totals` and `bench pairs`: heatmap must still refuse to render.
+# Default mode reads one `bench pairs --json` snapshot, logs complete models filtered by --min-share to stderr,
+# and keeps complete active review-gate models even below the default 15% floor.
+floor_hm = subprocess.run([sys.executable, "-I", heatmap_script, "--spec-only", spec_out, "--allow-raw-ids",
+                           "--min-share", "50"],
+                          capture_output=True, text=True, env=env, timeout=120)
+assert floor_hm.returncode == 64 and "omitted below --min-share 50%:" in floor_hm.stderr and "cheap (33.3%)" in floor_hm.stderr and "echo (33.3%)" in floor_hm.stderr, (floor_hm.returncode, floor_hm.stderr)
+# Add a complete active gate model (`haiku`) with 0% known share: kept by default, filtered by explicit --min-share.
+for ch_id in ("one", "two"):
+    base_run = json.load(open(os.path.join(data, "runs", "good", f"{ch_id}.json")))
+    put(os.path.join(data, "runs", "haiku", f"{ch_id}.json"),
+        json.dumps(dict(base_run, id=f"haiku-{ch_id}", model="haiku")))
+    sc_path = os.path.join(data, "scores", f"{ch_id}.json")
+    sc = json.load(open(sc_path))
+    sc["reports"]["haiku"] = {
+        "review": f"haiku-{ch_id}", "is_review": True,
+        "known": {k: 0 for k in sc["reports"]["good"]["known"]}, "others": [], "nits_unchecked": 0,
+    }
+    put(sc_path, json.dumps(sc, indent=2) + "\n")
+kept_gate = subprocess.run([sys.executable, "-I", heatmap_script, "--spec-only", spec_out, "--allow-raw-ids"],
+                           capture_output=True, text=True, env=env, timeout=120)
+assert kept_gate.returncode == 0 and "(4 models)" in kept_gate.stdout, (kept_gate.returncode, kept_gate.stdout, kept_gate.stderr)
+explicit_floor = subprocess.run([sys.executable, "-I", heatmap_script, "--spec-only", spec_out, "--allow-raw-ids",
+                                 "--min-share", "15"],
+                                capture_output=True, text=True, env=env, timeout=120)
+assert explicit_floor.returncode == 0 and "(3 models)" in explicit_floor.stdout and "haiku (0%)" in explicit_floor.stderr, (
+    explicit_floor.returncode, explicit_floor.stdout, explicit_floor.stderr)
+# Clean up temporary haiku fixture and verify single-snapshot `bench` invocation (never calls `totals`).
+shutil.rmtree(os.path.join(data, "runs", "haiku"))
+for ch_id in ("one", "two"):
+    sc_path = os.path.join(data, "scores", f"{ch_id}.json")
+    sc = json.load(open(sc_path))
+    sc["reports"].pop("haiku", None)
+    put(sc_path, json.dumps(sc, indent=2) + "\n")
 shim_dir = os.path.join(work, "shim")
 os.makedirs(shim_dir, exist_ok=True)
 shutil.copy2(heatmap_script, os.path.join(shim_dir, "heatmap"))
+calls_log = os.path.join(work, "bench-calls.log")
 put(os.path.join(shim_dir, "bench"), f"""#!/usr/bin/env python3
-import os, subprocess, sys
-real = {script!r}
-args = sys.argv[1:]
-if args[:1] == ["pairs"]:
-    p = {os.path.join(data, "runs", "good", "two.json")!r}
-    import json
-    d = json.load(open(p)); d["id"] = "raced-id"
-    open(p, "w").write(json.dumps(d))
-sys.exit(subprocess.call([sys.executable, "-I", real, *args]))
+import subprocess, sys
+open({calls_log!r}, "a").write(" ".join(sys.argv[1:]) + "\\n")
+sys.exit(subprocess.call([sys.executable, "-I", {script!r}, *sys.argv[1:]]))
 """)
 os.chmod(os.path.join(shim_dir, "bench"), 0o755)
-raced = subprocess.run([sys.executable, "-I", os.path.join(shim_dir, "heatmap"), "--spec-only", spec_out, "--allow-raw-ids", "good", "echo"],
-                       capture_output=True, text=True, env=env, timeout=120)
-put(os.path.join(data, "runs", "good", "two.json"), kept_good_two)
-assert raced.returncode == 64 and "pairs snapshot has incomplete coverage" in raced.stderr, (raced.returncode, raced.stderr)
+single = subprocess.run([sys.executable, "-I", os.path.join(shim_dir, "heatmap"), "--spec-only", spec_out, "--allow-raw-ids"],
+                        capture_output=True, text=True, env=env, timeout=120)
+calls = open(calls_log).read().splitlines()
+assert single.returncode == 0 and calls == ["pairs --json"], (single.returncode, calls, single.stderr)
 too_few = subprocess.run([sys.executable, "-I", heatmap_script, "--spec-only", spec_out, "--allow-raw-ids", "good"],
                          capture_output=True, text=True, env=env, timeout=120)
 assert too_few.returncode != 0 and "fewer than 2" in too_few.stderr, (too_few.returncode, too_few.stderr)

@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
 """Build the reviewer-benchmark pairwise correlation heatmap via excalidraw-drawing.
 
-Reads `bench totals --json` and `bench pairs --json`, groups models by family,
-writes an Excalidraw JSON spec, and builds the PNG (and editable .excalidraw
-beside it when --keep-excalidraw is set) with excalidraw-drawing's build.mjs.
+Reads one `bench pairs --json` snapshot, groups models by family, writes an
+Excalidraw JSON spec, and builds the PNG (and editable .excalidraw beside it
+when --keep-excalidraw is set) with excalidraw-drawing's build.mjs.
 
 Usage:
   heatmap [--out <path.png>] [--min-share <pct>] [--spec-only <path.json>]
           [--label <id>=<Display Name>]... [--allow-raw-ids]
           [--title <text>] [--title-font <font>] [--date <YYYY-MM-DD>]
           [--keep-excalidraw] [<model> ...]
+
+Defaults:
+  --out        <repo>/docs/skills/reviewer-benchmark/correlation-heatmap.png
+               (pass --out into a separate worktree so the main checkout stays clean)
+  --min-share  15 (complete models below 15% are omitted and logged to stderr,
+               except active review-gate models in ACTIVE_GATE_MODELS which stay
+               included by default; passing --min-share explicitly applies the
+               floor to every model)
 """
 
 import datetime
@@ -43,6 +51,12 @@ MODEL_META = {
 }
 
 FAMILY_ORDER = ("Google", "OpenAI", "Moonshot", "Anthropic", "DeepSeek", "Z.AI", "MiniMax", "Muse", "Hy", "Other")
+
+# Complete active review-gate reviewers stay on the default heatmap even if their
+# known-defect share dips below the default 15% floor.
+ACTIVE_GATE_MODELS = frozenset({
+    "neon-orch", "hydrogen", "sol-medium", "opus", "sonnet", "haiku", "kimi31", "deepseek", "glm",
+})
 
 # Diverging palette: Coral-Rose (independent) <-> Alabaster (0.20) <-> Deep Violet (alike)
 COLOR_STOPS = [
@@ -99,12 +113,15 @@ def fmt_r(val):
 
 
 def col_wrap(label):
-    if "\n" in label or len(label) <= 9:
-        return label
-    words = label.split()
+    clean = " ".join(label.split())
+    if len(clean) <= 9:
+        return clean
+    words = clean.split()
+    if len(words) >= 2 and words[-1].startswith("(") and words[-1].endswith(")"):
+        return " ".join(words[:-1])[:9].rstrip() + "\n" + words[-1][:9]
     if len(words) >= 2:
-        return words[0][:9] + "\n" + " ".join(words[1:])[:9]
-    return label[:8] + "\n" + label[8:16]
+        return words[0][:9] + "\n" + " ".join(words[1:])[:9].rstrip()
+    return clean[:8] + "\n" + clean[8:16]
 
 
 def meta_for(mid, labels, allow_raw):
@@ -126,7 +143,8 @@ def meta_for(mid, labels, allow_raw):
 
 
 def parse_args(argv):
-    opts = {"out": None, "min_share": 15.0, "spec_only": None, "title": "Reviewer overlap by model family",
+    opts = {"out": None, "min_share": 15.0, "min_share_set": False, "spec_only": None,
+            "title": "Reviewer overlap by model family",
             "title_font": None, "date": datetime.date.today().isoformat(), "keep_excalidraw": False,
             "allow_raw_ids": False, "labels": {}, "models": []}
     i = 0
@@ -143,7 +161,7 @@ def parse_args(argv):
             if "=" not in spec:
                 sys.exit("heatmap: --label expects <id>=<Display Name>")
             k, v = spec.split("=", 1)
-            k, v = k.strip(), v.strip()
+            k, v = k.strip(), " ".join(v.split())
             if not k or not v:
                 sys.exit("heatmap: --label expects non-empty <id>=<Display Name>")
             opts["labels"][k] = v
@@ -151,6 +169,7 @@ def parse_args(argv):
         elif a == "--min-share" and i + 1 < len(argv):
             try:
                 opts["min_share"] = float(argv[i + 1])
+                opts["min_share_set"] = True
             except ValueError:
                 sys.exit("heatmap: --min-share expects a number")
             i += 2
@@ -176,8 +195,8 @@ def run_bench(bench_script, *args):
     return json.loads(done.stdout)
 
 
-def build_spec(totals_data, pairs_data, chosen_ids, opts):
-    known_of = {r["model"]: r["known"] for r in totals_data["models"]}
+def build_spec(pairs_data, chosen_ids, opts):
+    known_of = {r["model"]: r["known"] for r in pairs_data["models"]}
     corr = pairs_data["correlation"]
     labels, allow_raw = opts["labels"], opts["allow_raw_ids"]
 
@@ -442,62 +461,62 @@ def main(argv):
     repo_root = os.path.dirname(os.path.dirname(os.path.dirname(here)))
     build_mjs = find_builder(repo_root)
 
-    totals_data = run_bench(bench_script, "totals", "--json")
-    n_changes = totals_data["changes"]
-    by_model = {r["model"]: r for r in totals_data["models"]}
-
     if opts["models"]:
-        chosen = opts["models"]
-        incomplete = []
-        for m in chosen:
-            row = by_model.get(m)
-            if not row:
-                sys.stderr.write(f"heatmap: no runs for {m}\n")
-                sys.exit(64)
-            if row["tried"] < n_changes or row["unscored"] or row["uncovered"] or row["reports"] == 0:
-                incomplete.append(m)
+        pairs_data = run_bench(bench_script, "pairs", "--json", *opts["models"])
+        chosen = [m["model"] for m in pairs_data["models"]]
+        incomplete = [
+            m["model"] for m in pairs_data["models"]
+            if m["tried"] < pairs_data["changes"] or m["coverage"] < pairs_data["defects"]
+            or m["unscored"] or m["uncovered"] or m["reports"] == 0
+        ]
         if incomplete:
             sys.stderr.write("heatmap: cannot plot models with incomplete or unscored coverage: "
                              + ", ".join(incomplete) + "\n")
             sys.exit(64)
     else:
-        chosen, omitted = [], []
-        for r in totals_data["models"]:
-            if r["tried"] < n_changes:
-                omitted.append(f"{r['model']} (partial: {r['tried']} of {n_changes})")
-            elif r["unscored"] or r["uncovered"]:
-                reasons = []
-                if r["unscored"]:
-                    reasons.append(f"{r['unscored']} unscored")
-                if r["uncovered"]:
-                    reasons.append(f"{r['uncovered']} uncovered")
-                omitted.append(f"{r['model']} ({', '.join(reasons)})")
-            elif r["reports"] == 0:
-                omitted.append(f"{r['model']} (no scored reports)")
-            elif r["known_share"] >= opts["min_share"]:
-                chosen.append(r["model"])
+        pairs_data = run_bench(bench_script, "pairs", "--json")
+        skipped = pairs_data.get("skipped") or {}
+        omitted = []
+        for s in skipped.get("partial", []):
+            omitted.append(f"{s.split(' ', 1)[0]} (partial: {s.split('(', 1)[1].rstrip(')')})" if "(" in s else s)
+        for s in skipped.get("incomplete", []):
+            omitted.append(s)
+        for s in skipped.get("no_reports", []):
+            omitted.append(f"{s} (no scored reports)")
         if omitted:
             sys.stderr.write("heatmap: omitted incomplete models: " + ", ".join(omitted) + "\n")
+        defects = pairs_data["defects"]
+        chosen, below_floor = [], []
+        for m in pairs_data["models"]:
+            share = round(100.0 * m["known"] / defects, 1) if defects else 0.0
+            if share >= opts["min_share"] or (not opts["min_share_set"] and m["model"] in ACTIVE_GATE_MODELS):
+                chosen.append(m["model"])
+            else:
+                below_floor.append(f"{m['model']} ({share:g}%)")
+        if below_floor:
+            sys.stderr.write(f"heatmap: omitted below --min-share {opts['min_share']:g}%: "
+                             + ", ".join(below_floor) + "\n")
     if len(chosen) < 2:
         sys.stderr.write(f"heatmap: fewer than 2 complete models matched (min-share={opts['min_share']})\n")
         sys.exit(64)
 
-    pairs_data = run_bench(bench_script, "pairs", "--json", *chosen)
-    # Re-verify completeness against the exact `pairs` snapshot used to render the chart.
+    chosen_set = set(chosen)
     bad_models = [
         m["model"] for m in pairs_data["models"]
-        if m["tried"] < pairs_data["changes"] or m["coverage"] < pairs_data["defects"]
-        or m["unscored"] or m["uncovered"] or m["reports"] == 0
+        if m["model"] in chosen_set and (
+            m["tried"] < pairs_data["changes"] or m["coverage"] < pairs_data["defects"]
+            or m["unscored"] or m["uncovered"] or m["reports"] == 0
+        )
     ]
     bad_pairs = [
         f"{p['models'][0]}+{p['models'][1]}" for p in pairs_data["pairs"]
-        if p["compared"] < pairs_data["defects"]
+        if p["models"][0] in chosen_set and p["models"][1] in chosen_set and p["compared"] < pairs_data["defects"]
     ]
     if bad_models or bad_pairs:
         detail = ", ".join(bad_models or bad_pairs)
         sys.stderr.write(f"heatmap: pairs snapshot has incomplete coverage (refusing to render): {detail}\n")
         sys.exit(64)
-    spec = build_spec(totals_data, pairs_data, [m["model"] for m in pairs_data["models"]], opts)
+    spec = build_spec(pairs_data, chosen, opts)
 
     if opts["spec_only"]:
         out_spec = opts["spec_only"]
@@ -505,7 +524,7 @@ def main(argv):
         with open(out_spec, "w", encoding="utf-8") as handle:
             json.dump(spec, handle, indent=2)
             handle.write("\n")
-        print(f"wrote spec: {out_spec} ({len(pairs_data['models'])} models)")
+        print(f"wrote spec: {out_spec} ({len(chosen)} models)")
         return 0
 
     out_png = opts["out"] or os.path.join(repo_root, "docs", "skills", "reviewer-benchmark", "correlation-heatmap.png")
@@ -529,7 +548,7 @@ def main(argv):
             shutil.copy2(os.path.join(tmp, "page.excalidraw"), out_ex)
             print(f"wrote: {out_png} and {out_ex}")
         else:
-            print(f"wrote: {out_png} ({len(pairs_data['models'])} models, set {pairs_data['set']})")
+            print(f"wrote: {out_png} ({len(chosen)} models, set {pairs_data['set']})")
     return 0
 
 

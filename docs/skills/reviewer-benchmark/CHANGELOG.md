@@ -1,5 +1,9 @@
 # reviewer-benchmark changelog
 
+## 1.3.1 (2026-11-29)
+
+- **Keep all complete active `review-gate` reviewers on the default heatmap and read one atomic `bench pairs --json` snapshot** (owner, 2026-11-29; resolves the open 1.3.0 Round 3 follow-ups and nits): `scripts/heatmap` now reads a single `bench pairs --json` snapshot (eliminating `totals`-vs-`pairs` selection races), always keeps complete active `review-gate` reviewers (`ACTIVE_GATE_MODELS`, bringing `Haiku 5.5` onto the Set 1.7 chart and preventing `GLM-5.3 Flash` from dropping out if its share dips below 15%) when `--min-share` is left at its 15% default, logs complete models filtered out by `--min-share` to stderr, documents both defaults in usage text and `SKILL.md` §6, normalizes multiline `--label` values to a single line, and keeps trailing `(variant)` suffixes in wrapped column headers. Rebuilt the Set 1.7 heatmap (now 13 models).
+
 ## 1.3.0 (2026-11-29)
 
 - **`scripts/bench pairs` reports pairwise correlation and marginal team gain** (owner, 2026-11-29): computes the Pearson `r` matrix over covered known-defect scores (`0`, `0.5`, `1`), the top pairs by full defects found together, and with `--base <m1,m2,...>` how many new full defects and blockers each model adds to a reference team (plus mean and max `r` against the team's members). Excludes models with unscored or uncovered reports by default and intersects covered defects on explicit comparisons so missing scores never inflate team gains. Supports `--json` and explicit model lists, and shares score loading with `totals`.
