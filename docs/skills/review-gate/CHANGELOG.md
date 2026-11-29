@@ -1,5 +1,9 @@
 # review-gate changelog
 
+## 8.9.0 (2026-11-29)
+
+- **T3's deferred tools first, `acp-mcp-call` last and on its own (`L-DGM5`, paired with `long-horizon-orchestrator 5.22.0`):** when `delegate_task`, `t3_thread_read` or another T3 tool the gate uses is missing from the tool list, the gate now loads it with `tool_search` and runs it with `tool_call` (T3 Code 0.1.14 and later defers most of its tools), and uses `acp-mcp-call` only when neither the tool nor `tool_call` is there, as the whole shell command on its own, never wrapped in `python3`, a subshell or a pipeline, which hide it from T3 (`references/launching.md`, "In T3"). `references/record.md`'s example `gate` version is now `8.9.0`.
+
 ## 8.8.0 (2026-11-28)
 
 - **Visual inspection of live UI captures and `"visual look"` (paired with `long-horizon-orchestrator 5.21.0`; [evidence](evidence.md#visual-review-of-ui-changes-2026-11-28)):**

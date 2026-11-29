@@ -2,7 +2,7 @@
 name: long-horizon-orchestrator
 description: Run a set of long-running agent tasks to completion while the user is away. Launch each task as its own agent (T3 threads on any provider, Claude Code background subagents, or Codex subagents). Get woken automatically when a task finishes or blocks, launch dependent tasks once their prerequisites are merged, and have finished work reviewed, checked and merged into the branch the run started from. End with a plain-language report of what was built and what needs the user. Use whenever the user wants several tasks run in parallel or overnight, asks you to launch, coordinate, chain or babysit agents or follow-up tasks, says "launch everything and merge it", or wants work to continue while they sleep or step away, even if they never say "orchestrate". If no task list exists yet, plan one first and get a single approval.
 metadata:
-  version: 5.21.0
+  version: 5.22.0
 ---
 
 # Long-Horizon Orchestrator
@@ -57,7 +57,7 @@ Read [references/routing.md](references/routing.md) before assigning providers: 
 
 Put everything the user might want to decide into one message, so nothing needs asking later. Write it from [references/contract.md](references/contract.md), which lists every part: the tasks and their waves, how tasks run and how many at once, each task's provider, model, effort and review level, usage and the run's budgets, another active run, the integration branch and merge policy, what blocks a task, pre-flight items, permissions and the computer, older runs to shrink, the estimate and the ledger. It also says when to ask for a second opinion on the plan before you post it.
 
-Ask for approval once. If the user has already said to go ahead ("launch everything now"), treat that as approval and don't wait for a reply. Still post the contract as a chat message before the first launch. It is the user's record of what they agreed to, which models will run, and what the run will use of their subscriptions. The ledger doesn't replace it, because the user reads the chat, not the ledger.
+Ask for approval once. If the user has already said to go ahead ("launch everything now"), treat that as approval and don't wait for a reply; when they did so before discovery, or may step away before the contract is finished, and any task may use the screen, start the keep-awake with `-i -d` at once, before discovery or a second opinion ([references/machine.md](references/machine.md#4-keeping-the-computer-awake)). Still post the contract as a chat message before the first launch. It is the user's record of what they agreed to, which models will run, and what the run will use of their subscriptions. The ledger doesn't replace it, because the user reads the chat, not the ledger.
 
 After approval, do not ask the user anything. When a new decision comes up:
 - If a reversible default is clearly within the contract, take it.

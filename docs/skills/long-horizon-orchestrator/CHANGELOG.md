@@ -1,5 +1,10 @@
 # long-horizon-orchestrator changelog
 
+## 5.22.0 (2026-11-29)
+
+- **Keep the display awake from the first step when approval comes in advance (`L-CR5Y`):** when the owner approves before the contract is written, or may step away before it is finished, and any task may use the screen, the orchestrator now starts `detach caffeinate -i -d` as its very first step, before discovery, the contract or its second opinion, instead of in Prepare (`SKILL.md` step 2, `references/machine.md` section 4, `references/prepare.md`), and checks that `CGSSessionScreenIsLocked` isn't true before launching tasks that may use the screen. In one run, discovery and the contract's second opinion took 19 minutes against a 10-minute display-sleep timer; the display turned off, the session read locked although screen lock was off, `caffeinate -d` started afterwards couldn't wake it, and all five UI tasks stopped with their live UI checks pending.
+- **Prefer T3's deferred tools over `acp-mcp-call`, and keep `acp-mcp-call` a top-level command (`L-DGM5`, paired with `review-gate 8.9.0`):** when a T3 tool is missing from the tool list, the orchestrator and its tasks' report-backs now load it with `tool_search` and run it with `tool_call` first (T3 Code 0.1.14 and later declares a few tools up front and defers the rest), and use `acp-mcp-call` only when neither the tool nor `tool_call` is there, always as the whole shell command on its own and with `path` for `html_preview`/`html_render` (`references/host-t3.md` top note, "Report-back" and "When the run finishes" step 4; `references/final-report.md` "Run map"). In one run, an Antigravity orchestrator's eager tool budget dropped 22 of 91 T3 tools, and an `acp-mcp-call html_render` wrapped in `python3` was never turned into a drawn page, so the run map failed to show.
+
 ## 5.21.0 (2026-11-28)
 
 - **Live UI verification gate and contract-level UI check classification (paired with `review-gate 8.8.0`; [evidence](evidence.md#live-ui-verification-and-visual-review-2026-11-28)):**
