@@ -57,7 +57,7 @@ A finding outside the key that held up as real is a defect the first reviews mis
 
 ## 6. Report
 
-Run `scripts/bench totals` and give the owner its table, all of it: reports delivered, known defects found, blockers, defects only that model found, and its other findings by verdict. Run `scripts/bench pairs` (with `--base <m1,m2>` for the gate's current teams) to report pairwise correlation (Pearson $r$), top pairs, and how many new defects and blockers each model adds to those teams. Then, in a few lines:
+Run `scripts/bench totals` and give the owner its table, all of it: reports delivered, known defects found, blockers, defects only that model found, and its other findings by verdict. Run `scripts/bench pairs` (with `--base <m1,m2>` for the gate's current teams) to report pairwise correlation (Pearson $r$), top pairs, and how many new defects and blockers each model adds to those teams. Whenever a full-set model is added or the set's version changes, rebuild `docs/skills/reviewer-benchmark/correlation-heatmap.png` with `scripts/heatmap` (which uses `excalidraw-drawing`). Then, in a few lines:
 
 - what the numbers can't carry: a share is good to about four points either way on a hundred defects, so name tiers, not an order, and treat small differences in pairwise counts or correlation as noise;
 - which models didn't report in time, and how often;

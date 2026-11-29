@@ -662,34 +662,25 @@ Before T3 Code 0.1.14, an Antigravity session's eager tool budget dropped 22 of 
 
 ## Pairwise correlation and team complementarity (2026-11-29)
 
-Measuring pairwise Pearson correlation ($r$) across the known-defect score vectors (`0`, `0.5`, `1`) of set 1.6 (16 changes, 194 known defects, 27 blockers; computed by `reviewer-benchmark`'s `scripts/bench pairs`) shows how strongly reviewers overlap by family and where vendor boundaries alone mislead:
+Measuring pairwise Pearson correlation ($r$) across the known-defect score vectors (`0`, `0.5`, `1`) of set 1.7 (16 changes, 197 known defects, 27 blockers; computed by `reviewer-benchmark`'s `scripts/bench pairs` and rendered by `scripts/heatmap`) shows how strongly reviewers overlap by family and where vendor boundaries alone mislead:
 
-| Model | Neon (xhigh) | Neon (high) | Hydrogen | Sol (med) | Terra | Opus 5.5 | Sonnet 5.5 | DeepSeek Flash | GLM Flash | Haiku 5.5 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Neon (xhigh)** | – | 0.61 | 0.42 | 0.06 | 0.07 | 0.20 | 0.22 | 0.14 | 0.14 | 0.17 |
-| **Neon (high)** | 0.61 | – | 0.42 | 0.01 | 0.14 | 0.21 | 0.31 | 0.10 | 0.14 | 0.23 |
-| **Hydrogen** | 0.42 | 0.42 | – | -0.03 | 0.08 | 0.20 | 0.28 | 0.27 | 0.19 | 0.29 |
-| **Sol (med)** | 0.06 | 0.01 | -0.03 | – | 0.44 | 0.20 | 0.14 | 0.07 | -0.03 | 0.04 |
-| **Terra** | 0.07 | 0.14 | 0.08 | 0.44 | – | 0.30 | 0.25 | 0.30 | 0.17 | 0.26 |
-| **Opus 5.5** | 0.20 | 0.21 | 0.20 | 0.20 | 0.30 | – | 0.44 | 0.30 | 0.16 | 0.26 |
-| **Sonnet 5.5** | 0.22 | 0.31 | 0.28 | 0.14 | 0.25 | 0.44 | – | 0.52 | 0.13 | 0.34 |
-| **DeepSeek Flash** | 0.14 | 0.10 | 0.27 | 0.07 | 0.30 | 0.30 | 0.52 | – | 0.21 | 0.34 |
-| **GLM Flash** | 0.14 | 0.14 | 0.19 | -0.03 | 0.17 | 0.16 | 0.13 | 0.21 | – | 0.15 |
-| **Haiku 5.5** | 0.17 | 0.23 | 0.29 | 0.04 | 0.26 | 0.26 | 0.34 | 0.34 | 0.15 | – |
+![Reviewer overlap by model family](../reviewer-benchmark/correlation-heatmap.png)
 
-*(In the table above, Neon (xhigh) is the set 1.6 Orchestrator (Neon) run; 0-worker-call inspection in 8.7.0 confirmed those results carry over to plain `gemini-4-neon` at `xhigh`.)*
+*(In the heatmap and table below, Neon (xhigh) is the Orchestrator (Neon) run; 0-worker-call inspection in 8.7.0 confirmed those results carry over to plain `gemini-4-neon` at `xhigh`. Set 1.7 also added Kimi K3.1 Pro at high on OpenCode Go — 42.5/197 (21.6%), 11.5/27 blockers, 3.8% false share, 6.1 min/review, ~7.7% of Go's 5h window and ~1.56% of Go's month per review — and HungerG Free — 30.5/197 (15.5%), 8/27 blockers, 9.1% false share, 4.0 min/review.)*
 
-- **Same-family models cluster tightly ($r \approx 0.42\text{–}0.61$):** Google models correlate 0.42–0.61 with each other, OpenAI's Sol and Terra 0.44, and Anthropic's Opus and Sonnet 0.44. Pairing two models from the same family (`Opus + Sonnet`) catches **74/194 defects and 13/27 blockers** in full.
-- **Google and OpenAI reviewers are nearly independent ($r \approx 0.01\text{–}0.06$):** `Sol (med) + Neon (xhigh)` ($r = 0.06$) catches **146/194 defects and 26/27 blockers** in full, backing Standard's primary cross-family pairing.
-- **Different lab does not guarantee independence:** `DeepSeek V4.1 Flash` correlates **$r = 0.52$ with `Sonnet 5.5`** (higher than `Opus` ↔ `Sonnet`'s 0.44) and $r = 0.30$ with `Opus`, while `GLM-5.3 Flash` correlates only $r = 0.13$ with `Sonnet` and $r = 0.16$ with `Opus`. Even though DeepSeek beats GLM-5.3 Flash solo (41 vs 29.5 defects), GLM-5.3 Flash adds slightly more beside Claude-only teams:
+- **Same-family models cluster tightly ($r \approx 0.41\text{–}0.60$):** Google models correlate 0.41–0.60 with each other, OpenAI's Sol and Terra 0.45, and Anthropic's Opus and Sonnet 0.43. Pairing two models from the same family (`Opus + Sonnet`) catches **75/197 defects and 13/27 blockers** in full.
+- **Google and OpenAI reviewers are nearly independent ($r \approx -0.02\text{–}0.07$):** `Sol (med) + Neon (xhigh)` ($r = 0.06$) catches **148/197 defects and 26/27 blockers** in full, backing Standard's primary cross-family pairing.
+- **Different lab does not guarantee independence:**
+  - `DeepSeek V4.1 Flash` correlates **$r = 0.51$ with `Sonnet 5.5`** (higher than `Opus` ↔ `Sonnet`'s 0.43) and $r = 0.30$ with `Opus`, while `GLM-5.3 Flash` correlates only $r = 0.12$ with `Sonnet` and $r = 0.16$ with `Opus`. Even though DeepSeek beats GLM-5.3 Flash solo (41 vs 29.5 defects), GLM-5.3 Flash adds slightly more beside Claude-only teams.
+  - `Kimi K3.1 Pro` correlates **$r = 0.39$ with `Sol (med)` and $r = 0.40$ with `Terra`** (and `HungerG Free` $r = 0.42$ with `Terra`, $0.36$ with `Kimi K3.1 Pro`), with blocker-heavy detection (`kimi31`: 11.5/27 blockers; `hungerg`: 8/27). Beside `Sol + Neon (xhigh)` where Sol is already reviewing, `kimi31` adds little (+5/+0); beside Claude-only teams when Codex is short (`Opus + Sonnet` or `Sonnet` alone), `kimi31` adds more defects and blockers than any other non-primary model (+17/+4 over `Opus + Sonnet`, +23/+7 over `Sonnet`):
 
-| Reference team | Base (full defects / blockers) | + DeepSeek Flash | + GLM-5.3 Flash | + Opus 5.5 |
-| --- | --- | --- | --- | --- |
-| `Sol (med) + Neon (xhigh)` | 146 / 26 | +7 / +0 (153 / 26; mean $r$ 0.10) | +4 / +1 (150 / 27; mean $r$ 0.06) | +9 / +0 (155 / 26; mean $r$ 0.20) |
-| `Opus 5.5 + Sonnet 5.5` | 74 / 13 | +10 / +1 (84 / 14; mean $r$ 0.41) | +13 / +1 (87 / 14; mean $r$ 0.14) | – |
-| `Sonnet 5.5` alone | 48 / 6 | +12 / +2 (60 / 8; $r$ 0.52) | +17 / +3 (65 / 9; $r$ 0.13) | +26 / +7 (74 / 13; $r$ 0.44) |
+| Reference team | Base (full / blockers) | + Kimi K3.1 Pro | + DeepSeek Flash | + GLM-5.3 Flash | + HungerG Free | + Opus 5.5 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Sol (med) + Neon (xhigh)` | 148 / 26 | +5 / +0 (mean $r$ 0.26) | +7 / +0 (mean $r$ 0.11) | +4 / +1 (mean $r$ 0.06) | +2 / +0 (mean $r$ 0.18) | +9 / +0 (mean $r$ 0.20) |
+| `Opus 5.5 + Sonnet 5.5` | 75 / 13 | **+17 / +4** (92 / 17; mean $r$ 0.22) | +10 / +1 (85 / 14; mean $r$ 0.41) | +13 / +1 (88 / 14; mean $r$ 0.14) | +8 / +2 (83 / 15; mean $r$ 0.23) | – |
+| `Sonnet 5.5` alone | 49 / 6 | **+23 / +7** (72 / 13; $r$ 0.23) | +12 / +2 (61 / 8; $r$ 0.51) | +17 / +3 (66 / 9; $r$ 0.12) | +15 / +6 (64 / 12; $r$ 0.22) | +26 / +7 (75 / 13; $r$ 0.43) |
 
-- **Limits:** 16 changes and 194 defects with one run per model means 3–5 defect gaps between pairs are within noise, and Pearson $r$ is sensitive to differences in base recall rate. Read correlation together with marginal full-defect and blocker gains; this evidence informs future `skill-evolution` proposals without changing `review-gate`'s static tables on its own.
+- **Limits:** 16 changes and 197 defects with one run per model means 3–5 defect gaps between pairs are within noise, and Pearson $r$ is sensitive to differences in base recall rate. Read correlation together with marginal full-defect and blocker gains; this evidence informs future `skill-evolution` proposals without changing `review-gate`'s static tables on its own.
 
 ## Left out
 

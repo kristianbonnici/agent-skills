@@ -3,7 +3,8 @@
 ## 1.3.0 (2026-11-29)
 
 - **`scripts/bench pairs` reports pairwise correlation and marginal team gain** (owner, 2026-11-29): computes the Pearson `r` matrix over known-defect scores (`0`, `0.5`, `1`), the top pairs by full defects found together, and with `--base <m1,m2,...>` how many new full defects and blockers each model adds to a reference team (plus mean and max `r` against the team's members). Supports `--json` and explicit model lists, and shares score loading with `totals`.
-- **Section 6 (`Report`) now includes `bench pairs` alongside `bench totals`** so every new model's overlap with existing reviewers and marginal gain over the gate's teams are measured automatically without ad-hoc scripts.
+- **`scripts/heatmap` builds the docs correlation heatmap via `excalidraw-drawing`** (`docs/skills/reviewer-benchmark/correlation-heatmap.png`), generated directly from `bench totals --json` and `bench pairs --json` with same-family frames and dashed highlights for cross-family pairs with `r >= 0.35`.
+- **Section 6 (`Report`) now includes `bench pairs` alongside `bench totals` and rebuilds the heatmap** whenever a full-set model is added or the set's version changes.
 
 ## 1.2.0 (2026-11-18)
 

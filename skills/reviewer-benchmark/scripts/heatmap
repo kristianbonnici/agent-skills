@@ -1,0 +1,451 @@
+#!/usr/bin/env python3
+"""Build the reviewer-benchmark pairwise correlation heatmap via excalidraw-drawing.
+
+Reads `bench totals --json` and `bench pairs --json`, groups models by family,
+writes an Excalidraw JSON spec, and builds the PNG (and editable .excalidraw
+beside it when --keep-excalidraw is set) with excalidraw-drawing's build.mjs.
+
+Usage:
+  heatmap [--out <path.png>] [--min-share <pct>] [--spec-only <path.json>]
+          [--title <text>] [--date <YYYY-MM-DD>] [--keep-excalidraw] [<model> ...]
+"""
+
+import datetime
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+# Display metadata for known benchmark model IDs: (row_label, col_label, family, family_color).
+# Unknown models fall back to (id, id, "Other", "#71717a") so newly added models always render.
+MODEL_META = {
+    "neon-orch":  ("Neon (xhigh)",   "Neon\n(xhigh)",  "Google",    "#6d28d9"),
+    "neon":       ("Neon (high)",    "Neon\n(high)",   "Google",    "#6d28d9"),
+    "hydrogen":   ("Hydrogen",       "Hydro-\ngen",    "Google",    "#6d28d9"),
+    "sol-medium": ("GPT-6.2 Sol",    "GPT-6.2\nSol",   "OpenAI",    "#18181b"),
+    "terra":      ("GPT-6.1 Terra",  "GPT-6.1\nTerra", "OpenAI",    "#18181b"),
+    "kimi31":     ("Kimi K3.1 Pro",  "Kimi\nK3.1",     "Moonshot",  "#0284c7"),
+    "hungerg":    ("HungerG Free",   "HungerG\nFree",  "Other",     "#71717a"),
+    "opus":       ("Opus 5.5",       "Opus\n5.5",      "Anthropic", "#d97757"),
+    "sonnet":     ("Sonnet 5.5",     "Sonnet\n5.5",    "Anthropic", "#d97757"),
+    "haiku":      ("Haiku 5.5",      "Haiku\n5.5",     "Anthropic", "#d97757"),
+    "deepseek":   ("DeepSeek Flash", "DeepSeek\nFlash","DeepSeek",  "#4d6bfe"),
+    "glm":        ("GLM-5.3 Flash",  "GLM-5.3\nFlash", "Z.AI",      "#0f766e"),
+    "glm53":      ("GLM-5.3",        "GLM\n5.3",       "Z.AI",      "#0f766e"),
+    "minimax":    ("MiniMax M3.1",   "MiniMax\nM3.1",  "MiniMax",   "#b45309"),
+    "muse":       ("Muse Spark 1.3", "Muse\nSpark",    "Muse",      "#be185d"),
+    "hy4flash":   ("Hy4 Flash",      "Hy4\nFlash",     "Hy",        "#4f46e5"),
+}
+
+FAMILY_ORDER = ("Google", "OpenAI", "Moonshot", "Anthropic", "DeepSeek", "Z.AI", "MiniMax", "Muse", "Hy", "Other")
+
+# Diverging palette: Coral-Rose (independent) <-> Alabaster (0.20) <-> Deep Violet (alike)
+COLOR_STOPS = [
+    (0.00, (190,  24,  62)),
+    (0.07, (235,  90, 108)),
+    (0.14, (250, 186, 192)),
+    (0.20, (246, 247, 249)),
+    (0.29, (217, 210, 248)),
+    (0.41, (147, 129, 236)),
+    (0.52, (101,  72, 214)),
+    (0.62, ( 68,  38, 168)),
+]
+
+
+def rgb_to_hex(rgb):
+    return "#{:02x}{:02x}{:02x}".format(*rgb)
+
+
+def interp_color(val):
+    if val is None:
+        return (233, 236, 239)
+    if val <= COLOR_STOPS[0][0]:
+        return COLOR_STOPS[0][1]
+    if val >= COLOR_STOPS[-1][0]:
+        return COLOR_STOPS[-1][1]
+    for (v0, c0), (v1, c1) in zip(COLOR_STOPS, COLOR_STOPS[1:]):
+        if v0 <= val <= v1:
+            t = (val - v0) / (v1 - v0)
+            return tuple(int(round(a + t * (b - a))) for a, b in zip(c0, c1))
+    return COLOR_STOPS[-1][1]
+
+
+def rel_luminance(rgb):
+    def ch(c):
+        s = c / 255.0
+        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+    r, g, b = rgb
+    return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+
+
+def text_color_for(rgb):
+    lum = rel_luminance(rgb)
+    c_white = (1.0 + 0.05) / (lum + 0.05)
+    l_ink = rel_luminance((24, 24, 27))
+    c_ink = (max(lum, l_ink) + 0.05) / (min(lum, l_ink) + 0.05)
+    return "#ffffff" if c_white > c_ink else "#18181b"
+
+
+def fmt_r(val):
+    if val is None:
+        return "-"
+    s = f"{val:.2f}"
+    return "0.00" if s == "-0.00" else s
+
+
+def meta_for(mid):
+    if mid in MODEL_META:
+        return MODEL_META[mid]
+    col = mid if len(mid) <= 9 else mid[:8] + "\n" + mid[8:16]
+    return (mid, col, "Other", "#71717a")
+
+
+def parse_args(argv):
+    opts = {"out": None, "min_share": 15.0, "spec_only": None, "title": "Reviewer overlap by model family",
+            "date": datetime.date.today().isoformat(), "keep_excalidraw": False, "models": []}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help"):
+            print(__doc__.strip())
+            sys.exit(0)
+        elif a in ("--out", "--spec-only", "--title", "--date") and i + 1 < len(argv):
+            opts[a[2:].replace("-", "_")] = argv[i + 1]
+            i += 2
+        elif a == "--min-share" and i + 1 < len(argv):
+            try:
+                opts["min_share"] = float(argv[i + 1])
+            except ValueError:
+                sys.exit("heatmap: --min-share expects a number")
+            i += 2
+        elif a == "--keep-excalidraw":
+            opts["keep_excalidraw"] = True
+            i += 1
+        elif a.startswith("-"):
+            sys.exit(f"heatmap: unknown option {a}\n\n" + __doc__.strip())
+        else:
+            opts["models"].append(a)
+            i += 1
+    return opts
+
+
+def run_bench(bench_script, *args):
+    done = subprocess.run([sys.executable, bench_script, *args], capture_output=True, text=True)
+    if done.returncode != 0:
+        sys.stderr.write(done.stderr or f"heatmap: bench {' '.join(args)} failed\n")
+        sys.exit(done.returncode)
+    return json.loads(done.stdout)
+
+
+def build_spec(totals_data, pairs_data, chosen_ids, title, date_str):
+    share_of = {r["model"]: r["known_share"] for r in totals_data["models"]}
+    known_of = {r["model"]: r["known"] for r in totals_data["models"]}
+    corr = pairs_data["correlation"]
+
+    # Sort models into contiguous family blocks, then by known defects descending.
+    fam_rank = {f: idx for idx, f in enumerate(FAMILY_ORDER)}
+    ordered = sorted(
+        chosen_ids,
+        key=lambda m: (fam_rank.get(meta_for(m)[2], len(FAMILY_ORDER)), -known_of.get(m, 0), m),
+    )
+
+    n = len(ordered)
+    if n < 2:
+        sys.exit("heatmap: need at least two models to draw a correlation matrix")
+
+    cell_w = 64 if n <= 12 else 56
+    cell_h = 46 if n <= 12 else 42
+    gap = 6
+    fam_gap = 10
+    grid_x = 188
+    grid_y = 66
+
+    # Compute extra family spacing between adjacent models from different families.
+    fams = [meta_for(m)[2] for m in ordered]
+    offsets = [0]
+    for i in range(1, n):
+        offsets.append(offsets[-1] + (fam_gap if fams[i] != fams[i - 1] else 0))
+
+    def col_x(j):
+        return grid_x + j * (cell_w + gap) + offsets[j]
+
+    def row_y(i):
+        return grid_y + i * (cell_h + gap) + offsets[i]
+
+    right_edge = col_x(n - 1) + cell_w
+    grid_bottom = row_y(n - 1) + cell_h
+    elements = []
+
+    # 1. Column headers
+    for j, mid in enumerate(ordered):
+        _, col_lbl, _, _ = meta_for(mid)
+        lines = col_lbl.split("\n")
+        hy = 24 if len(lines) == 1 else 6
+        elements.append({
+            "type": "text",
+            "id": f"col_{j}",
+            "x": col_x(j) + cell_w / 2,
+            "y": hy,
+            "fontSize": 13,
+            "align": "center",
+            "color": "#18181b",
+            "text": col_lbl,
+        })
+
+    # 2. Row labels (model name + family dot)
+    for i, mid in enumerate(ordered):
+        row_lbl, _, _, lcol = meta_for(mid)
+        cy = row_y(i) + cell_h / 2
+        elements.append({
+            "type": "ellipse",
+            "id": f"dot_{i}",
+            "x": 8,
+            "y": cy - 5,
+            "width": 10,
+            "height": 10,
+            "backgroundColor": lcol,
+            "strokeColor": lcol,
+            "fillStyle": "solid",
+            "strokeWidth": 1,
+            "roughness": 0.3,
+        })
+        elements.append({
+            "type": "text",
+            "id": f"row_{i}",
+            "x": 26,
+            "y": cy - 10,
+            "fontSize": 15,
+            "color": "#18181b",
+            "text": row_lbl,
+        })
+
+    # 3. Matrix cells
+    for i, a in enumerate(ordered):
+        for j, b in enumerate(ordered):
+            if i == j:
+                continue
+            r = corr.get(a, {}).get(b)
+            rgb = interp_color(r)
+            border_rgb = tuple(max(0, c - 24) for c in rgb)
+            same_fam = fams[i] == fams[j] and fams[i] != "Other"
+            high_cross = (not same_fam) and (r is not None) and (r >= 0.35)
+            cx, cy = col_x(j), row_y(i)
+            elements.append({
+                "type": "rectangle",
+                "id": f"c_{i}_{j}",
+                "x": cx,
+                "y": cy,
+                "width": cell_w,
+                "height": cell_h,
+                "backgroundColor": rgb_to_hex(rgb),
+                "strokeColor": rgb_to_hex(border_rgb),
+                "strokeWidth": 1,
+                "roughness": 0.4,
+                "sharp": True,
+                "label": {
+                    "text": fmt_r(r),
+                    "fontSize": 13,
+                    "color": text_color_for(rgb),
+                },
+            })
+            if high_cross:
+                elements.append({
+                    "type": "rectangle",
+                    "id": f"hx_{i}_{j}",
+                    "x": cx - 2,
+                    "y": cy - 2,
+                    "width": cell_w + 4,
+                    "height": cell_h + 4,
+                    "backgroundColor": "transparent",
+                    "strokeColor": "#18181b",
+                    "strokeWidth": 1.5,
+                    "strokeStyle": "dashed",
+                    "roughness": 0.4,
+                    "sharp": True,
+                })
+
+    # 4. Contiguous same-family frames (for families with >=2 models)
+    i = 0
+    while i < n:
+        j = i
+        while j + 1 < n and fams[j + 1] == fams[i]:
+            j += 1
+        if j > i and fams[i] != "Other":
+            lcol = meta_for(ordered[i])[3]
+            bx = col_x(i) - 3
+            by = row_y(i) - 3
+            bw = (col_x(j) + cell_w) - col_x(i) + 6
+            bh = (row_y(j) + cell_h) - row_y(i) + 6
+            elements.append({
+                "type": "rectangle",
+                "id": f"fam_{fams[i]}_{i}",
+                "x": bx,
+                "y": by,
+                "width": bw,
+                "height": bh,
+                "backgroundColor": "transparent",
+                "strokeColor": lcol,
+                "strokeWidth": 2,
+                "roughness": 0.45,
+                "sharp": True,
+            })
+        i = j + 1
+
+    # 5. Legend
+    leg_y = grid_bottom + 36
+    leg_vals = [0.00, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60]
+    sw_w, sw_h, sw_gap = 44, 18, 6
+    leg_total_w = len(leg_vals) * sw_w + (len(leg_vals) - 1) * sw_gap
+    leg_x = right_edge - leg_total_w
+
+    elements.append({
+        "type": "text",
+        "id": "leg_note",
+        "x": 8,
+        "y": leg_y - 2,
+        "fontSize": 13,
+        "color": "#495057",
+        "text": "Solid box: same family · Dashed box: cross-family r >= 0.35",
+    })
+    elements.append({
+        "type": "text",
+        "id": "leg_left",
+        "x": leg_x,
+        "y": leg_y - 22,
+        "fontSize": 14,
+        "color": "#be183e",
+        "text": "independent",
+    })
+    elements.append({
+        "type": "text",
+        "id": "leg_right",
+        "x": right_edge - 34,
+        "y": leg_y - 22,
+        "fontSize": 14,
+        "color": "#5b21b6",
+        "text": "alike",
+    })
+    for k, lv in enumerate(leg_vals):
+        sx = leg_x + k * (sw_w + sw_gap)
+        rgb = interp_color(lv)
+        border_rgb = tuple(max(0, c - 24) for c in rgb)
+        elements.append({
+            "type": "rectangle",
+            "id": f"leg_sw_{k}",
+            "x": sx,
+            "y": leg_y,
+            "width": sw_w,
+            "height": sw_h,
+            "backgroundColor": rgb_to_hex(rgb),
+            "strokeColor": rgb_to_hex(border_rgb),
+            "strokeWidth": 1,
+            "roughness": 0.35,
+            "sharp": True,
+        })
+        if k in (0, 2, 4, 6):
+            tick = "0.2 (avg)" if k == 2 else (f"{lv:.1f}" if k < 6 else "0.6+")
+            elements.append({
+                "type": "text",
+                "id": f"leg_tk_{k}",
+                "x": sx + sw_w / 2,
+                "y": leg_y + sw_h + 4,
+                "fontSize": 13,
+                "align": "center",
+                "color": "#495057",
+                "text": tick,
+            })
+
+    width = max(920, int(right_edge + 120))
+    return {
+        "width": width,
+        "title": title,
+        "titleFont": "iowan-inked",
+        "format": "fit",
+        "frame": False,
+        "panels": [{
+            "id": "heatmap",
+            "span": 2,
+            "elements": elements,
+        }],
+        "footer": (
+            f"Reviewer benchmark set {pairs_data['set']} ({pairs_data['changes']} changes, "
+            f"{pairs_data['defects']} defects, {date_str}) · Pearson r on known-defect scores (0, 0.5, 1)"
+        ),
+    }
+
+
+def find_builder(repo_root):
+    candidates = [repo_root]
+    common = subprocess.run(["git", "-C", repo_root, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                            capture_output=True, text=True)
+    if common.returncode == 0:
+        main_root = os.path.dirname(common.stdout.strip())
+        if main_root and main_root not in candidates:
+            candidates.append(main_root)
+    for root in candidates:
+        build = os.path.join(root, "skills", "excalidraw-drawing", "scripts", "build.mjs")
+        runtime = os.path.join(root, "runtime", "excalidraw", "node_modules")
+        if os.path.isfile(build) and os.path.isdir(runtime):
+            return build
+    return os.path.join(repo_root, "skills", "excalidraw-drawing", "scripts", "build.mjs")
+
+
+def main(argv):
+    opts = parse_args(argv)
+    here = os.path.dirname(os.path.realpath(__file__))
+    bench_script = os.path.join(here, "bench")
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(here)))
+    build_mjs = find_builder(repo_root)
+
+    totals_data = run_bench(bench_script, "totals", "--json")
+    if opts["models"]:
+        chosen = opts["models"]
+    else:
+        n_changes = totals_data["changes"]
+        chosen = [
+            r["model"] for r in totals_data["models"]
+            if r["tried"] == n_changes and r["reports"] > 0 and r["known_share"] >= opts["min_share"]
+        ]
+    if len(chosen) < 2:
+        sys.exit(f"heatmap: fewer than 2 models matched (min-share={opts['min_share']})")
+
+    pairs_data = run_bench(bench_script, "pairs", "--json", *chosen)
+    spec = build_spec(totals_data, pairs_data, [m["model"] for m in pairs_data["models"]], opts["title"], opts["date"])
+
+    if opts["spec_only"]:
+        out_spec = opts["spec_only"]
+        os.makedirs(os.path.dirname(os.path.abspath(out_spec)), exist_ok=True)
+        with open(out_spec, "w", encoding="utf-8") as handle:
+            json.dump(spec, handle, indent=2)
+            handle.write("\n")
+        print(f"wrote spec: {out_spec} ({len(pairs_data['models'])} models)")
+        return 0
+
+    out_png = opts["out"] or os.path.join(repo_root, "docs", "skills", "reviewer-benchmark", "correlation-heatmap.png")
+    out_png = os.path.abspath(out_png)
+    if not os.path.isfile(build_mjs):
+        sys.exit(f"heatmap: excalidraw-drawing builder not found at {build_mjs}")
+
+    with tempfile.TemporaryDirectory(prefix="bench-heatmap-") as tmp:
+        spec_path = os.path.join(tmp, "page.json")
+        with open(spec_path, "w", encoding="utf-8") as handle:
+            json.dump(spec, handle, indent=2)
+        done = subprocess.run(["node", build_mjs, spec_path], capture_output=True, text=True)
+        if done.returncode != 0:
+            sys.stderr.write(done.stdout + done.stderr)
+            sys.exit(done.returncode)
+        os.makedirs(os.path.dirname(out_png), exist_ok=True)
+        shutil.copy2(os.path.join(tmp, "page.png"), out_png)
+        if opts["keep_excalidraw"]:
+            out_ex = os.path.splitext(out_png)[0] + ".excalidraw"
+            shutil.copy2(os.path.join(tmp, "page.excalidraw"), out_ex)
+            print(f"wrote: {out_png} and {out_ex}")
+        else:
+            print(f"wrote: {out_png} ({len(pairs_data['models'])} models, set {pairs_data['set']})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
