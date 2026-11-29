@@ -58,7 +58,8 @@ key. --json prints the same as JSON.
 
 pairs: pairwise Pearson correlation (r) across known defect scores, top pairs by full defects found together,
 and with --base <m1,m2,...>, how many new defects and blockers each model adds to that team. By default it
-compares models that tried every change and delivered at least one scored review. --json prints the same.
+compares models that tried every change, have at least one scored review, and have no unscored or uncovered
+reports. Explicit comparisons evaluate only defects covered by every compared model. --json prints the same.
 
 Exit 0: done; 64: a mistake in the command or in a file it was given; 69: a tool a model needs isn't
 installed.
@@ -611,11 +612,15 @@ def load_summary(data):
             s["seconds"] += meta.get("seconds", 0)
             report = scores.get(name)
             if state == "none":
+                for n in defects:
+                    scores_by_model[name][(change, n)] = 0
                 continue
             if not isinstance(report, dict) or report.get("review") != meta["id"]:
                 s["unscored"] += 1          # no score, or the score of another review of this change
                 continue
             if not report.get("is_review", True):
+                for n in defects:
+                    scores_by_model[name][(change, n)] = 0
                 continue
             known = report.get("known") if isinstance(report.get("known"), dict) else {}
             if sorted(known) != sorted(defects):
@@ -627,7 +632,8 @@ def load_summary(data):
                 s["points"] += score
                 s["blockers"] += score if defect.get("tag") == "blocker" else 0
                 s["hits"] += bool(score)
-                scores_by_model[name][(change, n)] = score
+                if n in known:
+                    scores_by_model[name][(change, n)] = score
                 if score == 1:
                     hits[(change, n)][name] = True
             for other in report.get("others", []) if isinstance(report.get("others"), list) else []:
@@ -762,7 +768,7 @@ def pairs(data, as_json, bases, chosen):
         for name in team:
             require_model(name)
 
-    skipped_partial, skipped_none = [], []
+    skipped_partial, skipped_incomplete, skipped_none = [], [], []
     if chosen:
         seen, included = set(), []
         for name in chosen:
@@ -775,6 +781,13 @@ def pairs(data, as_json, bases, chosen):
         for name, s in sorted(stats.items(), key=lambda item: (-item[1]["points"], item[0])):
             if s["tried"] < n_changes:
                 skipped_partial.append(f"{name} ({s['tried']} of {n_changes})")
+            elif s["unscored"] or s["uncovered"]:
+                parts = []
+                if s["unscored"]:
+                    parts.append(f"{s['unscored']} unscored")
+                if s["uncovered"]:
+                    parts.append(f"{s['uncovered']} uncovered")
+                skipped_incomplete.append(f"{name} ({', '.join(parts)})")
             elif s["reports"] == 0:
                 skipped_none.append(name)
             else:
@@ -784,22 +797,29 @@ def pairs(data, as_json, bases, chosen):
     for team in bases:
         needed.update(team)
 
-    vecs, full_hits, blocker_hits = {}, {}, {}
+    coverage, full_hits, blocker_hits = {}, {}, {}
+    defect_keys = [(ch, did) for ch, did, _ in defect_list]
+    blocker_keys = {(ch, did) for ch, did, is_b in defect_list if is_b}
     for name in needed:
         mscores = scores_by_model[name]
-        vecs[name] = [float(mscores.get((ch, did), 0)) for ch, did, _ in defect_list]
-        full_hits[name] = {(ch, did) for ch, did, _ in defect_list if mscores.get((ch, did), 0) == 1}
-        blocker_hits[name] = {(ch, did) for ch, did, is_b in defect_list if is_b and (ch, did) in full_hits[name]}
+        coverage[name] = {k for k in defect_keys if k in mscores}
+        full_hits[name] = {k for k in coverage[name] if mscores[k] == 1}
+        blocker_hits[name] = full_hits[name] & blocker_keys
 
-    corr_cache = {}
+    corr_cache, common_cache = {}, {}
     for a in needed:
         for b in needed:
             if a == b:
                 corr_cache[(a, b)] = 1.0
+                common_cache[(a, b)] = len(coverage[a])
             elif (b, a) in corr_cache:
                 corr_cache[(a, b)] = corr_cache[(b, a)]
+                common_cache[(a, b)] = common_cache[(b, a)]
             else:
-                corr_cache[(a, b)] = pearson(vecs[a], vecs[b])
+                common = [k for k in defect_keys if k in coverage[a] and k in coverage[b]]
+                common_cache[(a, b)] = len(common)
+                corr_cache[(a, b)] = pearson([float(scores_by_model[a][k]) for k in common],
+                                             [float(scores_by_model[b][k]) for k in common])
 
     def round_r(r):
         if r is None:
@@ -812,40 +832,47 @@ def pairs(data, as_json, bases, chosen):
     pair_rows = []
     for idx, a in enumerate(included):
         for b in included[idx + 1:]:
-            union_d = full_hits[a] | full_hits[b]
-            union_b = blocker_hits[a] | blocker_hits[b]
-            shared = len(full_hits[a] & full_hits[b])
+            common_set = coverage[a] & coverage[b]
+            union_d = (full_hits[a] | full_hits[b]) & common_set
+            union_b = (blocker_hits[a] | blocker_hits[b]) & common_set
+            shared = len(full_hits[a] & full_hits[b] & common_set)
             pair_rows.append({"models": [a, b], "defects": len(union_d), "blockers": len(union_b),
-                              "shared": shared, "r": round_r(corr_cache[(a, b)])})
+                              "shared": shared, "compared": len(common_set), "r": round_r(corr_cache[(a, b)])})
     pair_rows.sort(key=lambda row: (-row["defects"], -row["blockers"], row["models"][0], row["models"][1]))
 
     base_rows = []
     for team in bases:
-        base_d = set().union(*(full_hits[m] for m in team)) if team else set()
-        base_b = set().union(*(blocker_hits[m] for m in team)) if team else set()
+        base_cov = set.intersection(*(coverage[m] for m in team)) if team else set()
+        base_d = set().union(*(full_hits[m] for m in team)) & base_cov if team else set()
+        base_b = set().union(*(blocker_hits[m] for m in team)) & base_cov if team else set()
         team_set = set(team)
         additions = []
         for cand in included:
             if cand in team_set:
                 continue
-            added_d = len(full_hits[cand] - base_d)
-            added_b = len(blocker_hits[cand] - base_b)
+            common_set = base_cov & coverage[cand]
+            base_d_c = base_d & common_set
+            base_b_c = base_b & common_set
+            added_d = len((full_hits[cand] & common_set) - base_d_c)
+            added_b = len((blocker_hits[cand] & common_set) - base_b_c)
             rs = [corr_cache[(cand, b)] for b in team if corr_cache[(cand, b)] is not None]
             mean_r = sum(rs) / len(rs) if rs else None
             max_r = max(rs) if rs else None
             additions.append({"model": cand, "added_defects": added_d, "added_blockers": added_b,
-                              "total_defects": len(base_d) + added_d, "total_blockers": len(base_b) + added_b,
-                              "mean_r": round_r(mean_r), "max_r": round_r(max_r)})
+                              "total_defects": len(base_d_c) + added_d, "total_blockers": len(base_b_c) + added_b,
+                              "compared": len(common_set), "mean_r": round_r(mean_r), "max_r": round_r(max_r)})
         additions.sort(key=lambda row: (-row["added_defects"], -row["added_blockers"],
                                         row["mean_r"] if row["mean_r"] is not None else 2.0, row["model"]))
-        base_rows.append({"base": team, "defects": len(base_d), "blockers": len(base_b), "additions": additions})
+        base_rows.append({"base": team, "defects": len(base_d), "blockers": len(base_b),
+                          "compared": len(base_cov), "additions": additions})
 
     model_rows = [{"model": m, "tried": stats[m]["tried"], "reports": stats[m]["reports"],
                    "known": stats[m]["points"], "full": len(full_hits[m]), "blockers": len(blocker_hits[m]),
-                   "unscored": stats[m]["unscored"], "uncovered": stats[m]["uncovered"]} for m in included]
+                   "coverage": len(coverage[m]), "unscored": stats[m]["unscored"],
+                   "uncovered": stats[m]["uncovered"]} for m in included]
     result = {"set": found["version"], "changes": n_changes, "defects": total, "blockers": blockers,
               "models": model_rows, "correlation": corr_json, "pairs": pair_rows, "bases": base_rows,
-              "skipped": {"partial": skipped_partial, "no_reports": skipped_none}}
+              "skipped": {"partial": skipped_partial, "incomplete": skipped_incomplete, "no_reports": skipped_none}}
     if as_json:
         json.dump(result, sys.stdout, indent=1)
         print()
@@ -872,37 +899,56 @@ def pairs(data, as_json, bases, chosen):
             print()
             shown = pair_rows[:10]
             heading = f"Top {len(shown)} pairs" if len(pair_rows) > len(shown) else "Pairs"
+            show_cov = any(row["compared"] < total for row in shown)
             print(f"{heading} (found in full):")
-            ptable = [("Pair", "Defects", "Blockers", "Shared", "r")]
+            ptable = [("Pair", "Defects", "Blockers", "Shared", "Compared", "r") if show_cov
+                      else ("Pair", "Defects", "Blockers", "Shared", "r")]
             for row in shown:
-                ptable.append((f"{row['models'][0]} + {row['models'][1]}", f"{row['defects']} of {total}",
-                               f"{row['blockers']} of {blockers}", str(row["shared"]), fmt_r(row["r"])))
+                if show_cov:
+                    ptable.append((f"{row['models'][0]} + {row['models'][1]}", f"{row['defects']} of {row['compared']}",
+                                   f"{row['blockers']} of {blockers}", str(row["shared"]),
+                                   f"{row['compared']} of {total}", fmt_r(row["r"])))
+                else:
+                    ptable.append((f"{row['models'][0]} + {row['models'][1]}", f"{row['defects']} of {total}",
+                                   f"{row['blockers']} of {blockers}", str(row["shared"]), fmt_r(row["r"])))
             print_table(ptable)
         for brow in base_rows:
             print()
             label = " + ".join(brow["base"])
-            print(f"Adding to {label} ({brow['defects']} of {total} defects, {brow['blockers']} of {blockers} blockers):")
+            cov_note = f", {brow['compared']} of {total} defects covered" if brow["compared"] < total else ""
+            print(f"Adding to {label} ({brow['defects']} of {brow['compared']} defects, "
+                  f"{brow['blockers']} of {blockers} blockers{cov_note}):")
             if not brow["additions"]:
                 print("  (no other models to add)")
             else:
-                btable = [("Model", "+Defects", "+Blockers", "Total", "Blockers", "Mean r", "Max r")]
+                show_cov = brow["compared"] < total or any(a["compared"] < total for a in brow["additions"])
+                btable = [("Model", "+Defects", "+Blockers", "Total", "Blockers", "Compared", "Mean r", "Max r") if show_cov
+                          else ("Model", "+Defects", "+Blockers", "Total", "Blockers", "Mean r", "Max r")]
                 for add in brow["additions"]:
-                    btable.append((add["model"], f"+{add['added_defects']}", f"+{add['added_blockers']}",
-                                   f"{add['total_defects']} of {total}", f"{add['total_blockers']} of {blockers}",
-                                   fmt_r(add["mean_r"]), fmt_r(add["max_r"])))
+                    if show_cov:
+                        btable.append((add["model"], f"+{add['added_defects']}", f"+{add['added_blockers']}",
+                                       f"{add['total_defects']} of {add['compared']}", f"{add['total_blockers']} of {blockers}",
+                                       f"{add['compared']} of {total}", fmt_r(add["mean_r"]), fmt_r(add["max_r"])))
+                    else:
+                        btable.append((add["model"], f"+{add['added_defects']}", f"+{add['added_blockers']}",
+                                       f"{add['total_defects']} of {total}", f"{add['total_blockers']} of {blockers}",
+                                       fmt_r(add["mean_r"]), fmt_r(add["max_r"])))
                 print_table(btable)
 
     print()
-    print("Pearson r: correlation of each model's defect scores (0, 0.5, 1) across all known defects; lower means "
-          "more independent finds. Pairs and +Defects/+Blockers count defects found in full (score 1).")
+    print("Pearson r: correlation of each model's defect scores (0, 0.5, 1) across covered known defects; lower means "
+          "more independent finds. Pairs and +Defects/+Blockers count defects found in full (score 1) on defects "
+          "covered by every compared model.")
     if skipped_partial:
         print("Left out (tried only part of the set): " + ", ".join(skipped_partial) + ".")
+    if skipped_incomplete:
+        print("Left out (unscored or uncovered reports): " + ", ".join(skipped_incomplete) + ".")
     if skipped_none:
         print("Left out (no scored reports): " + ", ".join(skipped_none) + ".")
     checked = sorted(needed)
     partial_in = [f"{m} ({stats[m]['tried']} of {n_changes})" for m in checked if stats[m]["tried"] < n_changes]
     if partial_in:
-        print("Tried only part of the set, so their overlap is low by that much: " + ", ".join(partial_in) + ".")
+        print("Tried only part of the set, so comparisons use only their covered defects: " + ", ".join(partial_in) + ".")
     for field, text in (("unscored", "Reports not scored yet"),
                         ("uncovered", "Scores that don't cover their key's defects (a defect added since, not scored)"),
                         ("failed", "Reviews that failed"),

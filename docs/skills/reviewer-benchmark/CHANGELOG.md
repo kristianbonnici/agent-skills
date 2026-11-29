@@ -2,9 +2,9 @@
 
 ## 1.3.0 (2026-11-29)
 
-- **`scripts/bench pairs` reports pairwise correlation and marginal team gain** (owner, 2026-11-29): computes the Pearson `r` matrix over known-defect scores (`0`, `0.5`, `1`), the top pairs by full defects found together, and with `--base <m1,m2,...>` how many new full defects and blockers each model adds to a reference team (plus mean and max `r` against the team's members). Supports `--json` and explicit model lists, and shares score loading with `totals`.
-- **`scripts/heatmap` builds the docs correlation heatmap via `excalidraw-drawing`** (`docs/skills/reviewer-benchmark/correlation-heatmap.png`), generated directly from `bench totals --json` and `bench pairs --json` with same-family frames and dashed highlights for cross-family pairs with `r >= 0.35`.
-- **Section 6 (`Report`) now includes `bench pairs` alongside `bench totals` and rebuilds the heatmap** whenever a full-set model is added or the set's version changes.
+- **`scripts/bench pairs` reports pairwise correlation and marginal team gain** (owner, 2026-11-29): computes the Pearson `r` matrix over covered known-defect scores (`0`, `0.5`, `1`), the top pairs by full defects found together, and with `--base <m1,m2,...>` how many new full defects and blockers each model adds to a reference team (plus mean and max `r` against the team's members). Excludes models with unscored or uncovered reports by default and intersects covered defects on explicit comparisons so missing scores never inflate team gains. Supports `--json` and explicit model lists, and shares score loading with `totals`.
+- **`scripts/heatmap` builds the docs correlation heatmap via `excalidraw-drawing`** (`docs/skills/reviewer-benchmark/correlation-heatmap.png`), generated directly from `bench totals --json` and `bench pairs --json` with portable bundled Excalifont, same-family frames, dashed highlights for cross-family pairs with `r >= 0.35`, refusal of incomplete models, and required `--label <id>=<Display Name>` for unknown model IDs so private aliases cannot leak into public docs.
+- **Section 6 (`Report`) now includes `bench pairs` alongside `bench totals` and rebuilds the heatmap** on a branch of the skills repository (never leaving the main checkout dirty) whenever a full-set model is added or the set's version changes.
 
 ## 1.2.0 (2026-11-18)
 

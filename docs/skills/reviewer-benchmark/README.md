@@ -46,9 +46,9 @@ Solo recall hides which models catch the same bugs and which ones complement eac
 - **Top pairs:** the pairs with the most known defects found in full together, with their combined blockers, shared defects, and `r`.
 - **Marginal gain (`--base <m1,m2,...>`):** for each named team (repeatable), how many new full defects (`+Defects`) and blockers (`+Blockers`) each other model adds to that team, with its mean and max `r` against the team's members.
 
-By default `bench pairs` includes models that tried every change and delivered at least one scored review; pass model names to narrow or include partial models, or `--json` for machine-readable output.
+By default `bench pairs` includes only complete models (tried every change, at least one scored review, zero unscored or uncovered reports). Explicit comparisons evaluate only defects covered by every compared model and print the covered count when partial; pass `--json` for machine-readable output.
 
-`scripts/heatmap` turns `bench totals --json` and `bench pairs --json` into an Excalidraw heatmap (via `excalidraw-drawing`) at `docs/skills/reviewer-benchmark/correlation-heatmap.png`, rebuilt whenever a full-set model is added or the set's version changes:
+`scripts/heatmap` turns `bench totals --json` and `bench pairs --json` into an Excalidraw heatmap (via `excalidraw-drawing`, refusing incomplete models and unknown model IDs without `--label`), rebuilt into `docs/skills/reviewer-benchmark/correlation-heatmap.png` on a branch of the skills repository whenever a full-set model is added or the set's version changes:
 
 ![Reviewer overlap by model family](correlation-heatmap.png)
 

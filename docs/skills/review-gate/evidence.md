@@ -664,12 +664,12 @@ Before T3 Code 0.1.14, an Antigravity session's eager tool budget dropped 22 of 
 
 Measuring pairwise Pearson correlation ($r$) across the known-defect score vectors (`0`, `0.5`, `1`) of set 1.7 (16 changes, 197 known defects, 27 blockers; computed by `reviewer-benchmark`'s `scripts/bench pairs` and rendered by `scripts/heatmap`) shows how strongly reviewers overlap by family and where vendor boundaries alone mislead:
 
-![Reviewer overlap by model family](../reviewer-benchmark/correlation-heatmap.png)
+![Reviewer overlap by model family (Set 1.7)](set-1.7-correlation-heatmap.png)
 
 *(In the heatmap and table below, Neon (xhigh) is the Orchestrator (Neon) run; 0-worker-call inspection in 8.7.0 confirmed those results carry over to plain `gemini-4-neon` at `xhigh`. Set 1.7 also added Kimi K3.1 Pro at high on OpenCode Go — 42.5/197 (21.6%), 11.5/27 blockers, 3.8% false share, 6.1 min/review, ~7.7% of Go's 5h window and ~1.56% of Go's month per review — and HungerG Free — 30.5/197 (15.5%), 8/27 blockers, 9.1% false share, 4.0 min/review.)*
 
 - **Same-family models cluster tightly ($r \approx 0.41\text{–}0.60$):** Google models correlate 0.41–0.60 with each other, OpenAI's Sol and Terra 0.45, and Anthropic's Opus and Sonnet 0.43. Pairing two models from the same family (`Opus + Sonnet`) catches **75/197 defects and 13/27 blockers** in full.
-- **Google and OpenAI reviewers are nearly independent ($r \approx -0.02\text{–}0.07$):** `Sol (med) + Neon (xhigh)` ($r = 0.06$) catches **148/197 defects and 26/27 blockers** in full, backing Standard's primary cross-family pairing.
+- **Google and OpenAI reviewers stay low-correlation ($r \approx -0.02\text{–}0.14$):** `Sol (med) + Neon (xhigh)` ($r = 0.06$) catches **148/197 defects and 26/27 blockers** in full, backing Standard's primary cross-family pairing.
 - **Different lab does not guarantee independence:**
   - `DeepSeek V4.1 Flash` correlates **$r = 0.51$ with `Sonnet 5.5`** (higher than `Opus` ↔ `Sonnet`'s 0.43) and $r = 0.30$ with `Opus`, while `GLM-5.3 Flash` correlates only $r = 0.12$ with `Sonnet` and $r = 0.16$ with `Opus`. Even though DeepSeek beats GLM-5.3 Flash solo (41 vs 29.5 defects), GLM-5.3 Flash adds slightly more beside Claude-only teams.
   - `Kimi K3.1 Pro` correlates **$r = 0.39$ with `Sol (med)` and $r = 0.40$ with `Terra`** (and `HungerG Free` $r = 0.42$ with `Terra`, $0.36$ with `Kimi K3.1 Pro`), with blocker-heavy detection (`kimi31`: 11.5/27 blockers; `hungerg`: 8/27). Beside `Sol + Neon (xhigh)` where Sol is already reviewing, `kimi31` adds little (+5/+0); beside Claude-only teams when Codex is short (`Opus + Sonnet` or `Sonnet` alone), `kimi31` adds more defects and blockers than any other non-primary model (+17/+4 over `Opus + Sonnet`, +23/+7 over `Sonnet`):

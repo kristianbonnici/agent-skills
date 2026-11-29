@@ -69,15 +69,15 @@ paid models the review gate uses, as references. Its numbers are in
 
 ## Pairwise correlation and team gain (2026-11-29)
 
-Comparing per-defect score vectors across set 1.6 (16 changes, 194 known defects, 27 blockers; full matrix in
-[review-gate's evidence](../review-gate/evidence.md#pairwise-correlation-and-team-complementarity-2026-11-29))
+Comparing per-defect score vectors across set 1.7 (16 changes, 197 known defects, 27 blockers; heatmap and team
+tables in [review-gate's evidence](../review-gate/evidence.md#pairwise-correlation-and-team-complementarity-2026-11-29))
 showed that solo recall and vendor boundaries don't tell the whole story: same-family models cluster tightly
-($r \approx 0.42\text{–}0.61$), Google and OpenAI reviewers are nearly independent ($r \approx 0.01\text{–}0.06$),
-and one cross-lab pair (DeepSeek V4.1 Flash and Claude Sonnet 5.5, $r = 0.52$) overlaps more than two models
-from the same lab (Opus 5.5 and Sonnet 5.5, $r = 0.44$), reversing which cheap reviewer adds more beside
-Claude models. Because Pearson $r$ is sensitive to base rate, reading it alongside marginal full-defect and
+($r \approx 0.41\text{–}0.60$), Google and OpenAI reviewers stay low-correlation ($r \approx -0.02\text{–}0.14$),
+and cross-lab pairs can still cluster strongly (DeepSeek V4.1 Flash and Claude Sonnet 5.5 at $r = 0.51$,
+Kimi K3.1 Pro and OpenAI's Sol/Terra at $r = 0.39\text{–}0.40$), changing which reviewer adds the most beside a
+given team. Because Pearson $r$ is sensitive to base rate, reading it alongside marginal full-defect and
 blocker additions over existing teams gives a direct check of what a candidate adds. → *`bench pairs` (with
-`--base`) reports both automatically in section 6.*
+`--base`) and `scripts/heatmap` report both automatically in section 6.*
 
 ## Outside sources
 
