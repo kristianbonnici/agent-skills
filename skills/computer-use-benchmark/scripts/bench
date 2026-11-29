@@ -2342,8 +2342,9 @@ def partition_by_limit(rows):
     """Split rows by time limit, so runs at different limits are never counted together.
 
     A row that records no limit (from before 1.1.0) and is incomplete (usage-limited, stopped, or blocked at startup)
-    only holds a cell's place until its redo, so it goes with the limit of the run that redid it: the next complete row
-    of its chain, else of its folder, else of the cell. A row that records its limit always stays at it.
+    only holds a cell's place until its redo, so it goes with the limit of the run that redid it: the next row of its
+    own chain or folder (any folder holding a copy of it) that completed, else the next one there that records a limit.
+    A run in another folder is never its redo, and a row that records its limit always stays at it.
     """
     limits = [row_limit(r) for r in rows]
     cells = collections.defaultdict(list)
@@ -2353,19 +2354,21 @@ def partition_by_limit(rows):
     order = lambda j: (rows[j].get("started") or 0, j)
     effective = list(limits)
     for idxs in cells.values():
+        copies = collections.defaultdict(set)
+        for j in idxs:
+            copies[_row_dedup_key(rows[j])].add(rows[j].get("folder"))
         for i in idxs:
             if limits[i] is None and _incomplete_run(rows[i]):
-                later = [j for j in idxs if not _incomplete_run(rows[j]) and order(j) > order(i)]
-                chain, folder = rows[i].get("chain_id"), rows[i].get("folder")
-                for match in (
-                    lambda j: chain is not None and rows[j].get("chain_id") == chain,
-                    lambda j: folder is not None and rows[j].get("folder") == folder,
-                    lambda j: True,
-                ):
-                    found = [j for j in later if match(j)]
-                    if found:
-                        effective[i] = limits[min(found, key=order)]
-                        break
+                chain, folders = rows[i].get("chain_id"), copies[_row_dedup_key(rows[i])]
+                own = [
+                    j
+                    for j in idxs
+                    if order(j) > order(i)
+                    and ((chain is not None and rows[j].get("chain_id") == chain) or rows[j].get("folder") in folders)
+                ]
+                redo = [j for j in own if not _incomplete_run(rows[j])] or [j for j in own if limits[j] is not None]
+                if redo:
+                    effective[i] = limits[min(redo, key=order)]
     groups = collections.defaultdict(list)
     for lim, row in zip(effective, rows):
         groups[lim].append(row)
@@ -3134,6 +3137,8 @@ def run_batch(
     idle_fn=None,
 ):
     out = os.path.abspath(out)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise Refused(f"--limit must be a whole number of seconds >= 1, got {limit!r}")
     active_ver = set_version or BENCH_SET_VERSION
     bench_cls = Bench if bench_cls is None else bench_cls
     driver_fn = driver if driver_fn is None else driver_fn
@@ -3160,15 +3165,13 @@ def run_batch(
         raise Refused(
             f"{results} holds Set {earlier_ver} rows, incompatible with Set {active_ver}: use another output folder"
         )
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
-        raise Refused(f"--limit must be a whole number of seconds >= 1, got {limit!r}")
-    other_limits = sorted({lim for lim in map(row_limit, earlier) if lim is not None} - {limit})
-    if len(other_limits) == 1:
+    known_limits = sorted({lim for lim in map(row_limit, earlier) if lim is not None})
+    if len(known_limits) > 1:
+        raise Refused(f"{results} mixes time limits ({', '.join(map(str, known_limits))} s): use another output folder")
+    if known_limits and known_limits[0] != limit:
         raise Refused(
-            f"{results} holds rows run with --limit {other_limits[0]}, not {limit}: pass --limit {other_limits[0]} or use another output folder"
+            f"{results} holds rows run with --limit {known_limits[0]}, not {limit}: pass --limit {known_limits[0]} or use another output folder"
         )
-    if other_limits:
-        raise Refused(f"{results} mixes time limits ({', '.join(map(str, other_limits))} s): use another output folder")
     clash = label_clash(setups, earlier)
     if clash:
         raise Refused(clash)

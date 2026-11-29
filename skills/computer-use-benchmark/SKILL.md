@@ -55,7 +55,7 @@ Run in chunks (`--seed n`) or full batches (`--seeds 3`) into a scratch or tempo
   --seed 1 --between '<lease-check-cmd>' --usage '<provider-usage-cmd>'
 ```
 
-- `--limit <s>` caps each attempt (default `420`). Keep one limit across the setups you compare; resuming a folder at another limit is refused. A folder started before 1.1.0 records no limit, so resume it at the limit it was started with, or its old rows and new rows land in different tables.
+- `--limit <s>` caps each attempt (default `420`). Keep one limit across the setups you compare; resuming a folder at another limit is refused. A folder started before 1.1.0 records no limit: resumed, its finished rows stay in the `time limit not recorded` table and only its redone cells join the new limit's table, so to compare at one recorded limit, start a new folder.
 - Pass `--quiet` only when testing background behavior while the screen is in use (note that `pointer` and `front` counts then include user activity).
 - `touch <cache>/STOP` stops a batch cleanly between runs (or before an automatic retry, saving any spent attempt as an incomplete `stopped` row that can be resumed in the same folder); remove `<cache>/STOP` before starting the next batch.
 - Pass `--allow-overlay <App>` (or configure `allow_overlays` in `<data>/config.json`) for user-approved overlay windows when testing native computer-use approval prompts.
