@@ -10,6 +10,9 @@ The table is references/watch.md (the rows of its Markdown table); SKILL.md sect
 use the output. Exit codes: 0 every publisher read; 2 at least one couldn't be read, or gave dates the
 run can't rely on (each named in the output, the rest still listed); 64 a mistake in the command or
 the table.
+
+For tests: WATCH_TODAY=YYYY-MM-DD sets the day the staleness check counts from, and WATCH_DEADLINE
+the seconds a publisher may take; a table may then name http://127.0.0.1 too.
 """
 
 import datetime as dt
@@ -17,8 +20,8 @@ import email.utils
 import html
 import os
 import re
+import signal
 import sys
-import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -29,7 +32,7 @@ KINDS = ("feed", "sitemap")
 USER_AGENT = "Mozilla/5.0 (compatible; skill-evidence-watch)"
 TIMEOUT = 30
 # One publisher may not hold up the rest: a whole read stops at this time or size.
-DEADLINE = 90
+DEADLINE = int(os.environ.get("WATCH_DEADLINE") or 90)
 MAX_BYTES = 20 * 1024 * 1024
 # A sitemap whose dated pages mostly share one day was probably rebuilt that day: its dates say
 # nothing about when posts appeared.
@@ -39,6 +42,9 @@ REBUILD_SHARE = 0.8
 STALE_DAYS = 90
 # A post dated by its publisher's clock may fall on the day before the run's: list a day more.
 MARGIN_DAYS = 1
+TODAY = dt.date.fromisoformat(os.environ["WATCH_TODAY"]) if os.environ.get("WATCH_TODAY") else dt.date.today()
+# An update date the feed gives but this script can't read: the post is named, not dropped.
+UNREADABLE = dt.date.min
 
 
 class TableError(Exception):
@@ -80,7 +86,7 @@ def read_table(path):
             raise TableError(f"{path}:{number}: no publisher")
         if kind not in KINDS:
             raise TableError(f"{path}:{number}: kind {kind!r} is not one of {', '.join(KINDS)}")
-        if not re.match(r"^(https|file)://", url):
+        if not re.match(r"^(https://|file://|http://127\.0\.0\.1[:/])", url):
             raise TableError(f"{path}:{number}: url {url!r} must start with https:// (file:// for tests)")
         if kind == "feed" and path_filter not in ("", "-"):
             raise TableError(f"{path}:{number}: a feed takes no filter")
@@ -100,22 +106,42 @@ def read_table(path):
     return rows
 
 
+class Deadline(Exception):
+    pass
+
+
+def _deadline(signum, frame):
+    raise Deadline()
+
+
 def fetch(url):
+    """The whole body, or an error: past the deadline (headers included), too large, or shorter than the
+    length the server declared."""
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    started = time.monotonic()
     chunks = []
     size = 0
-    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-        while True:
-            chunk = response.read(65536)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > MAX_BYTES:
-                raise ValueError(f"more than {MAX_BYTES // (1024 * 1024)} MB; stopped reading")
-            if time.monotonic() - started > DEADLINE:
-                raise TimeoutError(f"still reading after {DEADLINE} s; stopped")
-            chunks.append(chunk)
+    previous = signal.signal(signal.SIGALRM, _deadline)
+    signal.alarm(DEADLINE)
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            declared = response.headers.get("Content-Length") if hasattr(response, "headers") else None
+            read = getattr(response, "read1", response.read)
+            while True:
+                chunk = read(65536)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_BYTES:
+                    raise ValueError(f"more than {MAX_BYTES // (1024 * 1024)} MB; stopped reading")
+                chunks.append(chunk)
+            if declared and declared.isdigit() and size < int(declared) \
+                    and not response.headers.get("Content-Encoding"):
+                raise ValueError(f"the download stopped at {size} of {declared} bytes")
+    except Deadline:
+        raise TimeoutError(f"still reading after {DEADLINE} s; stopped")
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
     return b"".join(chunks)
 
 
@@ -157,8 +183,13 @@ def clean(text):
 
 def xml_unescape(text):
     """Only XML's own entities, so a query string such as ?a=1&copy=2 in a link stays as it is."""
-    text = re.sub(r"&#x([0-9A-Fa-f]+);", lambda m: chr(int(m[1], 16)), text)
-    text = re.sub(r"&#(\d+);", lambda m: chr(int(m[1])), text)
+    def char(m, base):
+        try:
+            return chr(int(m[1], base))
+        except (ValueError, OverflowError):
+            return m[0]
+    text = re.sub(r"&#x([0-9A-Fa-f]+);", lambda m: char(m, 16), text)
+    text = re.sub(r"&#(\d+);", lambda m: char(m, 10), text)
     for entity, char in (("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&apos;", "'"), ("&amp;", "&")):
         text = text.replace(entity, char)
     return text
@@ -187,8 +218,10 @@ def feed_items(body):
                     link = link or child.text.strip()
             else:
                 fields.setdefault(name, "".join(child.itertext()))
-        updated = parse_date(fields.get("updated"))
-        date = first_date(fields.get("pubDate"), fields.get("published"), fields.get("date")) or updated
+        raw_updated = (fields.get("updated") or "").strip()
+        updated = parse_date(raw_updated) or (UNREADABLE if raw_updated else None)
+        date = first_date(fields.get("pubDate"), fields.get("published"), fields.get("date")) \
+            or (updated if updated != UNREADABLE else None)
         # The parser has already decoded the XML, so the title is kept as written, "<thinking>" and all.
         title = " ".join(html.unescape(fields.get("title", "")).split())
         items.append((date, updated, title, link.strip()))
@@ -224,8 +257,10 @@ def feed_items_lenient(body):
                 break
         if not link:
             link = re.sub(r"^\s*<!\[CDATA\[(.*)\]\]>\s*$", r"\1", field("link"), flags=re.S)
-        updated = first_date(*(clean(t) for t in fields("updated")))
-        date = first_date(*(clean(t) for t in fields("pubDate", "published", "dc:date", "date"))) or updated
+        raw_updated = [clean(t) for t in fields("updated") if clean(t)]
+        updated = first_date(*raw_updated) or (UNREADABLE if raw_updated else None)
+        date = first_date(*(clean(t) for t in fields("pubDate", "published", "dc:date", "date"))) \
+            or (updated if updated != UNREADABLE else None)
         items.append((date, updated, clean(field("title")), xml_unescape(link.strip())))
     return items
 
@@ -259,7 +294,8 @@ def report_feed(row, since, body):
     dated = [i for i in items if i[0]]
     undated = len(items) - len(dated)
     recent = sorted((i for i in dated if i[0] >= since), key=lambda i: i[0], reverse=True)
-    revised = sorted((i for i in dated if i[0] < since and i[1] and i[1] >= since),
+    unreadable = [i for i in items if i[1] == UNREADABLE]
+    revised = sorted((i for i in dated if i[0] < since and i[1] and i[1] != UNREADABLE and i[1] >= since),
                      key=lambda i: i[1], reverse=True)
     lines = [f"== {row['name']} (feed {row['url']}): {len(recent)} since {since_asked} (from {since}, for time zones)"
              + (f", {len(revised)} older revised since" if revised else "")]
@@ -272,7 +308,7 @@ def report_feed(row, since, body):
         if count / len(revised) >= REBUILD_SHARE:
             lines.append(f"   ! {count} older posts were all updated on {day}, likely a feed rebuild: "
                          f"revisions can't be told apart here; read {index} for revised posts")
-            revised = []
+            revised = [i for i in revised if i[1] != day]
             trouble = True
     for date, updated, title, link in revised:
         lines.append(f"{updated}  revised (first out {date})  {title or '(no title)'}  {link}")
@@ -289,7 +325,13 @@ def report_feed(row, since, body):
         lines.append(f"   ! the feed keeps only one post from before {since} (a pinned post?): others from "
                      f"the days since may have fallen off it; read {index} for the days from {since}")
         trouble = True
-    if dated and (dt.date.today() - max(i[0] for i in dated)).days > STALE_DAYS:
+    if unreadable:
+        lines.append(f"   ! {len(unreadable)} post(s) give an update date it can't read; check each, "
+                     f"or read {index} for posts revised since {since}:")
+        for date, _, title, link in unreadable:
+            lines.append(f"   update date unreadable (first out {date or 'undated'})  {title or '(no title)'}  {link}")
+        trouble = True
+    if dated and (TODAY - max(i[0] for i in dated)).days > STALE_DAYS:
         lines.append(f"   ! the feed's newest post is from {max(i[0] for i in dated)}: it may have stopped "
                      f"or moved; read {index} for posts since {since}")
         trouble = True

@@ -7,7 +7,10 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 watch="$repo_root/skills/skill-evidence/scripts/watch"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+server_pid=""
+trap '[ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null; rm -rf "$work"' EXIT
+# The fixtures are dated November 2026: the staleness check counts from a fixed day, so they never age.
+export WATCH_TODAY=2026-11-29
 failures=0
 
 fail() { echo "FAIL: $*" >&2; failures=$((failures + 1)); }
@@ -192,6 +195,57 @@ expect_line "$work/one.out" "2026-11-21  Self first & then  https://s.example/po
 # A table that isn't UTF-8 is a mistake in the table.
 printf '| Publisher | Kind | URL | Filter | Index |\n|---|---|---|---|---|\n| X\xff | feed | https://x.example/f | - | - |\n' > "$work/latin.md"
 
+# An update date the feed gives but the script can't read is named, not dropped.
+cat > "$work/badupd.xml" <<'XML'
+<feed xmlns="http://www.w3.org/2005/Atom">
+<entry><title>Odd update</title><link href="https://bu.example/x"/><published>2026-05-01T00:00:00Z</published><updated>2026-11-31T10:00:00Z</updated></entry>
+<entry><title>Old</title><link href="https://bu.example/o"/><published>2026-04-01T00:00:00Z</published></entry>
+</feed>
+XML
+one BadUpdate feed "file://$work/badupd.xml" - https://bu.example/ 2026-11-15 2 "an unreadable update date"
+expect_line "$work/one.out" "update date unreadable (first out 2026-05-01)  Odd update  https://bu.example/x" "unreadable update named"
+
+# A bad character reference in one link keeps the rest of a broken feed.
+printf '<rss><channel><item><title>Bad & link</title><link>https://cr.example/&#1114112;</link><pubDate>Fri, 20 Nov 2026 12:00:00 GMT</pubDate></item><item><title>Good</title><link>https://cr.example/g</link><pubDate>Thu, 19 Nov 2026 12:00:00 GMT</pubDate></item></channel></rss>\n' > "$work/charref.xml"
+one CharRef feed "file://$work/charref.xml" - - 2026-11-15 2 "a link with an impossible character"
+expect_line "$work/one.out" "2026-11-19  Good  https://cr.example/g" "the good item survives"
+expect_line "$work/one.out" "Bad & link  https://cr.example/&#1114112;" "the bad reference is left as written"
+
+# A server that declares more than it sends, and one that drips its body, are named; the run goes on.
+cat > "$work/server.py" <<'PY'
+import http.server, sys, time
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        body = b'<rss><channel><item><title>T</title><link>https://h.example/t</link><pubDate>Fri, 20 Nov 2026 12:00:00 GMT</pubDate></item></channel></rss>'
+        self.send_response(200)
+        if self.path == "/short":
+            self.send_header("Content-Length", str(len(body) + 500)); self.end_headers()
+            self.wfile.write(body); self.wfile.flush(); self.close_connection = True; return
+        self.send_header("Content-Length", str(len(body))); self.end_headers()
+        for b in body:
+            self.wfile.write(bytes([b])); self.wfile.flush(); time.sleep(1)
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+print(srv.server_address[1], flush=True)
+srv.serve_forever()
+PY
+python3 -I "$work/server.py" > "$work/port" &
+server_pid=$!
+disown "$server_pid" 2>/dev/null || true
+for _ in $(seq 1 50); do [ -s "$work/port" ] && break; sleep 0.1; done
+port="$(head -1 "$work/port")"
+one Short feed "http://127.0.0.1:$port/short" - https://h.example/ 2026-11-15 2 "a body shorter than declared"
+expect_line "$work/one.out" "the download stopped at" "short body named"
+printf '| Publisher | Kind | URL | Filter | Index |\n|---|---|---|---|---|\n| Slow | feed | http://127.0.0.1:%s/slow | - | https://h.example/ |\n| Org | feed | file://%s | - | - |\n' "$port" "$work/atom.xml" > "$work/slow.md"
+started=$(date +%s); s=0
+WATCH_DEADLINE=3 "$watch" 2026-11-15 --table "$work/slow.md" > "$work/slow.out" 2>&1 || s=$?
+elapsed=$(( $(date +%s) - started ))
+[ "$s" -eq 2 ] || fail "a dripping server: expected exit 2, got $s"
+[ "$elapsed" -le 10 ] || fail "a dripping server held the run for ${elapsed}s, past its 3 s deadline"
+expect_line "$work/slow.out" "== Slow: couldn't read http://127.0.0.1:$port/slow: still reading after 3 s" "dripping server named"
+expect_line "$work/slow.out" "== Org (feed" "the next publisher still read"
+kill "$server_pid" 2>/dev/null; server_pid=""
+
 # A sitemap entry with no address can't be listed, so the publisher needs a look by hand.
 cat > "$work/noloc.xml" <<'XML'
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
@@ -208,6 +262,7 @@ expect_line "$work/one.out" "2 entry(ies) have no address: read https://noloc.ex
 {
   echo '<feed xmlns="http://www.w3.org/2005/Atom">'
   echo '<entry><title>Fresh</title><link href="https://rb.example/new"/><published>2026-11-20T00:00:00Z</published></entry>'
+  echo '<entry><title>Really revised</title><link href="https://rb.example/r"/><published>2026-03-01T00:00:00Z</published><updated>2026-11-22T00:00:00Z</updated></entry>'
   for i in $(seq 1 12); do echo "<entry><title>Old $i</title><link href=\"https://rb.example/$i\"/><published>2026-0$(( (i % 9) + 1 ))-01T00:00:00Z</published><updated>2026-11-25T00:00:00Z</updated></entry>"; done
   echo '</feed>'
 } > "$work/feed-rebuilt.xml"
@@ -215,6 +270,7 @@ one FeedRebuilt feed "file://$work/feed-rebuilt.xml" - https://rb.example/ 2026-
 expect_line "$work/one.out" "12 older posts were all updated on 2026-11-25, likely a feed rebuild" "feed rebuild collapsed"
 expect_line "$work/one.out" "2026-11-20  Fresh  https://rb.example/new" "a rebuilt feed still lists new posts"
 expect_no_line "$work/one.out" "Old 3" "a rebuilt feed's old posts not listed as revised"
+expect_line "$work/one.out" "2026-11-22  revised (first out 2026-03-01)  Really revised  https://rb.example/r" "a revision on another day survives a rebuild"
 
 # Only clean publishers: exit 0.
 grep -E '^\| (Publisher|Lab|Org) |^\|---' "$work/table.md" > "$work/clean.md"
