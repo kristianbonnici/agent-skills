@@ -28,7 +28,7 @@ Agent({
 
 ## Warm-up wake
 
-Before posting the warm-up's admin block, create a one-shot `CronCreate` (`recurring: false`) about 10 minutes later, whose prompt says to read the ledger (it names the skill's folder), and if the warm-up still waits for the user, record what is missing, finish the rest of Prepare (the common file and the session lock check), and launch the first wave. Record its ID; delete it if the user answers first.
+Before posting the warm-up's admin block, create a one-shot `CronCreate` (`recurring: false`) about 10 minutes later, whose prompt says to read the ledger (it names the skill's folder), and if the warm-up still waits for the user, record what is missing, finish the rest of Prepare (the common file, any other computer's setup and the session lock check), and launch the first wave. Record its ID; delete it if the user answers first.
 
 ## Waiting and following up
 

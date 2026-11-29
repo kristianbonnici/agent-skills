@@ -2,7 +2,7 @@
 
 ## 8.9.0 (2026-11-29)
 
-- **T3's deferred tools first, `acp-mcp-call` last and on its own (`L-DGM5`; [evidence](evidence.md#t3s-deferred-tools-2026-11-29); paired with `long-horizon-orchestrator 5.22.0`):** when `delegate_task`, `t3_thread_read` or another T3 tool the gate uses is missing from the tool list, the gate now loads it with the tool search (`tool_search`, or the harness's own such as `ToolSearch`, then T3's `tool_search` when that is what it returns) and runs it through `tool_call` (or by name once loaded), since T3 Code 0.1.14 and later defers most of its tools, and uses `acp-mcp-call` only when no search gives the tool, as the whole shell command on its own, never wrapped in `python3`, a subshell or a pipeline, which hide it from T3 (`references/launching.md`, "In T3"). `references/record.md`'s example `gate` version is now `8.9.0`.
+- **T3's deferred tools first, `acp-mcp-call` last and on its own (`L-DGM5`; [evidence](evidence.md#t3s-deferred-tools-2026-11-29); paired with `long-horizon-orchestrator 5.22.0`):** when `delegate_task`, `t3_thread_read` or another T3 tool the gate uses is missing from the tool list, the gate now loads it with the tool search (`tool_search`, or the harness's own such as `ToolSearch`, loading T3's `tool_search` and `tool_call` through it when it doesn't give the tool itself) and runs it through `tool_call` (or by name once loaded), since T3 Code 0.1.14 and later defers most of its tools, and uses `acp-mcp-call` only when no search gives the tool, as the whole shell command on its own, never wrapped in `python3`, a subshell or a pipeline, which hide it from T3 (`references/launching.md`, "In T3"). `references/record.md`'s example `gate` version is now `8.9.0`.
 
 ## 8.8.0 (2026-11-28)
 

@@ -39,7 +39,7 @@ spawn_agent({
 
 ## Warm-up wake
 
-Codex has no scheduler, so don't end your turn after posting the warm-up's admin block. Wait in short steps (`sleep 60` in the shell, up to ten times, since a long command may hit the shell's time limit), checking between them whether the user has answered or the warm-up's checks now pass. When they have, or after about 10 minutes, record what is missing, finish the rest of Prepare (the common file and the session lock check), and launch the first wave.
+Codex has no scheduler, so don't end your turn after posting the warm-up's admin block. Wait in short steps (`sleep 60` in the shell, up to ten times, since a long command may hit the shell's time limit), checking between them whether the user has answered or the warm-up's checks now pass. When they have, or after about 10 minutes, record what is missing, finish the rest of Prepare (the common file, any other computer's setup and the session lock check), and launch the first wave.
 
 ## Staying in control
 

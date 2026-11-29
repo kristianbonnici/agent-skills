@@ -167,7 +167,7 @@ When a run uses Antigravity (primary Gemini tasks, Neon reviews, Neon advanced h
 
 The owner sometimes runs two orchestrators at once on one computer, often on the same repository, or tells one to start after another.
 
-- **Told to start after another run: wait at no cost.** Schedule no heartbeat or repeating wake, prepare nothing that holds resources (keep-awake, sampler, leases, worktrees), and end your turn. Before that, make sure the run ahead knows your thread: tell its orchestrator thread once with `t3_thread_send` (mode `queue`: your run, thread, repository, and what your first wave needs of the screen or GPU), unless the owner already told it. Set at most one `once` wake, as a backup in case that run dies: at its estimated end plus a few hours. Its start message (below) wakes you; then prepare and coordinate as the rest of this section says.
+- **Told to start after another run: wait at no cost.** Schedule no heartbeat or repeating wake, prepare nothing that holds resources (keep-awake, sampler, leases, worktrees; stop an early keep-awake by its process ID and remove its early file, [machine.md](machine.md#4-keeping-the-computer-awake)), and end your turn. Before that, make sure the run ahead knows your thread: tell its orchestrator thread once with `t3_thread_send` (mode `queue`: your run, thread, repository, and what your first wave needs of the screen or GPU), unless the owner already told it. Set at most one `once` wake, as a backup in case that run dies: at its estimated end plus a few hours. Its start message (below) wakes you; then prepare and coordinate as the rest of this section says.
 - **Another run waits to start after yours:** record it in `watch.json` as `"next_run": {"thread", "environmentId" (another computer's), "repo", "needs": ["screen", "gpu"] (what its first wave needs), "leases": "<the shared lease folder>"}`. `run-watch` prints `next-run` once nothing of yours is queued or paused and the tasks still running are none in its repository and hold no lease it needs (when it can't tell, or nothing runs, it waits for the finish), and at the finish whatever runs. On that line, send its thread the start message: the versions of this skill and `review-gate` to use, the shared lease folder, and what of yours still runs, with its code areas. Record it in the ledger and set `"started"` in `"next_run"`, so the line stops. Then the two runs coordinate as below.
 
 When another run is active:
@@ -396,10 +396,10 @@ Every task passes `review-gate` (`8.8.0`+, with visual inspection of UI captures
 Computer use works only while the Mac is awake and unlocked, and on windows the agent can capture. In the first overnight run, every real-screen check failed: the screen had locked itself, and Stage Manager, which can hide windows from Codex's screen capture, was on. So, whenever a task or helper step will operate the real screen:
 
 1. **Settle it in the contract.** [machine.md](machine.md#2-build-the-permissions-list) reads the settings and lists what to change: automatic screen lock off, Stage Manager off, and the permissions computer use needs. You keep the display awake with `caffeinate -i -d` for the whole run ([machine.md](machine.md#4-keeping-the-computer-awake)).
-2. **Check again before the step runs.** The screen is locked when this prints `<true/>`:
+2. **Check again before the step runs.** The screen is unlocked only when this prints `IOConsoleUsers` and no `CGSSessionScreenIsLocked` followed by `<true/>`; a check that prints nothing counts as locked:
 
    ```sh
-   ioreg -n Root -d1 -a | grep -A1 CGSSessionScreenIsLocked
+   ioreg -n Root -d1 -a | grep -A1 -E 'IOConsoleUsers|CGSSessionScreenIsLocked'
    ```
 
    If it is locked, or the app's window can't be captured, don't retry. For a task with `Live UI check: required` (not waived in the contract), the task does **not** merge: it reports `ready` with `"live UI check pending"` and the exact scene, and the report lists it under "Not finished" for the owner. Advisory real-screen checks on non-required or waived tasks go under "Couldn't check" and merge on their other checks (unless that check is the task's main deliverable).
