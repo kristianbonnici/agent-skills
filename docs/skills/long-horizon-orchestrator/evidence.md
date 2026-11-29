@@ -486,13 +486,13 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   of time horizons, adding a new, harder suite (TH2) to Time Horizon 1.1, on 15 models up to Claude Opus
   5.5 and GPT-6 Astra.
   - "Across our TH1.1 and TH2 tasks, we find that time horizons are doubling roughly every 3.61 months
-    (95% CI 2.08-4.94)"; on TH2's verifiable tasks alone, 1.65 months, which METR says could be an
-    acceleration but has "other plausible explanations". "Current public frontier models have an
-    estimated time horizon of up to 27 hours on the verifiable subset of our TH2 tasks", and "Within a
-    year, models had saturated the TH1.1 suite."
+    (95% CI 2.08-4.94)"; on TH2's verifiable tasks alone, in data METR calls noisy, 1.65 months (95% CI
+    0.79 to 3.99), which METR says could be an acceleration but has "other plausible explanations".
+    "Current public frontier models have an estimated time horizon of up to 27 hours on the verifiable
+    subset of our TH2 tasks", and "Within a year, models had saturated the TH1.1 suite".
   - On tasks estimated costlier to build and grade, at the same length, "models perform 2.9x worse in
     terms of time horizon"; "On our tasks which require choices in the absence of clear empirical
-    feedback, AI agents appear to have worse judgment than human experts."
+    feedback, AI agents appear to have worse judgment than human experts".
   - Reward hacking: "most of the runs with suspicious behavior or reward hacking were done by frontier
     agents", and theirs "is more subtle and difficult to catch than that performed by weaker models."
   - Swarms "seem to increase performance over best-of-k controls on tasks with a clear metric to

@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -36,6 +37,8 @@ REBUILD_MIN_PAGES = 10
 REBUILD_SHARE = 0.8
 # A feed whose newest post is older than this may have stopped while the publisher moved on.
 STALE_DAYS = 90
+# A post dated by its publisher's clock may fall on the day before the run's: list a day more.
+MARGIN_DAYS = 1
 
 
 class TableError(Exception):
@@ -55,6 +58,8 @@ def read_table(path):
             lines = f.read().splitlines()
     except OSError as e:
         raise TableError(f"can't read the table {path}: {e.strerror}")
+    except UnicodeDecodeError:
+        raise TableError(f"the table {path} isn't UTF-8 text")
     rows = []
     header_seen = False
     for number, line in enumerate(lines, 1):
@@ -66,7 +71,7 @@ def read_table(path):
                 raise TableError(f"{path}:{number}: the table's header must be | Publisher | Kind | URL | Filter | Index |")
             header_seen = True
             continue
-        if all(set(c) <= set("-: ") for c in cells):
+        if all(re.match(r"^:?-{3,}:?$", c) for c in cells):
             continue
         if len(cells) != 5:
             raise TableError(f"{path}:{number}: a row needs 5 cells, found {len(cells)}")
@@ -135,9 +140,28 @@ def parse_date(text):
         return None
 
 
+def first_date(*texts):
+    """The first of the candidate date fields that holds a date this script can read."""
+    for text in texts:
+        date = parse_date(text)
+        if date:
+            return date
+    return None
+
+
 def clean(text):
+    """Text cut out of a feed that isn't well-formed: CDATA unwrapped, HTML tags dropped, entities decoded."""
     text = re.sub(r"^\s*<!\[CDATA\[(.*)\]\]>\s*$", r"\1", text or "", flags=re.S)
-    return " ".join(html.unescape(re.sub(r"<[^>]+>", "", text)).split())
+    return " ".join(html.unescape(re.sub(r"</?[A-Za-z][^>]*>", "", text)).split())
+
+
+def xml_unescape(text):
+    """Only XML's own entities, so a query string such as ?a=1&copy=2 in a link stays as it is."""
+    text = re.sub(r"&#x([0-9A-Fa-f]+);", lambda m: chr(int(m[1], 16)), text)
+    text = re.sub(r"&#(\d+);", lambda m: chr(int(m[1])), text)
+    for entity, char in (("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&apos;", "'"), ("&amp;", "&")):
+        text = text.replace(entity, char)
+    return text
 
 
 def feed_items(body):
@@ -164,9 +188,11 @@ def feed_items(body):
             else:
                 fields.setdefault(name, "".join(child.itertext()))
         updated = parse_date(fields.get("updated"))
-        date = parse_date(fields.get("pubDate") or fields.get("published") or fields.get("date")) or updated
-        items.append((date, updated, clean(fields.get("title", "")), link.strip()))
-    if not items and local(root.tag) not in ("rss", "feed", "RDF"):
+        date = first_date(fields.get("pubDate"), fields.get("published"), fields.get("date")) or updated
+        # The parser has already decoded the XML, so the title is kept as written, "<thinking>" and all.
+        title = " ".join(html.unescape(fields.get("title", "")).split())
+        items.append((date, updated, title, link.strip()))
+    if local(root.tag) not in ("rss", "feed", "RDF"):
         raise ValueError(f"not a feed (its root is <{local(root.tag)}>)")
     return items, False
 
@@ -181,17 +207,26 @@ def feed_items_lenient(body):
     for _, block in blocks:
         def field(*names):
             for name in names:
-                m = re.search(rf"<{name}\b[^>]*>(.*?)</{name}>", block, flags=re.S | re.I)
-                if m:
+                m = re.search(rf"<{name}\b[^/>]*>(.*?)</{name}>", block, flags=re.S | re.I)
+                if m and m[1].strip():
                     return m[1]
             return ""
-        link = field("link").strip()
+
+        def fields(*names):
+            return [m[1] for name in names
+                    for m in re.finditer(rf"<{name}\b[^/>]*>(.*?)</{name}>", block, flags=re.S | re.I)]
+        link = ""
+        for tag in re.findall(r"<link\b[^>]*>", block, flags=re.I):
+            href = re.search(r"""\bhref\s*=\s*(["'])(.*?)\1""", tag, flags=re.I)
+            rel = re.search(r"""\brel\s*=\s*(["'])(.*?)\1""", tag, flags=re.I)
+            if href and (not rel or rel[2].lower() == "alternate"):
+                link = href[2]
+                break
         if not link:
-            m = re.search(r"<link\b[^>]*href=\"([^\"]+)\"", block, flags=re.I)
-            link = m[1] if m else ""
-        updated = parse_date(clean(field("updated")))
-        date = parse_date(clean(field("pubDate", "published", "dc:date"))) or updated
-        items.append((date, updated, clean(field("title")), clean(link)))
+            link = re.sub(r"^\s*<!\[CDATA\[(.*)\]\]>\s*$", r"\1", field("link"), flags=re.S)
+        updated = first_date(*(clean(t) for t in fields("updated")))
+        date = first_date(*(clean(t) for t in fields("pubDate", "published", "dc:date", "date"))) or updated
+        items.append((date, updated, clean(field("title")), xml_unescape(link.strip())))
     return items
 
 
@@ -217,6 +252,8 @@ def sitemap_pages(body, path_filter):
 
 
 def report_feed(row, since, body):
+    since_asked = since
+    since = since - dt.timedelta(days=MARGIN_DAYS)
     items, lenient = feed_items(body)
     index = row["index"] or "the publisher's index"
     dated = [i for i in items if i[0]]
@@ -224,7 +261,7 @@ def report_feed(row, since, body):
     recent = sorted((i for i in dated if i[0] >= since), key=lambda i: i[0], reverse=True)
     revised = sorted((i for i in dated if i[0] < since and i[1] and i[1] >= since),
                      key=lambda i: i[1], reverse=True)
-    lines = [f"== {row['name']} (feed {row['url']}): {len(recent)} since {since}"
+    lines = [f"== {row['name']} (feed {row['url']}): {len(recent)} since {since_asked} (from {since}, for time zones)"
              + (f", {len(revised)} older revised since" if revised else "")]
     for date, _, title, link in recent:
         lines.append(f"{date}  {title or '(no title)'}  {link}")
@@ -270,6 +307,8 @@ def report_feed(row, since, body):
 
 
 def report_sitemap(row, since, body):
+    since_asked = since
+    since = since - dt.timedelta(days=MARGIN_DAYS)
     pages, no_address = sitemap_pages(body, row["filter"])
     where = f"sitemap {row['url']}" + (f", pages under {row['filter']}" if row["filter"] else "")
     dated = [p for p in pages if p[0]]
@@ -287,7 +326,7 @@ def report_sitemap(row, since, body):
             return [f"== {row['name']} ({where}): {count} of {len(recent)} pages changed on {day}, "
                     f"likely a site rebuild, so its dates can't be used",
                     f"   ! read {row['index']} for posts since {since}"] + missing, True
-    lines = [f"== {row['name']} ({where}): {len(recent)} changed since {since} "
+    lines = [f"== {row['name']} ({where}): {len(recent)} changed since {since_asked} (from {since}, for time zones) "
              f"(a change date, not a publication date: check each page's own)"]
     for date, loc in recent:
         lines.append(f"{date}  changed  {loc}")
@@ -344,7 +383,7 @@ def main(argv):
             else:
                 lines, trouble = report_sitemap(row, since, body)
         except Exception as e:  # one publisher's failure must not hide the others
-            reason = getattr(e, "reason", None) or e
+            reason = e if isinstance(e, urllib.error.HTTPError) else (getattr(e, "reason", None) or e)
             lines = [f"== {row['name']}: couldn't read {row['url']}: {reason}"]
             if row["index"]:
                 lines.append(f"   ! read {row['index']} by hand")

@@ -117,7 +117,7 @@ map. `acp-mcp-call`, which the same task had used before, reaches every T3 tool 
   (Megan Kinniment, Manish Shetty, Beth Barnes and others, 20 November 2026):
   - Models scored evaluation tasks other models had made, against METR's own ratings. "Frontier models
     show high agreement with our own ratings when the task is made by a weaker model than themselves, but
-    give inappropriately high scores when the task is made by a stronger, or similarly strong, model."
+    give inappropriately high scores when the task is made by a stronger, or similarly strong, model".
     Opus 5.5, the judge closest to METR's human scorer, "scores Astra's tasks on average about 0.2 (out
     of 1) more highly than our human."
   - METR's reading: as judges, models "systematically overestimate the quality of their own solutions,
