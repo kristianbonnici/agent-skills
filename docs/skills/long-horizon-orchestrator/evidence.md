@@ -543,7 +543,8 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
     barely better than a coin flip": the four Claude models and three others "accept 77–95% of wrong
     implementations", the three GPT models "reject 41–58% of correct ones".
   - "A single external “that’s wrong” after a failed request and one repair round lift chain completion
-    from 51% to 59%"; the authors' advice: "If a request is the foundation of the next, run it or try the
+    from 51% to 59%", though the repair round also raised the regression rate by 3 to 9 points; the authors'
+    advice: "If a request is the foundation of the next, run it or try the
     feature before issuing the next request rather than after".
 
   → *a dependent starts only after its prerequisite has passed its checks and merged; a report checked
@@ -895,10 +896,12 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   beat Codex's subagents at equal cost. The skill runs agents in
   parallel only between independent tasks, keeps each task's work on one agent, and chains dependents.
 - **Agents reviewing agents barely beat chance.** In BOBA, models judging a finished implementation were
-  right 53% of the time, the Claude models accepting most wrong code. Those reviewers had the request and the
-  code alone. The skill doesn't merge on review alone: the checks run on the task's final commit, a required
-  live UI check runs on the real screen, and a reviewer can run the code, which is the setup where an
-  independent critic did help (5.9–9.5 points on Terminal-Bench in Rethinking Verification).
+  right 53% of the time, the Claude models accepting most wrong code, although each could write and run its
+  own tests in a fresh container and did so in 94–98% of reviews. It gave one verdict on a whole change, with
+  no tests but its own. The skill doesn't merge on review alone: the project's checks run on the task's final
+  commit, a required live UI check runs on the real screen, and the reviewers report concrete findings the
+  author checks against the code, closer to the critic whose findings went back to the coding agent in
+  Rethinking Verification (5.9–9.5 points on Terminal-Bench).
 - **Anthropic now advises folding subagents into one loop.** Its October 2026 article finds one agent with
   skills often better, and wants a longer-running agent's tasks to "sit in the main context window". It
   studies enterprise agents that talk to users, not runs of many coding tasks over hours, which don't fit one

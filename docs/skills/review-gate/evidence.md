@@ -152,14 +152,15 @@ map. `acp-mcp-call`, which the same task had used before, reaches every T3 tool 
 - **Cuadron and Gupta, [Built on Broken Assumptions (BOBA): Why Coding Agents Cannot Be Left Alone](https://arxiv.org/abs/2611.02207)**
   (Amazon; arXiv 2611.02207, 1 November 2026, preprint; two authors, below the bar's "several", cited on the
   owner's call of 2026-11-29 for its scale):
-  - Ten coding agents on 280 chains of 20 requests each completed 95% of requests one at a time but 51% when
-    chained: "Coding agents declare a request done once their own tests pass, even when those tests miss a
+  - Ten coding agents on 280 chains of 20 requests: "On average, they complete 95% of requests taken one at
+    a time, but when requests are chained together, they complete 51%" (the 95% on sampled requests built on
+    human-written code): "Coding agents declare a request done once their own tests pass, even when those tests miss a
     mistake."
-  - In 21,800 cross-model reviews (accept or reject, each reviewer free to write and run tests), "none of the
+  - In 21,800 cross-model reviews (accept, reject or abstain, each reviewer free to write and run tests), "none of the
     ten models separates wrong from correct implementations well enough to serve as the check": the Claude
     models among them accepted 77–95% of wrong implementations, the GPT reviewers rejected 41–58% of
     correct ones.
-  - Reviewers went easier on their own work: each GPT reviewer accepted 68–82% of its own wrong
+  - The GPT reviewers and Opus 5.5 went easier on their own work: each GPT reviewer accepted 68–82% of its own wrong
     implementations against 37–52% of other authors', and Opus 5.5 91% against 75%.
 
   It measured a one-word verdict on a whole implementation, where the gate's reviewers report concrete
