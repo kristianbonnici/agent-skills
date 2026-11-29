@@ -175,7 +175,9 @@ and `git show` read the change. Its `--sandbox` didn't limit reading. Codex wasn
 sandbox limits writing, not reading. The review's round 1 found more ways round OpenCode's rules (a path in
 quotes, after `$PWD`, after a backslash, or through a redirection); with the rules of 1.4.0 each was refused,
 `git log --stdin < <a file in the copy>` too, while `git log`, `git show` and `git diff HEAD~1 HEAD` still
-ran. Antigravity refused `cat` and `ls` once they were denied, and its session went on to `git log`.
+ran. Round 2 found that a shell spells a path in more ways than a list of refusals covers (braces, a tab, a
+bare `..`), so OpenCode lost `git diff` too and reads the change with `git show`, as Antigravity does.
+Antigravity refused `cat` and `ls` once they were denied, and its session went on to `git log`.
 
 ## Left out
 
