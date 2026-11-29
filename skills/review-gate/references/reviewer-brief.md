@@ -55,7 +55,7 @@ Ask once in a round for a finding and the reviewer that answers. When the questi
 
 ## The visual look
 
-When live UI captures are taken or retaken after round 1 (for example after queueing for the screen in an evening run, or after retaking an unrepresentative capture), send this, with the final capture of every state the current list marks as captured (those unchanged since round 1 beside those taken or retaken), to the round's cross reviewer (or another eligible paid reviewer able to open pictures):
+When live UI captures are taken or retaken after round 1 (for example after queueing for the screen in an evening run, or after retaking an unrepresentative capture), send this, with the final capture of every state the current list marks as captured (those unchanged beside those taken or retaken), to the round's cross reviewer (or another eligible paid reviewer able to open pictures):
 
 ```text
 You are doing a visual look on a code change that already passed code review. Review only: don't edit, create or delete files or folders, don't commit, and run only read-only tools and commands (git diff, git log, git show, reading files). Don't run tests or scripts, and don't run any command that might ask for approval: nobody is there to give it. Don't ask anyone anything; answer with your report.
