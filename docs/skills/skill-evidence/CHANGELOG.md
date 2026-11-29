@@ -1,5 +1,9 @@
 # skill-evidence changelog
 
+## 1.3.1 (2026-11-30)
+
+- A post the watch script names with a date it can't read (undated, or an update date it can't read) is dated from its own page, and one that can't be dated that way keeps the files' new-work dates where they were, as a post that couldn't be screened does (the open follow-up from 1.3.0's review: an older post with an unreadable update date could let `Last checked:` move past an unresolved revision).
+
 ## 1.3.0 (2026-11-29)
 
 - **More watched publishers, and arXiv by a saved search** (owner, 2026-11-29: Artificial Analysis's index is used in the review gate's evidence when choosing reviewers, yet nothing watched it, and arXiv holds 21 of the papers the evidence files cite, and 20 more they left out, while no watched source covered it). `references/watch.md` adds Artificial Analysis's articles, Vals AI's blog and Scale AI's papers and blog (evaluation organizations), Google Research's blog (a lab's research arm, apart from DeepMind's), Qodo's blog (a code-review vendor whose comparison the review gate's evidence cites, added on the owner's word), and one arXiv API search for abstracts on coding agents, code review with language models, and agents' context files. On 2026-11-29 that search returned 15 of the 21 cited arXiv papers and 17 of the 20 left out; the cited ones it missed are about agents in general, left to the rule-by-rule search. It lists about 80 papers a week. A publisher now also qualifies when it is an evaluation organization that measures models or agents, the research blog of a lab whose models a skill uses or chooses between, or the owner asks for it. Each new row was read by `scripts/watch` before it was added; the script itself is unchanged.
