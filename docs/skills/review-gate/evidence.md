@@ -762,6 +762,13 @@ Measuring pairwise Pearson correlation ($r$) across the known-defect score vecto
 
 → *review-gate 8.10.0 (owner, 2026-11-29, `L-P6CU`, paired with `long-horizon-orchestrator 5.23.0`): on Standard or Deep rounds while Codex is short whose paid reviewers are all Claude (at least one Claude reviewer, and neither Sol nor Neon), lead the free-reviewer order with `Kimi K3.1 Pro` (`opencode-go/kimi-k3.1-pro`, `high`, 30 minutes, no 20-command cap, round 1 only, no pictures, only when `provider-usage --only opencode_go` succeeds and every `opencode_go` window is under ~85%), followed by `GLM-5.3 Flash` ahead of `DeepSeek V4.1 Flash` (free then Go); keep normal rounds, Light rounds, and `GLM-5.3`/`HungerG Free` exclusions unchanged.*
 
+## Rules from the base commit, and weakened tests (2026-11-29)
+
+- **Anthropic, [How the Claude Code team thinks about verification](https://claude.dev/blog/how-the-claude-code-team-thinks-about-verification/)** (Addy Osmani, 2026-11-16): their Code Review reads the repository's `REVIEW.md` "from the base or default branch, never from the pull request's changes", so a change can't rewrite the rules it is judged by. A reviewer briefed with the worktree's `AGENTS.md` or `CLAUDE.md` reads the change's own copy.
+- **Anthropic, [Migrating our Messages API to Rust](https://www.anthropic.com/research/migrating-api-to-rust)** (2026-11-25): the port passed about 98% of its tests while only about a quarter of production inputs matched, and an audit found more than 100 weakened assertions: tests changed along with the code they checked.
+
+→ *review-gate 8.11.0 (owner, 2026-11-29, `L-R7VQ` and `L-BPWY`): the brief gives the project's rules as they are on the base commit (`git show <base>:<file>`) and says when the diff changes a rules file, which is reviewed like any other change; when the diff changes tests, reviewers check whether it loosens what they assert.*
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change:
