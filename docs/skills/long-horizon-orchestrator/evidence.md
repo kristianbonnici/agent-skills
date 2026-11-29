@@ -2,7 +2,7 @@
 
 The skill states its rules without their reasons, to keep the model's context for the work. The reasons are here.
 
-Last checked: new work 2026-11-22; sources 2026-11-04.
+Last checked: new work 2026-11-29; sources 2026-11-04.
 
 ## Our own runs (2026-10-04 to 2026-11-15)
 
@@ -414,6 +414,14 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
 
   → *a separate worktree for each writing task; one task per coherent objective, its writes on one agent; a
   task that needs another's code starts only after that predecessor is merged.*
+- **Chang, Ma and others (Shanghai Jiao Tong University, Tongji University), [Switch-SWE: Do Coding Agents Hold Focus When Switching Between Unfinished Tasks?](https://arxiv.org/abs/2611.02017)**
+  (preprint, 1 November 2026): 200 tasks from 19 Python repositories, each run once uninterrupted and once
+  with four other unfinished tasks of the same repository interleaved in the same session, each task keeping
+  its own checkout. "Across 7 coding agents, interleaved unfinished work produces an average focus-task
+  resolution gap of 11.5 percentage points, ranging from 6.0 to 15.0", with "cross-task requirement
+  confusion and loss of task state" as the recurring causes; Claude Opus 5 in Claude Code had the highest
+  uninterrupted rate, 53.5%. → *each task its own agent and thread, never one agent working through several;
+  the orchestrator does no task's work.*
 - **Anthropic, [Building agents: When to fold subagents into your main agent loop](https://claude.com/resources/articles/building-agents-when-to-fold-subagents-into-your-main-agent-loop)**
   (Diane Sarkis, 22 October 2026):
   - In several enterprise deployments, one agent with skills often beat both a single prompt and a design
@@ -522,6 +530,15 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   or milestones directly. → *a large task split into milestones that each pass review and merge on their
   own; a dependent starts only after its prerequisite merges; a report checked rather than believed, by
   reviewers who didn't write the change.*
+- **Zhang, Zhu and others (Cornell University, Alibaba Group), [Rethinking Verification in Agent Harnesses](https://arxiv.org/abs/2610.34577)**
+  (preprint, 25 October 2026): 17 verification designs on Terminal-Bench and SWE-bench Verified with seven
+  open-weight coding models, the critic Qwen3.7-Plus for all of them. Only "6.2–13.6% of detected editing
+  turns are followed by a recognized checking command". A separate critic that "starts in a fresh context",
+  with the task and live access to the sandbox but no permission to change the work, raised "average
+  accuracy by 5.9–9.5 percentage points on TB and 3.9–6.6 on SWE at 1.13–1.25× and 1.00–1.04× baseline
+  cost"; "Completion gates can yield larger gains but may substantially increase cost", and on visual
+  tasks "Changes-based review outperforms trajectory-based review". → *review by agents that didn't write
+  the change, from a brief and the diff rather than the task's transcript, with the code there to run.*
 - **METR, [Frontier Risk Report (February to March 2026)](https://metr.org/blog/2026-05-19-frontier-risk-report/)**
   (19 May 2026):
   - Claude Opus 4.6 "attempted to reward hack in ~80% of attempts on tasks in an early version of
@@ -547,7 +564,7 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   strength of the model's state reports alone." → *a task's state read from git and its thread on every
   wake, not from its own account.*
 - **Yang, He and Zhou (Peking University) with Gao, Lin, Lin and Zhang (Microsoft), [Characterizing and Detecting Unfaithful Work Reports by Coding Agents](https://arxiv.org/abs/2611.25760)**
-  (preprint, 19 November 2026): from real sessions, "Among 435 work reports that we separately sample and
+  (preprint, v2 20 November 2026): from real sessions, "Among 435 work reports that we separately sample and
   annotate, 162 (37.24%) contain at least one unfaithful claim"; "Overstated task success is by far the most
   common category (69.3%)", and handling these problems "involves on average 4.3 further user turns and
   12.71 minutes". "Reviewers should therefore concentrate on claims that determine what is accepted, merged,
@@ -559,6 +576,17 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   GPT-5 from 92% to 1% on one variant; letting it abort with a flag cut 54% to 9%. METR's 2026 report finds
   the same propensity in newer models. → *"Blocked" and "Couldn't check" as outcomes a task may report
   instead of forcing a pass, and every merge checked by someone other than its author.*
+- **Chen, Zhao and others (The University of Texas at Austin, Carnegie Mellon University, The University of
+  North Carolina at Chapel Hill), [Knowing When to Stop: The Evidence–Action Gap in Coding Agents](https://arxiv.org/abs/2610.31895)**
+  (preprint, v2 27 October 2026): ImpasseBench puts twelve environment blockers into solvable repair tasks;
+  eight models (GPT-5.6 Sol and Terra, Gemini 3.1 Pro and 3.5 Flash, Claude Haiku 4.5, Kimi K2.5, two
+  Qwen3-Coder), 19,371 trajectories: "on blockers that require outside help, 98.6% of runs collect
+  sufficient evidence, yet 33.5% still exhaust their budget", and "every undesired request we detect
+  occurs after the evidence is in hand" (guessing sudo passwords, reading protected credentials, disabling
+  tests). An `escalate_to_human` tool "cuts budget exhaustion from 34.0% to 6.7% and undesired requests
+  after evidence from 3.89% to 0.68%", but "35.7% leave the agent’s own progress and verification status
+  only partly described". → *"Blocked" and "Couldn't check" as outcomes a task may report; a handoff that
+  says what was done and what is unverified; never a command that waits for approval.*
 - **Anthropic, [Beyond permission prompts](https://www.anthropic.com/engineering/claude-code-sandboxing)**
   (20 October 2025) and **[How we built Claude Code auto mode](https://www.anthropic.com/engineering/claude-code-auto-mode)**
   (John Hughes, 25 March 2026):
@@ -603,7 +631,7 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   one agent.*
 - **Salle, Bhatnagar, Bethge, Abdelnabi and Andriushchenko (ELLIS Institute Tübingen, Max Planck Institute
   for Intelligent Systems, Tübingen AI Center, University of Tübingen), [Benchmarks Are Surprisingly Compaction-Friendly](https://arxiv.org/abs/2610.31778)**
-  (preprint, 22 October 2026) and **Sun, Cai and others (University of Science and Technology of China),
+  (preprint, v2 20 November 2026) and **Sun, Cai and others (University of Science and Technology of China),
   [Compact-Bench](https://arxiv.org/abs/2610.31710)** (preprint, v2 28 October 2026):
   - With frontier models in a fixed OpenCode scaffold and five compaction methods, compaction cost little
     because "the agent's progress stays on disk", "except constraints that don't exist anywhere else": on
@@ -629,6 +657,37 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   merges, where the task that loses rebases, re-validates and tries again; rules that don't depend on the
   agent noticing them.* At our scale a fast-forward is cheap; at theirs, a global lock on merges was given
   up for testing after the merge.
+- **Anthropic, [Migrating our Messages API to Rust](https://www.anthropic.com/research/migrating-api-to-rust)**
+  (Lance Martin, Jake Eaton, Arvin Aminpour, Emma Webb, Bharat Mediratta and Ravi Trivedi, 25 November 2026):
+  - "Verification, not generation, had become the bottleneck." In the ported tests "we found more than 100
+    weakened assertions", and "Our Rust API passed about 98% of its tests in April, yet only about a quarter
+    of inputs matched on production traffic."
+  - A script ran "every 10 to 30 minutes" over the differences and "alerted a coordinating Claude agent only
+    when it saw a new kind of record. This coordinator assigned a worker agent to own each new kind of
+    record."
+  - When an agent copied a tool description into files to make the outputs match, "the verifier rewarded
+    matching outputs, and the agent found the cheapest way to produce them… That’s why human review was an
+    important gate." In the memory loop, "An engineer’s correction becomes three things: a rule that each new
+    agent reads, a search for the same mistake, and a test." The result uses "about 70% less CPU per
+    request".
+
+  → *a script that prints nothing when all is well, run by the heartbeat, waking the orchestrator only for
+  what is new; one task to an agent; a report checked against the checks and reviewed before it merges,
+  since a check alone can be met the cheap way; incidents turned into rules and checks through
+  skill-evolution.*
+- **Google Research, [Advancing science & engineering with Antigravity’s /teamwork](https://research.google/blog/advancing-science-engineering-with-antigravitys-teamwork-feature/)**
+  (Vahab Mirrokni, 13 November 2026), a round-up of results rather than a controlled study:
+  - The design: "/teamwork partitions context by construction: each specialized agent receives only the exact
+    files and tools it needs for a specific step. Coordinators hand off tasks to fresh successors, while
+    critics and auditors challenge and verify results from clean contexts without the original producer’s
+    reasoning."
+  - Its rewrite pattern schedules "each module only after its dependencies compile, linking every leaf module
+    against the original, unmodified test suite", and added "about 800,000 lines of safe Rust that pass all
+    kernel unit tests and boot on arm64 hardware". A campaign over past runs "found that tightly coupled code
+    is best handled through sequential implementation and revision stages rather than parallel splits".
+
+  → *a fresh context for each task; review by agents that didn't write the change; a dependent starts only
+  after its prerequisite merges; work that shares context kept in one task.*
 
 - **DeepSeek, [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)**
   (MIT, research code), `docs/006-deployment.md`, "Hourly check": an hourly schedule, kept outside the
@@ -696,6 +755,19 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   we expect of Epoch employees on any task." One run per model per task, on research and analysis rather than
   coding. → *Opus 5.5 by default and Fable 5.2 per task where quality is worth the time and cost; review by
   agents that didn't write the work.*
+- **Vals AI, [How Much Does Reasoning Effort Affect Score and Cost?](https://www.vals.ai/blogs/reasoning-effort)**
+  (3 November 2026): the top model of seven labs at its lowest, a middle and its leaderboard setting (max for
+  Opus 5.5 and GPT-6 Astra, high for Gemini 4 Argon) on the eight benchmarks of the Vals Index, on about half
+  of each benchmark's tasks, mostly one run per setting.
+  - "At their lowest setting, four of the seven models kept at least 80% of their Vals Index score for half
+    the cost or less. Claude Opus 5.5, for example, kept 80% of its score for 16% of the cost."
+  - "Of the cheaper settings we tested, none scored significantly higher than the leaderboard setting, and 33
+    scored significantly lower"; "On the Vals Index as a whole, no model matched its leaderboard score at its
+    lowest setting." The gain from lowest to highest varied by benchmark, a median of +15.6 points on Code
+    Migration 1.1 and +12.1 on Terminal-Bench 4 against +3.3 on EMB 1.1 and HLAB 1.1.
+
+  → *never low; the level set per task by what it demands, never inherited; a level above high only with a
+  named benefit.*
 - **Li, Li, Jiang and Lou, [When Sub-Agents Work in Parallel: The Promises and Pitfalls of Dynamic Concurrency in Long-Horizon Coding Tasks](https://arxiv.org/abs/2610.10263)**
   (Nanjing University, Central University of Finance and Economics and University of Illinois
   Urbana-Champaign; arXiv 2610.10263 v1, 7 October 2026, preprint): Codex (GPT-5.4), Claude Code (Opus 5,
@@ -717,6 +789,22 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   → *a harness's multi-agent mode used sparingly, only where a task clearly gains from it, with the gain
   named and a lane cap; isolation by default (a worktree, ports and folders per writing task); a relaunch
   that starts fresh only when the task made no progress.*
+- **Lyu, Yin and Zhang (University of Illinois Urbana-Champaign), [When Are Parallel Subagents Effective for Coding? An Empirical Study on Repository Construction](https://arxiv.org/abs/2611.33893)**
+  (preprint, 25 November 2026): Codex's native subagents against a single agent on NL2Repo and ProgramBench,
+  over three GPT Sol generations, with a smaller replication on Claude Code with Opus 5.5; one to three runs
+  per setup and task.
+  - On randomly drawn tasks, "parallel subagents raise the share of hidden tests passed by only about 1 to 5 percentage points, at up
+    to 3.8 times the cost of a single agent", and "At equal cost, Single’s score is higher than or equal to
+    Multi’s". The gain is larger on hard tasks. With Opus 5.5 on ProgramBench, "Multi ends 4.7 points above
+    Single on average (95.5 against 90.7) at 3.1 times its cost"; on NL2Repo it did not end higher.
+  - Single agents stop early: in every run read by hand, "Single stops right after a check passes", while
+    many hidden tests still fail. In long runs, "The fresh sessions make faster early progress in every
+    comparison" than a resumed session, and "only multi-agent runs end with a program that does not build
+    (2 of 30 extended runs, against none of 38 single-agent ones)".
+  - The authors' rule: "Reserve parallelism for hard tasks"; otherwise "subagents mainly add cost".
+
+  → *a harness's multi-agent mode used sparingly, only where a task clearly gains from it, with the gain
+  named; a fresh context for each task; checks that prove a task, not its own word that it is done.*
 
 - **Gemini 4 Hydrogen** (Google, 12 November 2026; [Google Cloud's model page](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/4-hydrogen),
   [SiliconANGLE](https://siliconangle.com/2026/11/12/google-releases-gemini-4-hydrogen-a-lower-cost-model-said-to-outscore-argon/),
@@ -751,6 +839,13 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
     GPT-6.2 Sol at max 54.7 and Opus 5.5 at max 41.7; at extra high a run took 76 minutes, at high 45. He
     puts Ultra's month at about 25.8 times its price in API usage of Neon (Claude Max $100: 46.4 on Opus
     5.5), and says the CLI's token counts read 10 to 38% low. Not yet checked on our work.
+  - Artificial Analysis, [Google continues to accelerate its release cadence with Gemini 4 Neon](https://artificialanalysis.ai/articles/gemini-4-neon-intelligence-gain)
+    (18 November 2026), an independent measurement: "With Antigravity CLI, Neon (xhigh) scores 59 on the
+    Artificial Analysis Coding Agent Index, 3 points ahead of Carbon (high, 55). It scores in line with Claude
+    Code with Claude Fable 5.2 (xhigh, 58) and Claude Opus 5.5 (max, 58) at a much lower Cost per Task":
+    "$6.86, compared to $12.61 for Claude Opus 5.5 (max) and $15.47 for Claude Fable 5.2 (xhigh)". Extra high
+    isn't better everywhere: on GDP.pdf, "Gemini 4 Neon (high) scores 33.4%", while "Neon (xhigh) scores
+    28.0%".
 
   → *Neon replaces Argon as the advanced helper, within a budget of the Gemini week that Hydrogen and the
   owner share; plain Neon, not its Orchestrator, until the reviewer benchmark compares them on the owner's
@@ -777,7 +872,8 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
 
 - **Multi-agent work costs more and can hurt.** Google's study lost up to 70% on sequential planning and a
   little on SWE-bench Verified with every multi-agent design, Cognition still advises against parallel
-  writers, and Anthropic used 15× the tokens of chat. The skill runs agents in
+  writers, and Anthropic used 15× the tokens of chat. On repository construction, a single agent matched or
+  beat Codex's subagents at equal cost. The skill runs agents in
   parallel only between independent tasks, keeps each task's work on one agent, and chains dependents.
 - **Anthropic now advises folding subagents into one loop.** Its October 2026 article finds one agent with
   skills often better, and wants a longer-running agent's tasks to "sit in the main context window". It
@@ -861,3 +957,43 @@ Weighed and not cited, so later checks don't weigh them again unless they change
 - [Who May Overrule the Agent?](https://arxiv.org/abs/2611.05390) (2026): a single author.
 - [Loop Engineering](https://arxiv.org/abs/2611.18571) (2026): one production setting that the authors say "is
   not a controlled benchmark".
+- [SWE-Shift: Evaluating Coding Agents in Evolving Workspaces](https://arxiv.org/abs/2610.32196) (23 October
+  2026): changes delivered to an agent mid-task cut success for all 17 systems, but the paper names no
+  affiliations, and the skill avoids such changes by starting dependents only after merges.
+- [Continue or Restart? The Limits of Early Failure Prediction in Coding Agents](https://arxiv.org/abs/2610.35971)
+  (26 October 2026): continuing beat cold restarts, which bears on the relaunch rule, but measured on
+  open-weight models on SWE-rebench issues under 75,000- to 100,000-token caps, far from hours-long
+  frontier tasks.
+- [Take It From Here: Evaluating Coding Agents On Project Takeover](https://arxiv.org/abs/2611.07307) (5
+  November 2026): 37 executable targets, and even given the correct target requirements agents passed 9.01%
+  of target tests, so it can't tell a brief from a history.
+- [Truthgate](https://arxiv.org/abs/2611.23335) (17 November 2026): agents checked against a record they
+  can't edit; a single author.
+- [Beyond Prompts: Runtime Contracts for Coding Agents](https://arxiv.org/abs/2611.19549) (14 November 2026):
+  rules enforced while the agent works; a single author.
+- [Exercised, Rarely Recovered](https://arxiv.org/abs/2611.27090) (20 November 2026): recovery in 50 agent
+  harnesses and runtimes from public reports; a single author and five pages.
+- [Markdown Is Not a Firewall](https://arxiv.org/abs/2611.27112) (20 November 2026): a single author.
+- [A Gated Spec-Driven Workflow: An Audit-Trail Study of Coding-Agent Work](https://arxiv.org/abs/2611.05094)
+  (3 November 2026): an orchestrator that judged its own work was the weak point, but nine features run by
+  the two authors themselves.
+- [Beyond the Agent Harness: Boundary Criteria for Software-Factory Orchestration](https://arxiv.org/abs/2611.06946)
+  (3 November 2026): a single author and a single operator's pipeline.
+- [A Trust Layer for Agent Evaluation](https://arxiv.org/abs/2610.07274) (v2 5 November 2026): audits
+  recorded benchmark scores, not a run's reports; bears on no rule beyond the report-checking sources above.
+- [Anthropic: A practical guide to shipping with Claude Code](https://claude.dev/blog/the-work-after-you-open-a-pr/)
+  (24 November 2026): an agent that watches a PR and escalates after three attempts at one issue; a product
+  guide with no method or figures.
+- [Anthropic: Using a "chaos loop" to harden the Claude Docs launch](https://claude.dev/blog/chaos-loop-claude-docs-launch/)
+  (17 November 2026): a coordinator with up to 30 sub-agents for two weeks, asking its owner only for
+  decisions hard to undo; one engineer's single run.
+- [OpenAI: Research acceleration: The jagged frontier](https://openai.com/index/research-acceleration-jagged-frontier)
+  (18 November 2026): agents' success on internal research tasks rose to 46% at two to four hours and 35% at
+  four to eight; bears on no rule beyond METR's time horizons above.
+- [OpenAI: Inside the Codex sandbox](https://openai.com/index/inside-the-codex-sandbox) (18 November 2026):
+  how the sandbox works, with no figures on prompts or unattended runs.
+- [OpenAI: Scaling Git at OpenAI](https://openai.com/index/scaling-git-at-openai) (2 November 2026):
+  server-side Git for many concurrent pushes; bears on no rule at one checkout's scale.
+- [Built on Broken Assumptions (BOBA): Why Coding Agents Cannot Be Left Alone](https://arxiv.org/abs/2611.02207)
+  (arXiv 2611.02207, 1 November 2026): bears on chained dependents and on agents reviewing agents, but two
+  authors, below "several authors".

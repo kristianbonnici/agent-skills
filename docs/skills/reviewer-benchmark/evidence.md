@@ -2,7 +2,7 @@
 
 The skill states its rules without their reasons, to keep the model's context for the work. The reasons are here.
 
-Last checked: new work 2026-11-27; sources 2026-11-15.
+Last checked: new work 2026-11-29; sources 2026-11-15.
 
 ## The first run (2026-11-15)
 
@@ -99,15 +99,79 @@ blocker additions over existing teams gives a direct check of what a candidate a
   PRs, driven almost entirely by recall collapse", for every tool alike. Two of its authors work for review
   vendors the benchmark scores, which the paper declares. → *confirmed findings join the key and every saved
   report is scored for them; a limit of about 2,500 added lines.*
+- **Yang, He, Cheng, Butler, Murphy-Hill, Badea and Bird, [(When) Should a Software Factory be Lights-off? Benchmarking Code Review Agents on Bug Detection](https://arxiv.org/abs/2610.13668)**
+  (Microsoft, Microsoft Research and Carnegie Mellon University; arXiv 2610.13668 v1, 9 October 2026,
+  preprint): CRBugBench, 1,000 review tasks from 98 open-source repositories (and 800 from two proprietary
+  ones), each a change paired with a bug that a later fix or an addressed review comment confirmed, scored
+  by a panel of three model judges. Benchmarks grounded in reviewers' comments "can artificially penalize
+  valid review findings that the original reviewers missed"; by the set's construction "humans alone only
+  catch 50% of the bugs, while best agent alone catches 71.9%". Each task is the repository at the change's
+  base with "all later references deleted to prevent leakage". Larger diffs "significantly decrease detection
+  probability" (OR=0.591), and one model went "from around 36% to 57% detection with efforts set from low to
+  max". Its results are "recovery of known bugs rather than as overall review usefulness", and it advises
+  teams to "construct custom benchmarks for their own repositories". → *one set of the owner's own changes,
+  every model on it; known defects as the measure; `bench setup`'s copy with nothing made after the change;
+  a limit of about 2,500 added lines; a reasoning level saved with each review and named apart.*
+- **Yang, Yang, Zhao, Nguyen Hoang, Zhang, Wang, Lyu and Zhang, [Can Agentic Code Review Catch Vulnerabilities Before They Are Merged?](https://arxiv.org/abs/2610.33509)**
+  (University of Illinois Urbana-Champaign; arXiv 2610.33509 v2, 30 October 2026, preprint): SecPRBench, 265
+  real vulnerability-introducing changes from nine systems (diffs within "2,000 added plus deleted lines"),
+  each reviewed in a container "with no Git history", a judge crediting a finding only when it explains the
+  flaw's root cause. "In 68% of scanned direct-review misses, the agent files a finding in a root-cause file,
+  but the judge rejects it as describing a neighboring mechanism"; scoring by location "would count these as
+  detections". Findings matching no target "are not necessarily false positives: the reference does not list
+  every vulnerability in a change". Each agent ran once per task: "We do not repeat runs". → *a known
+  defect scores 1 only for the same wrong behaviour through the same mechanism, 0.5 for the same code and a
+  related risk; every finding outside the key checked against the code; a copy with no history after the
+  change.*
+- **Paina, Müller, Mündler-Sasahara and Vechev, [PROBE: Frontier Coding Agents Find Different Bugs Than Maintainers Fix](https://arxiv.org/abs/2610.35987)**
+  (LogicStar.ai and ETH Zurich; arXiv 2610.35987 v1, 26 October 2026, preprint): ten models audit 20
+  repositories against the 2,457 bugs their maintainers fixed over the next 18 months, a whole-repository
+  audit rather than a review of one change. Against that set "none exceeds 8.1% precision", yet a panel of
+  model judges, checked against a human grader, "confirms 96% of the findings that match the reference set
+  and 84% of those that do not as correct": "Low precision thus mostly reflects real bugs outside the
+  reference set." Over repeated runs of two models the "standard deviations of recall (0.66 and 0.48 pp)"
+  were small, but "on average only 63% and 57% of one run's findings are also reported by another run".
+  → *confirmed findings join the key; no verdict of real or false without the code open; "Not measured" in
+  the second run: one run moves the share little but changes which defects are found.*
+- **Buchanan, Zhou, Linderman and Ré, [Benchmarks as Software: Terminal-Bench and the Case for Continuous Benchmarks](https://arxiv.org/abs/2611.08417)**
+  (Stanford University and Cornell University; arXiv 2611.08417 v1, 5 November 2026, preprint): an audit of
+  Terminal-Bench 2.0, which had been reviewed before release, "identifies issues in roughly 30% of the
+  benchmark"; on the repaired 2.1, across 19 agents, scores "shift by up to 12 percentage points and
+  leaderboard positions move by up to three ranks" while the ranking stays correlated (Spearman ρ = 0.958).
+  Its advice: "each release should be a numbered dataset, pinned to task-level digests, with a public
+  record of what changed." Time limits shape results too: "over 50% of failed trials ended due to timeout", and "a fixed
+  resource budget is an arbitrary operating point and that the choice is not innocuous". → *the set's
+  version and its history line, scores compared only within one MAJOR; a timed-out review counted, at the
+  gate's own time, so a result holds for that time only.*
+- **Zhou and Carderera de Diego, [ReviewBench: An open benchmark for AI code review](https://github.blog/ai-and-ml/github-copilot/reviewbench-an-open-benchmark-for-ai-code-review/)**
+  (GitHub; GitHub blog, 5 October 2026): GitHub's benchmark for Copilot code review, "219 pull requests from
+  187" public repositories, its golden set gathered from human reviewers, follow-up commits, static analysis
+  and several model families, because "No single reviewer, whether human or model, can identify everything
+  worth finding in a pull request." "A fixed golden set inevitably becomes incomplete as systems discover
+  issues its creators did not anticipate", so it also judges unmatched findings; since that per-system
+  recall moves its denominator, "we use grounded recall as the headline cross-system comparison". Senior
+  engineers who hadn't built it "agreed with ReviewBench 96.6% of the time", and "We version the benchmark
+  dataset, judge, and matcher used in every evaluation". → *confirmed findings join the key, for every
+  model alike, so all share one denominator; the set's version.*
+- **Houlamy, Favretto, Fernandes and Conti, [Who Grades the Agent? Privilege Separation for Coding-Agent Benchmarks](https://arxiv.org/abs/2611.27860)**
+  (University of Padua and UC San Diego; arXiv 2611.27860 v1, 20 November 2026, preprint): agents reach the
+  answers of the benchmarks that grade them, among the cases it collects "a model copied reference patches
+  from the commit history of the task's repository". Its framework keeps the expected answers outside
+  everything the agent can reach; of 429 attacks on the converted tasks, "the native graders accepted 230
+  and SplitBench none". → *`bench setup`'s copy with no history; reviewers only read, held by read-only
+  modes and the brief, not a sandbox: the keys and the changes' own repositories stay readable on the same
+  computer.*
 
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change; a line marked "(not yet read: <why>)" wasn't weighed yet, and the next check weighs it first:
 
-- [(When) Should a Software Factory be Lights-off? Benchmarking Code Review Agents on Bug Detection](https://arxiv.org/abs/2610.13668), 9 October 2026 (not yet read: found in the 2026-11-27 run, dated before the file's last check, and not opened).
-- [Can Agentic Code Review Catch Vulnerabilities Before They Are Merged?](https://arxiv.org/abs/2610.33509), 24 October 2026 (not yet read: found in the 2026-11-27 run, dated before the file's last check, and not opened).
-- [Do Coding Agents Catch Their Own Bugs? (They Don't.)](https://arxiv.org/abs/2611.01181), 31 October 2026 (not yet read: found in the 2026-11-27 run, dated before the file's last check, and not opened).
-- [GitHub: ReviewBench: An open benchmark for AI code review](https://github.blog/ai-and-ml/github-copilot/reviewbench-an-open-benchmark-for-ai-code-review/), 5 October 2026 (not yet read: found in the 2026-11-27 run, dated before the file's last check, and not opened).
+- [Do Coding Agents Catch Their Own Bugs? (They Don't.)](https://arxiv.org/abs/2611.01181), 31 October 2026: top tier (NYU, Princeton and Stanford), but it measures agents writing code that avoids a later defect, not reviewers; it bears on no rule here.
+- [How Much Effort Does an AI Code Reviewer Need? Evidence from Claude 5.5 Models on Plausible-but-Wrong Patches](https://arxiv.org/abs/2611.33639), 25 November 2026: not an established group (one small company and an independent researcher), one model family on 90 patches; CRBugBench, above, carries the point that the reasoning level changes a reviewer's result.
+- [Diffs Are Cheap, Show Me the Trajectory: An Empirical Study of Trajectory-Informed Code Review](https://arxiv.org/abs/2611.31316), 23 November 2026: bears on what a gate gives its reviewers, not on how the benchmark measures them.
+- [PrivacyPR: A Dataset of Real-World Privacy Fixes for Benchmarking Privacy-Aware Code Review](https://arxiv.org/abs/2611.18293), 13 November 2026: a four-page dataset paper, two agents on a 200-change subset; it bears on the key's objective giving no hint of a defect (detection rose from 42–51% to 88–91% when the reviewer was told what to look for), but misses the bar's several models or large set.
+- [Evaluating LLM Security Review Agents with Operationally Sourced Ground Truth](https://arxiv.org/abs/2611.31606), 23 November 2026: bears on a set built from the owner's own changes, but appears in a workshop's proceedings (CAMLIS 2026), by two authors of one company, on 40 changes.
+- [Vals AI: How Much Does Reasoning Effort Affect Score and Cost?](https://www.vals.ai/blogs/reasoning-effort), 3 November 2026: an evaluation organization's report, but on general benchmarks rather than review; CRBugBench, above, carries the reasoning-level point for reviewers.
 
 - **Vendors' own review benchmarks** ([Kodus](https://www.codereviewbench.com/leaderboard),
   [Qodo](https://www.qodo.ai/blog/which-llm-should-review-your-code/)): each sells a review product, their

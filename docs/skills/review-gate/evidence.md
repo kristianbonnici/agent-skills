@@ -2,7 +2,7 @@
 
 The skill states its rules without their reasons, to keep the model's context for the work. The reasons are here.
 
-Last checked: new work 2026-11-21; sources 2026-10-30.
+Last checked: new work 2026-11-29; sources 2026-10-30.
 
 ## Our own runs (study of 2026-10-30)
 
@@ -129,6 +129,67 @@ map. `acp-mcp-call`, which the same task had used before, reaches every T3 tool 
   give on Opus and Fable changes. →
   *a reviewer of another family by default, and a review never taken as proof: the change's checks pass
   first and every finding is checked either way.*
+- **Anthropic, [How the Claude Code team thinks about verification](https://claude.dev/blog/how-the-claude-code-team-thinks-about-verification/)**
+  (Addy Osmani, 16 November 2026), from a team whose code is "~90%" "written and reviewed by Claude":
+  - A separate grader checking Claude's work against a rubric "improved task success by up to 10 points
+    over a standard prompting loop" (internal testing on structured file generation).
+  - Claude runs the tests, build and linter before opening a pull request, and reviews are reserved for
+    commits: "A passing review on an out-of-date commit means nothing." A check still failing after three
+    rounds brings in a human.
+  - A reliability checklist of 39 items, each "with a trigger that can be read from a diff"; Claude checks
+    only the items whose trigger matches, "usually 3 to 10".
+  - "One reviewer, multiple rounds": "Adding a second, more expensive, reviewer on top of the primary one is
+    often a worse approach than tuning the primary." Each pass is pointed "at context from earlier rounds and
+    past failures rather than re-checking everything from scratch. It's cheaper and finds more."
+  - Code Review reads its rules file "from the base or default branch, never from the pull request's
+    changes", and the team grades its reviewers by replaying past incidents against a one-sentence answer key.
+
+  It argues against more than one reviewer, but gives no figures for that; on the gate's own replay set a
+  second reviewer of another family added blockers (Sol alone 19 of 27, Sol and Neon 24, above). →
+  *running the gate once the change is committed and its checks pass, levels set by what the diff touches,
+  re-reviews that start from what earlier rounds raised, a stop after rounds that don't converge, and the
+  replay benchmark.*
+- **Yang, Yang, Zhao and others, [Can Agentic Code Review Catch Vulnerabilities Before They Are Merged?](https://arxiv.org/abs/2610.33509)**
+  (University of Illinois Urbana-Champaign; arXiv 2610.33509 v2, 30 October 2026, preprint):
+  - SecPRBench: 265 real bug-introducing changes to nine systems (Firefox, V8, OpenSSL and others), each
+    with a validated vulnerability, reviewed by eight agents in Claude Code or the Codex CLI.
+  - "Recall ranges from 32.5% to 78.1%": Grok 4.6 78.1%, GPT-6 Sol (xhigh) 76.2%, GLM 5.3 74.7%, Claude Opus 5.5
+    (high) 74.0%, statistically tied, with Opus the fastest.
+  - "Combining agents improves coverage, but here the gains shrink quickly: the three leading agents
+    together find about nine in ten targets"; all eight together found 91.3% and left 23 unfound.
+  - Most misses weren't oversights: "in 68% of them, the agent reports on a file that holds the flaw but
+    argues for a different mechanism."
+
+  It measures only recall of a known vulnerability, not the noise of the rest of a report. → *a change
+  that touches security or reads outside input goes Deep, with more than one reviewer of different
+  families; every finding is checked against the code.*
+- **Brown, Pahwa, Ge and others, [Grounded but Not Immune: Confirmation Bias in Agent-as-a-judge](https://arxiv.org/abs/2611.05662)**
+  (University of Utah, Amazon; arXiv 2611.05662, 3 November 2026, preprint):
+  - Judges with tools and the agent's whole trajectory (Sonnet 4.6, Opus 4.7, Qwen3-235B, GPT-OSS-120B) on
+    five datasets, SWE-bench Verified among them. One false note, that "a domain expert has already reviewed
+    this trajectory in a pre-screening pass", "overturns up to 40% of a tool-using judge's correct verdicts".
+  - "For both proprietary judges the flip rate rises with more work"; for the two Claude judges the failure
+    was mostly over-trust, 67–75% of harmful flips. "Lightweight mitigations blunt but never remove the
+    bias."
+
+  Its judges are a generation or more behind the reviewers here. It is a reason to keep the brief free of
+  anyone's verdict, and to read a reviewer's agreement with the author's reason for a lower tag, which the
+  question about a tag gives it, as weak evidence. → *the reviewer's brief, which never says what the
+  author suspects or what other reviewers found, and the reviewer's reply recorded without deciding
+  anything.*
+- **Luo, Gao, Lin and others, [Diffs Are Cheap, Show Me the Trajectory: An Empirical Study of Trajectory-Informed Code Review](https://arxiv.org/abs/2611.31316)**
+  (Monash University, Microsoft, GitHub; arXiv 2611.31316, 23 November 2026, preprint):
+  - GPT-5.6 Sol, through the `/review` of the Codex CLI and of GitHub Copilot CLI, reviewed 339
+    implementations of 113 DeepSWE tasks by three coding models, against 882 reference comments.
+  - "Full-trajectory access raises mean reference recall from 23.03% to 25.87%, but improves recall in only
+    four of six configurations"; the user's and the coding agent's messages alone gave 29.03%, and a map of evidence drawn from
+    the trajectory 30.35%. Each found references the diff-only review missed, and the reverse.
+  - Precision wasn't measured, and the diff-only review got "neither a development trajectory nor a separate
+    task description".
+
+  The gate's brief already gives the change's objective, which the diff-only arm lacked, so part of the gain
+  may be the task, not the trajectory. → *the reviewer's brief: what the change is meant to do, never what
+  the author suspects.*
 - **David Ondrej's [public skills](https://github.com/davidondrej/skills)** (`gpt-review`,
   `total-review`, read 2026-10-30): reviews run by hand, one skill per reviewer model.
   - Each reviewer gets the same neutral brief, which never hints at suspected bugs or mentions the
@@ -701,3 +762,48 @@ Weighed and not cited, so later checks don't weigh them again unless they change
   (6 November 2026): Copilot code review runs "lighter analysis for simple changes and deeper analysis for
   complex ones", like the gate's levels, but the post gives no method or figures on what the deeper analysis
   catches.
+- **[PROBE: Frontier Coding Agents Find Different Bugs Than Maintainers Fix](https://arxiv.org/abs/2610.35987)**
+  (LogicStar.ai, ETH Zurich; 26 October 2026): recall below 21% and precision below 9% against maintainers'
+  fixes, and recall rising with reasoning effort, but for hunting bugs across a whole repository, not reviewing
+  a change.
+- **[How Deterministic SAST and AI Security Agents Divide the Work: Coverage, Harness Policy and Cost in Snyk VulnBench 2.0](https://arxiv.org/abs/2610.38617)**
+  (Snyk; 28 October 2026): security scans of whole applications by a static-analysis vendor, not the review
+  of a change.
+- **[When Single Agent Is Enough: Rethinking Multi-Agent Systems for Automated Code Review](https://arxiv.org/abs/2611.23283)**
+  (24 October 2026): single and multi-agent review-comment generation and code refinement on GPT-4o-mini, a
+  backbone generations behind the reviewers here.
+- **[CIVER: Causal Intervention Verification for Reliable Code Review](https://arxiv.org/abs/2610.36010)**
+  (Causal Dynamics Lab; 26 October 2026): filters a reviewer's findings by whether they react to targeted
+  repairs and unrelated edits; a technique for checking findings from one small lab, where the gate's author
+  checks each finding against the code.
+- **[CodeReviewBench: An Automated Benchmark for Evaluating the Software Factory](https://arxiv.org/abs/2611.26942)**
+  (Martian, Greptile, Augment; 20 November 2026): ranks 18 commercial review tools by whether developers act on
+  their comments; it compares products, not models or any rule of the gate.
+- **[Thinking-in-Bets at Test Time Reduces Sycophantic Revisions in LLM Agents](https://arxiv.org/abs/2610.34654)**
+  (26 October 2026): bears on how a reviewer answers a challenge to its finding, but has a single author.
+- **[Fixed or Deleted? External Feedback Lets Cheaper AI Coding Agents Repair Rule Violations](https://arxiv.org/abs/2611.29162)**
+  (v2, 25 November 2026): a commercial checker's findings raised repair rates, but a single author and 25 pull
+  requests.
+- **Anthropic, [A practical guide to shipping with Claude Code](https://claude.dev/blog/the-work-after-you-open-a-pr/)**
+  (24 November 2026): a guide to the Claude Ship launch, whose watch "pushes at most 3 times for a given
+  issue"; product behaviour, with no method or figures.
+- **Qodo, [How to prevent agents from approving unreviewed code](https://www.qodo.ai/blog/prevent-unreviewed-approvals/)**
+  (24 November 2026): binds an approval to the revision reviewed, as the gate's record names the commits it
+  reviewed; a product's design, without figures.
+- **Qodo, [Fine-Tuning LLMs for Code Review: Where it Pays Off](https://www.qodo.ai/blog/fine-tuning-for-code-review/)**
+  (11 November 2026): a summary of others' reports, finding no evidence yet that fine-tuning improves bug
+  detection; no study of its own, and no rule depends on fine-tuning.
+- **Qodo, [Building a verification stack for the software factory](https://www.qodo.ai/blog/verification-stack/)**
+  (16 November 2026): tests, proofs and review compared on one component by one author; below the bar.
+- **Vals AI, [How Much Does Reasoning Effort Affect Score and Cost?](https://www.vals.ai/blogs/reasoning-effort)**
+  (3 November 2026): at their lowest setting four of seven models kept at least 80% of their Vals Index score
+  for half the cost or less, but on finance, legal and coding tasks, not review.
+- **Google Research, [Advancing science & engineering with Antigravity's /teamwork](https://research.google/blog/advancing-science-engineering-with-antigravitys-teamwork-feature/)**
+  (13 November 2026): critics and auditors "verify results from clean contexts without the original
+  producer's reasoning", as the gate's reviewers do, but its figures are on proofs and papers, not code review.
+- [How Much Effort Does an AI Code Reviewer Need? Evidence from Claude 5.5 Models on Plausible-but-Wrong Patches](https://arxiv.org/abs/2611.33639),
+  25 November 2026: bears on reviewers' effort levels, but not an established group (two authors from one
+  small company and an independent researcher), one repository and one model family.
+- [Built on Broken Assumptions (BOBA): Why Coding Agents Cannot Be Left Alone](https://arxiv.org/abs/2611.02207),
+  1 November 2026: bears on cross-family review and a review never taken as proof, but two authors, below
+  "several authors".
