@@ -67,5 +67,5 @@ On 2026-11-29 the owner found a METR report of 20 November that bore on the orch
 that the run of 27 November had missed: its search went rule by rule, and the report's title named none
 of them, while METR's own feed listed it. Since then each run reads the watched publishers' feeds first.
 The same day Artificial Analysis, Vals AI, Scale AI, Google Research, Qodo and an arXiv search were
-added: arXiv holds most of the papers the evidence cites, and the others are evaluation organizations
-or a lab's research blog that the rule-by-rule search reaches only by luck.
+added: arXiv holds most of the papers the evidence cites, and most of the others are evaluation
+organizations or a lab's research blog that the rule-by-rule search reaches only by luck.
