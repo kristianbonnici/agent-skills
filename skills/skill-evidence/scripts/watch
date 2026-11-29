@@ -2,7 +2,8 @@
 """List every post the watched publishers put out since a date, so an evidence run screens them all
 instead of trusting web search to surface them.
 
-  watch YYYY-MM-DD [--table FILE]   posts dated on or after that day, per publisher
+  watch YYYY-MM-DD [--table FILE]   posts dated on or after that day, per publisher, and older
+                                    posts a feed marks as updated since then
   watch --check [--table FILE]      check the table only, without reading any feed
 
 The table is references/watch.md (the rows of its Markdown table); SKILL.md section 3 says how to
@@ -17,6 +18,7 @@ import html
 import os
 import re
 import sys
+import time
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -25,6 +27,9 @@ DEFAULT_TABLE = os.path.join(HERE, "..", "references", "watch.md")
 KINDS = ("feed", "sitemap")
 USER_AGENT = "Mozilla/5.0 (compatible; skill-evidence-watch)"
 TIMEOUT = 30
+# One publisher may not hold up the rest: a whole read stops at this time or size.
+DEADLINE = 90
+MAX_BYTES = 20 * 1024 * 1024
 # A sitemap whose dated pages mostly share one day was probably rebuilt that day: its dates say
 # nothing about when posts appeared.
 REBUILD_MIN_PAGES = 10
@@ -90,8 +95,21 @@ def read_table(path):
 
 def fetch(url):
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    started = time.monotonic()
+    chunks = []
+    size = 0
     with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-        return response.read()
+        while True:
+            chunk = response.read(65536)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MAX_BYTES:
+                raise ValueError(f"more than {MAX_BYTES // (1024 * 1024)} MB; stopped reading")
+            if time.monotonic() - started > DEADLINE:
+                raise TimeoutError(f"still reading after {DEADLINE} s; stopped")
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def local(tag):
@@ -121,11 +139,12 @@ def clean(text):
 
 
 def feed_items(body):
-    """(date, title, link) for each item of an RSS or Atom feed."""
+    """(published, updated, title, link) for each item of an RSS or Atom feed, and whether the feed had
+    to be read item by item because it isn't well-formed XML (so an item may be missing)."""
     try:
         root = ET.fromstring(body)
     except ET.ParseError:
-        return feed_items_lenient(body)
+        return feed_items_lenient(body), True
     items = []
     for element in root.iter():
         if local(element.tag) not in ("item", "entry"):
@@ -142,12 +161,12 @@ def feed_items(body):
                     link = link or child.text.strip()
             else:
                 fields.setdefault(name, "".join(child.itertext()))
-        date = parse_date(fields.get("pubDate") or fields.get("published") or fields.get("date")
-                          or fields.get("updated"))
-        items.append((date, clean(fields.get("title", "")), link.strip()))
+        updated = parse_date(fields.get("updated"))
+        date = parse_date(fields.get("pubDate") or fields.get("published") or fields.get("date")) or updated
+        items.append((date, updated, clean(fields.get("title", "")), link.strip()))
     if not items and local(root.tag) not in ("rss", "feed", "RDF"):
         raise ValueError(f"not a feed (its root is <{local(root.tag)}>)")
-    return items
+    return items, False
 
 
 def feed_items_lenient(body):
@@ -168,8 +187,9 @@ def feed_items_lenient(body):
         if not link:
             m = re.search(r"<link\b[^>]*href=\"([^\"]+)\"", block, flags=re.I)
             link = m[1] if m else ""
-        date = parse_date(clean(field("pubDate", "published", "dc:date", "updated")))
-        items.append((date, clean(field("title")), clean(link)))
+        updated = parse_date(clean(field("updated")))
+        date = parse_date(clean(field("pubDate", "published", "dc:date"))) or updated
+        items.append((date, updated, clean(field("title")), clean(link)))
     return items
 
 
@@ -181,29 +201,49 @@ def sitemap_pages(body, path_filter):
     if local(root.tag) != "urlset":
         raise ValueError(f"not a sitemap (its root is <{local(root.tag)}>)")
     pages = []
+    no_address = 0
     for element in root:
         if local(element.tag) != "url":
             continue
         fields = {local(c.tag): (c.text or "").strip() for c in element}
         loc = fields.get("loc", "")
-        if loc and path_filter in loc:
+        if not loc:
+            no_address += 1
+        elif path_filter in loc:
             pages.append((parse_date(fields.get("lastmod")), loc))
-    return pages
+    return pages, no_address
 
 
 def report_feed(row, since, body):
-    items = feed_items(body)
+    items, lenient = feed_items(body)
+    index = row["index"] or "the publisher's index"
     dated = [i for i in items if i[0]]
     undated = len(items) - len(dated)
     recent = sorted((i for i in dated if i[0] >= since), key=lambda i: i[0], reverse=True)
-    lines = [f"== {row['name']} (feed {row['url']}): {len(recent)} since {since}"]
-    for date, title, link in recent:
+    revised = sorted((i for i in dated if i[0] < since and i[1] and i[1] >= since),
+                     key=lambda i: i[1], reverse=True)
+    lines = [f"== {row['name']} (feed {row['url']}): {len(recent)} since {since}"
+             + (f", {len(revised)} older revised since" if revised else "")]
+    for date, _, title, link in recent:
         lines.append(f"{date}  {title or '(no title)'}  {link}")
     trouble = False
-    if dated and min(i[0] for i in dated) > since:
-        index = row["index"] or "the publisher's index"
-        lines.append(f"   ! the feed's oldest post is from {min(i[0] for i in dated)}, after {since}: "
-                     f"older posts may have fallen off it; read {index} for the days between")
+    if len(revised) >= REBUILD_MIN_PAGES:
+        day, count = max(((d, sum(1 for i in revised if i[1] == d)) for d in {i[1] for i in revised}),
+                         key=lambda x: x[1])
+        if count / len(revised) >= REBUILD_SHARE:
+            lines.append(f"   ! {count} older posts were all updated on {day}, likely a feed rebuild: "
+                         f"revisions can't be told apart here; read {index} for revised posts")
+            revised = []
+            trouble = True
+    for date, updated, title, link in revised:
+        lines.append(f"{updated}  revised (first out {date})  {title or '(no title)'}  {link}")
+    if lenient:
+        lines.append(f"   ! the feed isn't well-formed XML, so it was read item by item and a post may be "
+                     f"missing (a cut-off download, say): read {index} for posts since {since}")
+        trouble = True
+    if dated and min(i[0] for i in dated) >= since:
+        lines.append(f"   ! the feed's oldest post is from {min(i[0] for i in dated)}, not before {since}: "
+                     f"older posts may have fallen off it; read {index} for the days from {since}")
         trouble = True
     if undated:
         lines.append(f"   ! {undated} post(s) in the feed have no date it can read: check them by hand")
@@ -215,27 +255,32 @@ def report_feed(row, since, body):
 
 
 def report_sitemap(row, since, body):
-    pages = sitemap_pages(body, row["filter"])
+    pages, no_address = sitemap_pages(body, row["filter"])
     where = f"sitemap {row['url']}" + (f", pages under {row['filter']}" if row["filter"] else "")
     dated = [p for p in pages if p[0]]
     undated = len(pages) - len(dated)
     recent = sorted((p for p in dated if p[0] >= since), key=lambda p: p[0], reverse=True)
     trouble = False
+    missing = [f"   ! {no_address} entry(ies) have no address: read {row['index']} for posts since {since}"] \
+        if no_address else []
     if not pages:
-        return [f"== {row['name']} ({where}): no pages match", f"   ! read {row['index']} by hand"], True
+        return [f"== {row['name']} ({where}): no pages match", f"   ! read {row['index']} by hand"] + missing, True
     if len(recent) >= REBUILD_MIN_PAGES:
         day, count = max(((d, sum(1 for p in recent if p[0] == d)) for d in {p[0] for p in recent}),
                          key=lambda x: x[1])
         if count / len(recent) >= REBUILD_SHARE:
             return [f"== {row['name']} ({where}): {count} of {len(recent)} pages changed on {day}, "
                     f"likely a site rebuild, so its dates can't be used",
-                    f"   ! read {row['index']} for posts since {since}"], True
+                    f"   ! read {row['index']} for posts since {since}"] + missing, True
     lines = [f"== {row['name']} ({where}): {len(recent)} changed since {since} "
              f"(a change date, not a publication date: check each page's own)"]
     for date, loc in recent:
         lines.append(f"{date}  changed  {loc}")
     if undated:
         lines.append(f"   ! {undated} page(s) have no date: read {row['index']} for posts since {since}")
+        trouble = True
+    if missing:
+        lines += missing
         trouble = True
     return lines, trouble
 

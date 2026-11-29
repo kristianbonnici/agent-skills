@@ -812,12 +812,12 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   the home model and Fable rare by the owner's decision of 2026-11-11, within the Fable week's budget; the
   evidence bears on which tasks get Fable, which the contract states per task.
 
-- **Several agents can beat one on a task with a clear score.** METR's swarms beat the best of k
-  independent runs on tasks "with a clear metric to optimize" (consistently only on its nanoGPT
-  speedrun), and the best of k "typically performs better than a single very long serial run". The
-  skill gives each task's work to one agent: its tasks are objectives a review gate judges rather than
-  one score, METR's swarm runs "used approximately $500k in tokens", and swarms hurt where agents had to
-  make their own measure. Several attempts at a single-score task stay out for now, by the owner's
+- **Several agents can beat one on a task with a clear score.** In noisy data, METR's swarms "seem to
+  increase performance over best-of-k controls on tasks with a clear metric to optimize" (relatively
+  consistently only on its nanoGPT speedrun), and the best of k "typically performs better than a single
+  very long serial run". The skill gives each task's work to one agent: its tasks are objectives a review
+  gate judges rather than one score, METR's swarm runs "used approximately $500k in tokens", and large
+  swarms "seemed harmful to performance" where agents had to make their own measure. Several attempts at a single-score task stay out for now, by the owner's
   decision of 2026-11-29 on the skill-evolution proposal, until a run has such a task that plateaus.
 
 ## Left out
