@@ -638,6 +638,12 @@ In an overnight run, a desktop UI change placed a custom overlay control directl
 
 → *review-gate 8.8.0 (owner, 2026-11-28, paired with `long-horizon-orchestrator 5.21.0`): narrow Light to exclude layout/placement/overlay changes; pass the UI-check classification unconditionally to all reviewers and pass UI captures to multimodal reviewers (including Light when its reviewer can open pictures, or via a visual look otherwise) with a mandatory `Pictures:` proof-of-sight line; require at least one eligible reviewer's affirmative, non-voided visual verdict on final captures before passing; treat missing/unrepresentative evidence, false `rendered is enough` claims, or unreadable pictures as a gate-level condition (`result: "stopped"` with `note`) rather than a `blocker` tag; define "changed logic" in §5 to include changing what is drawn where so visual fixes are re-reviewed with fresh captures.*
 
+## T3's deferred tools (2026-11-29)
+
+Before T3 Code 0.1.14, an Antigravity session's eager tool budget dropped 22 of T3's 91 tools, `delegate_task` and `schedule_task` among them, which left `acp-mcp-call` as the only way to reach them; a call wrapped in `python3` was hidden from the T3 code that turns it into a tool result. T3 Code 0.1.14 declares a few tools up front and defers the rest behind `tool_search` and `tool_call`.
+
+→ *review-gate 8.9.0 (owner, 2026-11-29, `L-DGM5`, paired with `long-horizon-orchestrator 5.22.0`): load a missing T3 tool with the tool search and run it through `tool_call` (or by name) first; use `acp-mcp-call` only when no search gives the tool, as the whole shell command on its own.*
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change:

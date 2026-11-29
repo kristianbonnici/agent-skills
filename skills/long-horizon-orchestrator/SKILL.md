@@ -11,13 +11,15 @@ You are the orchestrator. Task agents do the work. You own the plan, the order, 
 
 The user approves once, at the start. After that they should not need to return until the final report. In particular, never rely on them to tell you a task has finished. That is the failure this skill exists to prevent, so every launch comes with a wake-up path that reaches you on its own.
 
+**Before anything else, when approval came in advance:** if the user has already said to go ahead ("launch everything now") or may step away before the contract is finished, and any task may use the screen, start the keep-awake with `-i -d` now, before choosing the host, discovery or a second opinion, and stop it by its process ID if the run is called off before Prepare ([references/machine.md](references/machine.md#4-keeping-the-computer-awake)).
+
 ## Choose the host mode
 
-Check which launch tools this session has, then read the matching reference before launching anything:
+Check which launch tools this session has, then read the matching reference before launching anything. T3 Code 0.1.14 and later may defer its tools: when a tool search (`tool_search`, `ToolSearch`), `tool_call`, `delegate_task` or `orchestrator_capabilities` is in your list, or `T3_ACP_MCP_NODE` is set, search for `t3_thread_launch` (or try the fallback in [references/host-t3.md](references/host-t3.md)) before deciding T3 is absent.
 
 | Available tools | Mode | Read |
 |---|---|---|
-| T3 orchestration (`t3_thread_launch`, `t3_thread_send`, `schedule_task`) | One top-level T3 thread per task, on any provider | [references/host-t3.md](references/host-t3.md) |
+| T3 orchestration (`t3_thread_launch`, `t3_thread_send`, `schedule_task`, declared or deferred) | One top-level T3 thread per task, on any provider | [references/host-t3.md](references/host-t3.md) |
 | Claude Code `Agent` tool, without T3 | Background subagents in their own worktrees | [references/host-claude-code.md](references/host-claude-code.md) |
 | Codex `spawn_agent` / `wait_agent`, without T3 | Subagents, each working in a worktree you create | [references/host-codex.md](references/host-codex.md) |
 
@@ -57,7 +59,7 @@ Read [references/routing.md](references/routing.md) before assigning providers: 
 
 Put everything the user might want to decide into one message, so nothing needs asking later. Write it from [references/contract.md](references/contract.md), which lists every part: the tasks and their waves, how tasks run and how many at once, each task's provider, model, effort and review level, usage and the run's budgets, another active run, the integration branch and merge policy, what blocks a task, pre-flight items, permissions and the computer, older runs to shrink, the estimate and the ledger. It also says when to ask for a second opinion on the plan before you post it.
 
-Ask for approval once. If the user has already said to go ahead ("launch everything now"), treat that as approval and don't wait for a reply; when they did so before discovery, or may step away before the contract is finished, and any task may use the screen, start the keep-awake with `-i -d` at once, before discovery or a second opinion ([references/machine.md](references/machine.md#4-keeping-the-computer-awake)). Still post the contract as a chat message before the first launch. It is the user's record of what they agreed to, which models will run, and what the run will use of their subscriptions. The ledger doesn't replace it, because the user reads the chat, not the ledger.
+Ask for approval once. If the user has already said to go ahead ("launch everything now"), treat that as approval and don't wait for a reply (the keep-awake already runs, as the top of this skill says, when any task may use the screen). Still post the contract as a chat message before the first launch. It is the user's record of what they agreed to, which models will run, and what the run will use of their subscriptions. The ledger doesn't replace it, because the user reads the chat, not the ledger.
 
 After approval, do not ask the user anything. When a new decision comes up:
 - If a reversible default is clearly within the contract, take it.
@@ -69,7 +71,7 @@ A message from the user during the run amends the contract. Quote it in the ledg
 
 ### 3. Prepare
 
-After the approval and before the first launch, do every step of [references/prepare.md](references/prepare.md), in its order: confirm the integration checkout; create the ledger and the run directory; record who you are and which versions of the skills run; allocate each task's ports and folders; snapshot the user's own state and set up the leases; keep the computer awake; start the usage sampler; write `<run directory>/watch.json`, which `scripts/run-watch` and `scripts/heartbeat` read on every wake; run the warm-up while the user is still there, with a wake set up first so that it can't hold up the run; and write the common file every brief points to.
+After the approval and before the first launch, do every step of [references/prepare.md](references/prepare.md), in its order: confirm the integration checkout; create the ledger and the run directory; record who you are and which versions of the skills run; allocate each task's ports and folders; snapshot the user's own state and set up the leases; keep the computer awake (or keep the keep-awake already running); start the usage sampler; write `<run directory>/watch.json`, which `scripts/run-watch` and `scripts/heartbeat` read on every wake; run the warm-up while the user is still there, with a wake set up first so that it can't hold up the run; write the common file every brief points to; and check that the session isn't locked before launching a task that may use the screen.
 
 ### 4. Launch the ready tasks
 
