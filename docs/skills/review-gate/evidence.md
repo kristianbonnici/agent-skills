@@ -769,6 +769,12 @@ Measuring pairwise Pearson correlation ($r$) across the known-defect score vecto
 
 → *review-gate 8.11.0 (owner, 2026-11-29, `L-R7VQ` and `L-BPWY`): the brief gives the project's rules as they are on the base commit (`git show <base>:<file>`) and says when the diff changes a rules file, which is reviewed like any other change; when the diff changes tests, reviewers check whether it loosens what they assert.*
 
+## Visual states listed before round 1 (2026-11-29)
+
+In one Standard gate on a visible UI change, each round's reviewers named states the captures didn't show: four in round 1 (other places the view appears, an edge position, a mode turned off), two in round 2 (a live view and a dark appearance at the final code), one in round 3 (alignment at native size). Each meant another capture session in a temporary build and, after round 1, a separate visual look: about 45 minutes in all, and the owner asked why the reviewers seemed to redo the author's work. Nothing defined "every required state", so reviewers found the missing ones one round at a time.
+
+→ *review-gate 8.12.0 (owner, 2026-11-29, `L-RC79`): before round 1 the author lists the states the diff draws in and captures each or says why one is left out; that list is what "every required state" means, and a reviewer reports a gap only for a state the list leaves out or misstates, or a listed state whose capture is missing or unrepresentative.*
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change:
