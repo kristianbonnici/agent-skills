@@ -1,8 +1,8 @@
 # reviewer-benchmark changelog
 
-## 1.3.1 (2026-11-29)
+## 1.4.0 (2026-11-29)
 
-- **Keep all complete active `review-gate` reviewers on the default heatmap and read one atomic `bench pairs --json` snapshot** (owner, 2026-11-29; resolves the open 1.3.0 Round 3 follow-ups and nits): `scripts/heatmap` now reads a single `bench pairs --json` snapshot (eliminating `totals`-vs-`pairs` selection races), always keeps complete active `review-gate` reviewers (`ACTIVE_GATE_MODELS`, bringing `Haiku 5.5` onto the Set 1.7 chart and preventing `GLM-5.3 Flash` from dropping out if its share dips below 15%) when `--min-share` is left at its 15% default, logs complete models filtered out by `--min-share` to stderr, documents both defaults in usage text and `SKILL.md` §6, normalizes multiline `--label` values to a single line, and keeps trailing `(variant)` suffixes in wrapped column headers. Rebuilt the Set 1.7 heatmap (now 13 models).
+- **Keep all complete active `review-gate` reviewers on the default heatmap and read one `bench pairs --json` result** (owner, 2026-11-29; resolves the open 1.3.0 Round 3 follow-ups and nits): `scripts/heatmap` now reads a single `bench pairs --json` result for both selection and rendering (eliminating `totals`-vs-`pairs` selection skew), always keeps complete active `review-gate` reviewers (`ACTIVE_GATE_MODELS`, updated alongside `review-gate` roster changes — bringing `Haiku 5.5` onto the Set 1.7 chart and preventing `GLM-5.3 Flash` from dropping out if its share dips below 15%) when `--min-share` is left at its 15% default, logs complete models filtered out by `--min-share` to stderr, documents both defaults in usage text and `SKILL.md` §6, normalizes multiline `--label` values to a single line, and keeps distinguishing model names plus trailing `(variant)` suffixes (including multi-word variants) in wrapped column headers. Rebuilt `docs/skills/reviewer-benchmark/correlation-heatmap.png` (now 13 models; `docs/skills/review-gate/set-1.7-correlation-heatmap.png` stays pinned to the 8.10.0 snapshot).
 
 ## 1.3.0 (2026-11-29)
 
