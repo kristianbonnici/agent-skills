@@ -13,8 +13,8 @@
       "extra_deny_servers": ["private-mcp"]
     }
     ```
-  - `runs/<run-id>/`: recorded compact results (`results.jsonl`, optional `usage.jsonl`, `meta.json`). `bench run` stamps `set_version` and `limit_seconds` (its `--limit`) on every batch row and refuses to resume a folder at another limit; `bench record` writes the folder's `limit_seconds` (and `rows_without_limit`, rows recorded before limits were) into `meta.json`, refuses a folder that mixes two limits, and preserves the set version cleanly with crash-recoverable no-clobber publication; recorded folders under `<data>/runs/` lacking both `meta.json` and row `set_version` are labeled `legacy`. Large `.events.jsonl`, `.screen.txt`, and harness logs stay in scratch and are never committed here.
-  - `results.md`: published per-version tables (`bench totals`), plan-window cost deltas, and failure notes.
+  - `runs/<run-id>/`: recorded compact results (`results.jsonl`, optional `usage.jsonl`, `meta.json`). `bench run` stamps `set_version` and `limit_seconds` (its `--limit`) on every batch row and refuses to resume a folder holding rows at another limit; `bench record` writes the folder's `limit_seconds` (and `rows_without_limit`, the rows recorded before 1.1.0 that don't record theirs) into `meta.json`, refuses a folder that mixes two limits, and preserves the set version cleanly with crash-recoverable no-clobber publication; recorded folders under `<data>/runs/` lacking both `meta.json` and row `set_version` are labeled `legacy`. Large `.events.jsonl`, `.screen.txt`, and harness logs stay in scratch and are never committed here.
+  - `results.md`: published tables per set version and time limit (`bench totals`), plan-window cost deltas, and failure notes.
 - **Cache folder (`<cache>`):** `${XDG_CACHE_HOME:-~/.cache}/agent-skills/computer-use-benchmark/` (override: `COMPUTER_USE_BENCHMARK_CACHE`). Holds compiled `Harbor Desk.app`, `build.json` build stamp, copied `manifest.yaml`, `agy-ws/`, `.agy-staging/`, `opencode-config/`, and `cua-serve.log`.
 - **Socket:** `/tmp/cu-bench-<uid>/cua.sock` (override: `COMPUTER_USE_BENCHMARK_SOCKET`).
 
