@@ -158,14 +158,14 @@ blocker additions over existing teams gives a direct check of what a candidate a
   answers of the benchmarks that grade them, among the cases it collects "a model copied reference patches
   from the commit history of the task's repository". Its framework keeps the expected answers outside
   everything the agent can reach; "of the 429 attacks that the conversions are tested against, the native
-  graders accepted 230 and SplitBench none". Until 1.4.0 the keys and the changes' own repositories were
+  graders accepted 230 and SplitBench none". Until 1.5.0 the keys and the changes' own repositories were
   readable by every reviewer on the same computer. → *`bench setup`'s copy with no history; each host keeps
   its reviewer to the copy where it can, and `bench blind` voids a report that quotes the key or names a
   commit its copy doesn't show.*
 
 ## The read limits, shown (2026-11-29)
 
-With a file beside a copy and a cheap model of each host asked to read it: the forms before 1.4.0 read it on
+With a file beside a copy and a cheap model of each host asked to read it: the forms before 1.5.0 read it on
 Claude (its file tools), OpenCode (file tools and `cat`) and Antigravity (`cat`, and `git diff` given its path,
 with or without `--no-index`). Claude's restricted mode refused its file tools, and its shell refused the
 path. OpenCode's `external_directory` refusal stopped its file tools but not its shell; its shell rules
@@ -173,10 +173,14 @@ path. OpenCode's `external_directory` refusal stopped its file tools but not its
 workspace and ended the session; its command rules match only a command's start, so `git diff` was denied
 and `git show` read the change. Its `--sandbox` didn't limit reading. Codex wasn't tried: its read-only
 sandbox limits writing, not reading. The review's round 1 found more ways round OpenCode's rules (a path in
-quotes, after `$PWD`, after a backslash, or through a redirection); with the rules of 1.4.0 each was refused,
+quotes, after `$PWD`, after a backslash, or through a redirection); with round 1's rules each was refused,
 `git log --stdin < <a file in the copy>` too, while `git log`, `git show` and `git diff HEAD~1 HEAD` still
 ran. Round 2 found that a shell spells a path in more ways than a list of refusals covers (braces, a tab, a
-bare `..`), so OpenCode lost `git diff` too and reads the change with `git show`, as Antigravity does.
+bare `..`), so OpenCode lost `git diff` too and reads the change with `git show`, as Antigravity does. With the
+released rules, `git show <head>`, `git log` and `git status` ran, and `git diff`, the brace form and a zsh
+glob qualifier (`git show *(e:id:)`, refused by OpenCode's own scanner) were refused. A rule with `?` refused
+every command (OpenCode reads it as a wildcard), and one with `(` let the qualifier run, so neither is kept;
+setting `SHELL` didn't change the shell OpenCode used.
 Antigravity refused `cat` and `ls` once they were denied, and its session went on to `git log`.
 
 ## Left out
