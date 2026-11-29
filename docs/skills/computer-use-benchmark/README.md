@@ -15,11 +15,13 @@ flowchart TD
   run -->|"usage limit cut short"| redo["Redo in same output folder<br/>(keeps -r2 event log)"]
   run -->|"passed, failed, or timed out"| record["bench record<br/>compact JSONL into private state"]
   redo --> record
-  record --> totals["bench totals and summarize<br/>one table per set version"]
+  record --> totals["bench totals and summarize<br/>one table per set version and time limit"]
   totals --> report(["Update private results.md<br/>(passes, minutes, retries, cost, failure kinds)"])
 ```
 
 ## What the table says
+
+Each table covers one set version and one time limit (`--limit`, seconds per attempt), named in its first line; compare setups only within a table.
 
 | Column | What it counts |
 | --- | --- |

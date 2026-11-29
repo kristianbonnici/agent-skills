@@ -13,7 +13,7 @@
       "extra_deny_servers": ["private-mcp"]
     }
     ```
-  - `runs/<run-id>/`: recorded compact results (`results.jsonl`, optional `usage.jsonl`, `meta.json`). `bench run` stamps `set_version` on every batch row and `bench record` preserves that version cleanly with crash-recoverable no-clobber publication; recorded folders under `<data>/runs/` lacking both `meta.json` and row `set_version` are labeled `legacy`. Large `.events.jsonl`, `.screen.txt`, and harness logs stay in scratch and are never committed here.
+  - `runs/<run-id>/`: recorded compact results (`results.jsonl`, optional `usage.jsonl`, `meta.json`). `bench run` stamps `set_version` and `limit_seconds` (its `--limit`) on every batch row and refuses to resume a folder at another limit; `bench record` writes the folder's `limit_seconds` (and `rows_without_limit`, rows recorded before limits were) into `meta.json`, refuses a folder that mixes two limits, and preserves the set version cleanly with crash-recoverable no-clobber publication; recorded folders under `<data>/runs/` lacking both `meta.json` and row `set_version` are labeled `legacy`. Large `.events.jsonl`, `.screen.txt`, and harness logs stay in scratch and are never committed here.
   - `results.md`: published per-version tables (`bench totals`), plan-window cost deltas, and failure notes.
 - **Cache folder (`<cache>`):** `${XDG_CACHE_HOME:-~/.cache}/agent-skills/computer-use-benchmark/` (override: `COMPUTER_USE_BENCHMARK_CACHE`). Holds compiled `Harbor Desk.app`, `build.json` build stamp, copied `manifest.yaml`, `agy-ws/`, `.agy-staging/`, `opencode-config/`, and `cua-serve.log`.
 - **Socket:** `/tmp/cu-bench-<uid>/cua.sock` (override: `COMPUTER_USE_BENCHMARK_SOCKET`).
@@ -41,7 +41,7 @@ Failed runs are grouped into:
 
 - `usage-limit`: terminal provider quota/rate-limit error (eligible for redo in the same folder; a transient rate limit followed by a completed turn is **not** marked `usage-limit`).
 - `stopped`: interrupted between automatic retries by `<cache>/STOP`, a failing `--between` check, a mid-batch daemon or launch failure, or a Claude TUI startup block (unresolved workspace trust or prompt not ready; eligible to redo in the same folder, with any prior real attempt costs folded into totals on resume).
-- `timeout`: reached `--limit` seconds (default `420`).
+- `timeout`: reached `--limit` seconds per attempt (default `420`).
 - `approval-held`: interactive approval prompt named an unapproved app outside `allow_overlays`.
 - `permission`: macOS Accessibility or Screen Recording prompt blocked the harness.
 - `harness-error`: non-zero exit, status error, or denied server/web tool call.
@@ -56,3 +56,5 @@ Failed runs are grouped into:
 
 - Increment `MINOR` for clarifications or non-breaking additions recorded in `history`.
 - Increment `MAJOR` whenever `Bench.swift` tasks, target layouts, prompts, or grading rules change; results compare only within one `MAJOR`.
+
+The time limit isn't part of the set version but is part of the measurement: `bench totals` and `bench summarize` split each set by `limit_seconds`, one table per limit, so runs at different limits are never counted together. Rows without `limit_seconds` (recorded before 1.1.0, when the limit wasn't stored, so their limit can't be known) are shown as `time limit not recorded`. A usage-limited or stopped row goes with the limit of the run that redid it.

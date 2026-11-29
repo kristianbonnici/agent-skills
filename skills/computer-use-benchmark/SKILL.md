@@ -1,8 +1,8 @@
 ---
 name: computer-use-benchmark
-description: Measure how well a computer-use setup (harness, driver, model and reasoning level) operates a real macOS desktop app on seeded GUI tasks, graded from the app's own state log. Run setups across seeds, record compact results in private state, and report one table per set version with passes, minutes, retries, cost and failure kinds. Use when benchmarking or comparing computer-use models, drivers, or harnesses; it never changes routing.
+description: Measure how well a computer-use setup (harness, driver, model and reasoning level) operates a real macOS desktop app on seeded GUI tasks, graded from the app's own state log. Run setups across seeds, record compact results in private state, and report one table per set version and time limit with passes, minutes, retries, cost and failure kinds. Use when benchmarking or comparing computer-use models, drivers, or harnesses; it never changes routing.
 metadata:
-  version: 1.0.1
+  version: 1.1.0
 ---
 
 # Computer Use Benchmark
@@ -17,6 +17,7 @@ The private results (`runs/`, `results.md`, `set.json`, and `config.json`) live 
 - **Operate only when the screen is yours.** Live runs require an unlocked screen idle for at least 120 seconds (or `--force`), and must pass `--between` whenever a shared screen lease controls access. Never run unattended setups over other people's active windows.
 - **Verify Cua Driver's manifest scope before every Cua run.** `bench start-cua` and `bench run` refuse unless the daemon on the benchmark's own socket (`COMPUTER_USE_BENCHMARK_SOCKET`, never the user's default socket) runs in `bounded` mode with an approved `version: 3` manifest whose SHA-256 matches `assets/manifest.yaml` (Harbor Desk alone, `desktop.display: false`, no desktop-wide listing tools).
 - **Per-run isolated harness configs only.** Never mutate the user's global `~/.claude`, `~/.codex`, `~/.config/opencode`, or `~/.gemini` configs, and never run `cua-driver mcp-config --client` into live folders.
+- **A run's time limit is part of its result.** `bench run` records `--limit` on every row, an output folder keeps one limit, and `bench totals` reports each limit in its own table; compare setups only within one table.
 - **Timeouts and real failures are results.** Only runs cut short by a provider usage limit (`claude limit`, `codex limit`, `agy limit` as the terminal outcome), stopped between automatic retries (`stopped`), or blocked at Claude TUI startup (unresolved workspace trust or prompt not ready) are eligible to redo in the same output folder; a recovered rate limit that ends in a completed turn stays recorded as-is.
 - **Evidence, not a routing decision.** Output tables inform routing updates (for example via `skill-evolution` on the owner's word) and never modify orchestrator routing on their own.
 
@@ -54,6 +55,7 @@ Run in chunks (`--seed n`) or full batches (`--seeds 3`) into a scratch or tempo
   --seed 1 --between '<lease-check-cmd>' --usage '<provider-usage-cmd>'
 ```
 
+- `--limit <s>` caps each attempt (default `420`). Keep one limit across the setups you compare; resuming a folder at another limit is refused.
 - Pass `--quiet` only when testing background behavior while the screen is in use (note that `pointer` and `front` counts then include user activity).
 - `touch <cache>/STOP` stops a batch cleanly between runs (or before an automatic retry, saving any spent attempt as an incomplete `stopped` row that can be resumed in the same folder); remove `<cache>/STOP` before starting the next batch.
 - Pass `--allow-overlay <App>` (or configure `allow_overlays` in `<data>/config.json`) for user-approved overlay windows when testing native computer-use approval prompts.
@@ -68,4 +70,6 @@ scripts/bench totals [--set <version|all>]
 scripts/bench summarize [--set <version|all>]
 ```
 
-Update `results.md` in `<data>` with the `bench totals` table, the set version, date, plan-window deltas from `usage.jsonl` (noting any concurrent work on the computer), failure breakdown, and any blind spots outside Harbor Desk (such as non-activating panels). Commit `runs/`, `set.json`, and `results.md` in the private state repository; push only when asked.
+`bench totals` prints one table per set version and time limit; rows recorded before limits were (before 1.1.0) form their own `time limit not recorded` table.
+
+Update `results.md` in `<data>` with the `bench totals` table, the set version and time limit, date, plan-window deltas from `usage.jsonl` (noting any concurrent work on the computer), failure breakdown, and any blind spots outside Harbor Desk (such as non-activating panels). Commit `runs/`, `set.json`, and `results.md` in the private state repository; push only when asked.

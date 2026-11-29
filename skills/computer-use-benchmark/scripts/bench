@@ -2236,18 +2236,21 @@ def _row_dedup_key(row):
     )
 
 
+def _cell_key(row):
+    return (
+        row.get("set_major"),
+        row.get("setup") or row["arm"],
+        row.get("model"),
+        row.get("effort"),
+        row["task"],
+        row.get("seed"),
+    )
+
+
 def latest_runs(rows):
     grouped = collections.defaultdict(list)
     for idx, row in enumerate(rows):
-        run = (
-            row.get("set_major"),
-            row.get("setup") or row["arm"],
-            row.get("model"),
-            row.get("effort"),
-            row["task"],
-            row.get("seed"),
-        )
-        key = run if row.get("seed") is not None else ("__unkeyed__", id(row))
+        key = _cell_key(row) if row.get("seed") is not None else ("__unkeyed__", id(row))
         grouped[key].append((idx, row))
 
     out = []
@@ -2319,6 +2322,45 @@ def major_version(ver):
     if not ver or ver == "legacy":
         return "legacy"
     return str(ver).split(".", 1)[0]
+
+
+def row_limit(row):
+    """A row's time limit per attempt in seconds (`bench run --limit`), or None when the row doesn't record one."""
+    lim = row.get("limit_seconds")
+    if lim is None:
+        return None
+    if isinstance(lim, bool) or not isinstance(lim, int) or lim < 1:
+        raise Refused(f"bad limit_seconds {lim!r} in a {row.get('setup') or row.get('arm')} {row.get('task')} row")
+    return lim
+
+
+def limit_text(lim):
+    return f"{lim} s limit per attempt" if lim is not None else "time limit not recorded"
+
+
+def partition_by_limit(rows):
+    """Split rows by time limit, so runs at different limits are never counted together.
+
+    An incomplete row (usage-limited, stopped, or blocked at startup) only holds a cell's place until its redo, so it goes
+    with the limit of the cell's next complete row when there is one.
+    """
+    limits = [row_limit(r) for r in rows]
+    cells = collections.defaultdict(list)
+    for idx, row in enumerate(rows):
+        if row.get("seed") is not None:
+            cells[_cell_key(row)].append(idx)
+    order = lambda j: (rows[j].get("started") or 0, j)
+    effective = list(limits)
+    for idxs in cells.values():
+        for i in idxs:
+            if _incomplete_run(rows[i]):
+                later = [j for j in idxs if not _incomplete_run(rows[j]) and order(j) > order(i)]
+                if later:
+                    effective[i] = limits[min(later, key=order)]
+    groups = collections.defaultdict(list)
+    for lim, row in zip(effective, rows):
+        groups[lim].append(row)
+    return sorted(groups.items(), key=lambda kv: (kv[0] is None, kv[0] or 0))
 
 
 def _version_tuple(ver):
@@ -2405,6 +2447,13 @@ def failure_kind(row):
 
 
 def summarize(rows):
+    lines = []
+    for lim, lrows in partition_by_limit(rows):
+        lines.extend(_summarize_limit(lrows, lim))
+    return lines
+
+
+def _summarize_limit(rows, lim):
     groups = {}
     for name, runs in _group_setup_names(rows).items():
         for row in runs:
@@ -2421,6 +2470,7 @@ def summarize(rows):
             dict(
                 setup=setup,
                 task=task,
+                limit_seconds=lim,
                 runs=len(runs),
                 passed=sum(1 for r in runs if r.get("passed")),
                 seconds=med([r["seconds"] for r in runs if r.get("passed") and r.get("seconds") is not None]),
@@ -2452,8 +2502,12 @@ def markdown(lines):
     )
 
 
-def totals_data(rows, set_info=None, set_version=None, other_sets=None):
-    """Aggregate one benchmark table per setup across all runs."""
+def totals_data(rows, set_info=None, set_version=None, other_sets=None, other_limits=None):
+    """Aggregate one benchmark table per setup across runs at one time limit."""
+    limits = partition_by_limit(rows)
+    if len(limits) > 1:
+        raise ValueError("totals_data takes rows at one time limit: split them with partition_by_limit")
+    limit_seconds = limits[0][0] if limits else None
     set_info = set_info or {}
     version_label = set_version or set_info.get("version") or "1.0"
     active_match = set_version is None or major_version(version_label) == major_version(set_info.get("version"))
@@ -2485,6 +2539,7 @@ def totals_data(rows, set_info=None, set_version=None, other_sets=None):
     out_rows.sort(key=lambda r: (-r["passed"], -(r["passed"] / r["runs"]) if r["runs"] else 0, r["minutes"], r["setup"]))
     res = dict(
         set=version_label,
+        limit_seconds=limit_seconds,
         tasks=len(expected_tasks),
         seeds=expected_seeds,
         full_runs=full_runs,
@@ -2492,13 +2547,36 @@ def totals_data(rows, set_info=None, set_version=None, other_sets=None):
     )
     if other_sets:
         res["other_sets"] = other_sets
+    if other_limits:
+        res["other_limits"] = other_limits
     return res
+
+
+def totals_tables(rows, set_info=None, set_version=None, other_sets=None):
+    """One totals table per time limit in one set; a set's other-set note goes on its last table."""
+    parts = partition_by_limit(rows)
+    if not parts:
+        return [totals_data(rows, set_info, set_version=set_version, other_sets=other_sets)]
+    tables = []
+    for idx, (lim, lrows) in enumerate(parts):
+        others = {limit_text(o): len(latest_runs(orows)) for o, orows in parts if o != lim}
+        tables.append(
+            totals_data(
+                lrows,
+                set_info,
+                set_version=set_version,
+                other_sets=other_sets if idx == len(parts) - 1 else None,
+                other_limits=others,
+            )
+        )
+    return tables
 
 
 def format_totals(result):
     fmt = lambda v: "–" if v is None else (f"{v:,.0f}" if isinstance(v, (int, float)) and v >= 1000 else str(v))
     lines = [
-        f"Set {result['set']}: {result['tasks']} tasks × {result['seeds']} seeds ({result['full_runs']} runs per full setup).",
+        f"Set {result['set']}: {result['tasks']} tasks × {result['seeds']} seeds ({result['full_runs']} runs per full setup), "
+        f"{limit_text(result.get('limit_seconds'))}.",
         "",
         "| Setup | Passes | Minutes | Med s | Retries | Med calls | Med tokens (non-cache) | Med cache | Failure kinds |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
@@ -2521,6 +2599,9 @@ def format_totals(result):
         notes_out.append("Partial sets: " + ", ".join(partial) + ".")
     if extra:
         notes_out.append("Extra runs: " + ", ".join(extra) + ".")
+    if result.get("other_limits"):
+        others = ", ".join(f"{v} ({n} runs)" for v, n in result["other_limits"].items())
+        notes_out.append("Runs at another time limit are in their own table, not comparable with this one: " + others + ".")
     if result.get("other_sets"):
         others = ", ".join(f"{v} ({n} runs)" for v, n in result["other_sets"].items())
         notes_out.append("Other recorded sets (pass --set <version> or --set all): " + others + ".")
@@ -2865,7 +2946,11 @@ def partition_by_set(rows, set_info=None, selected_set=None, explicit=False):
     active_maj = major_version(default_ver)
     for _, maj, label, prows in ordered:
         if maj == active_maj:
-            other_sets = {olabel: len(latest_runs(oprows)) for _, omaj, olabel, oprows in ordered if omaj != active_maj}
+            other_sets = {
+                olabel: sum(len(latest_runs(lrows)) for _, lrows in partition_by_limit(oprows))
+                for _, omaj, olabel, oprows in ordered
+                if omaj != active_maj
+            }
             return [(label, prows, other_sets)]
     raise Refused(f"no recorded runs for Set {default_ver} (found: {avail}; pass --set <version> or --set all)")
 
@@ -2905,6 +2990,12 @@ def record_run(out, data, name=None, note="", force=False):
             row["usage"] = usage_uncached(row)
             row["usage_basis"] = "uncached"
             normalized.append(row)
+
+    known_limits = sorted({lim for lim in map(row_limit, normalized) if lim is not None})
+    if len(known_limits) > 1:
+        raise Refused(f"{res_src} mixes time limits ({', '.join(map(str, known_limits))} s): record each limit from its own folder")
+    limit_seconds = known_limits[0] if known_limits else None
+    rows_without_limit = sum(1 for r in normalized if row_limit(r) is None)
 
     set_info = read_set(data)
     set_version = resolve_batch_version(
@@ -2953,6 +3044,8 @@ def record_run(out, data, name=None, note="", force=False):
                 "id": run_id,
                 "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "set_version": set_version,
+                "limit_seconds": limit_seconds,
+                "rows_without_limit": rows_without_limit,
                 "rows": len(normalized),
                 "note": note,
             }
@@ -3057,6 +3150,11 @@ def run_batch(
     if earlier_ver and major_version(earlier_ver) != major_version(active_ver):
         raise Refused(
             f"{results} holds Set {earlier_ver} rows, incompatible with Set {active_ver}: use another output folder"
+        )
+    other_limit = next((lim for lim in map(row_limit, earlier) if lim is not None and lim != limit), None)
+    if other_limit is not None:
+        raise Refused(
+            f"{results} holds rows run with --limit {other_limit}, not {limit}: pass --limit {other_limit} or use another output folder"
         )
     clash = label_clash(setups, earlier)
     if clash:
@@ -3184,6 +3282,7 @@ def run_batch(
                         task=task,
                         seed=seed,
                         set_version=active_ver,
+                        limit_seconds=limit,
                         usage_basis="uncached",
                         chain_id=cell_chain_id,
                         row_id=uuid.uuid4().hex[:12],
@@ -3322,12 +3421,14 @@ def main(argv=None):
                     json.dump(summarize(parts[0][1]), sys.stdout, indent=1)
                 print()
             else:
-                for idx, (ver, prows, other_sets) in enumerate(parts):
-                    if idx:
-                        print()
-                    if selected_set == "all" or len(parts) > 1 or other_sets:
-                        print(f"Set {ver}\n")
-                    print(markdown(summarize(prows)), end="")
+                first = True
+                for ver, prows, other_sets in parts:
+                    for lim, lrows in partition_by_limit(prows) or [(None, prows)]:
+                        if not first:
+                            print()
+                        first = False
+                        print(f"Set {ver}, {limit_text(lim)}\n")
+                        print(markdown(summarize(lrows)), end="")
                     if other_sets:
                         others = ", ".join(f"{v} ({n} runs)" for v, n in other_sets.items())
                         print(f"\nOther recorded sets (pass --set <version> or --set all): {others}.")
@@ -3343,22 +3444,18 @@ def main(argv=None):
             rows = load_folders(rest, data)
             set_info = read_set(data)
             parts = partition_by_set(rows, set_info, selected_set=selected_set, explicit=bool(rest))
+            tables = [t for ver, prows, others in parts for t in totals_tables(prows, set_info, set_version=ver, other_sets=others)]
             if as_json:
-                if selected_set == "all" or len(parts) > 1:
-                    json.dump(
-                        {"sets": [totals_data(prows, set_info, set_version=ver, other_sets=others) for ver, prows, others in parts]},
-                        sys.stdout,
-                        indent=1,
-                    )
+                if selected_set == "all" or len(tables) > 1:
+                    json.dump({"sets": tables}, sys.stdout, indent=1)
                 else:
-                    ver, prows, others = parts[0]
-                    json.dump(totals_data(prows, set_info, set_version=ver, other_sets=others), sys.stdout, indent=1)
+                    json.dump(tables[0], sys.stdout, indent=1)
                 print()
             else:
-                for idx, (ver, prows, others) in enumerate(parts):
+                for idx, table in enumerate(tables):
                     if idx:
                         print()
-                    print(format_totals(totals_data(prows, set_info, set_version=ver, other_sets=others)), end="")
+                    print(format_totals(table), end="")
             return 0
         if command == "run":
             if len(argv) < 4:

@@ -1754,6 +1754,126 @@ class BatchRecordAndTotalsTests(unittest.TestCase):
             self.assertEqual(totals["setups"][0]["passed"], 1)
             self.assertEqual(totals["setups"][0]["runs"], 1)
 
+    def test_time_limit_is_recorded_and_totals_keep_limits_apart(self):
+        def cell(started, passed, limit=None, notes=(), arm="codex-cua", task="form", seed=1):
+            row = {
+                "arm": arm, "setup": arm, "model": "gpt-6.1-terra", "effort": None, "task": task, "seed": seed,
+                "passed": passed, "wrong": 0, "seconds": 5.0 if passed else None, "wall": 10.0, "attempts": 1,
+                "tools": {"click": 1}, "usage": {"input": 100, "cache_read": 0, "cache_write": 0, "output": 10},
+                "usage_basis": "uncached", "started": started, "notes": list(notes),
+            }
+            if limit is not None:
+                row["limit_seconds"] = limit
+            return row
+
+        class PassBench:
+            def __init__(self, task, seed, log, quiet):
+                with open(log, "w", encoding="utf-8") as f:
+                    f.write(json.dumps({"event": "shown", "t": 0.1}) + "\n")
+                    f.write(json.dumps({"event": "success", "t": 2.0}) + "\n")
+
+            def events(self):
+                return [{"event": "shown", "t": 0.1}, {"event": "success", "t": 2.0}]
+
+            def close(self):
+                pass
+
+        seen_limits = []
+
+        def limit_driver(arm, model, effort, prompt, limit, out, name, overlays=None):
+            seen_limits.append(limit)
+            return lambda: dict(started=50.0, wall=2.0, notes=[], tools={"click": 1}, usage={}, final="DONE", images=None)
+
+        def batch(out, tasks, limit):
+            bench.run_batch(
+                out, [bench.parse_setup("codex-cua")], tasks, [1], limit=limit, quiet=True, check_cua=lambda: "ok",
+                describe_fn=lambda t, s: "desc", bench_cls=PassBench, driver_fn=limit_driver,
+            )
+
+        with tempfile.TemporaryDirectory() as state, tempfile.TemporaryDirectory() as out300, \
+                tempfile.TemporaryDirectory() as out600, tempfile.TemporaryDirectory() as old, \
+                tempfile.TemporaryDirectory() as mixed:
+            os.makedirs(os.path.join(state, ".git"))
+            data = os.path.join(state, "computer-use-benchmark")
+            os.makedirs(data)
+            with open(os.path.join(data, "set.json"), "w", encoding="utf-8") as f:
+                json.dump({"version": "1.0", "tasks": ["form", "menu"], "seeds": 1}, f)
+
+            # bench run hands its limit to the driver and stamps it on every row.
+            batch(out300, ["form"], 300)
+            self.assertEqual(seen_limits, [300])
+            rows = [json.loads(l) for l in open(os.path.join(out300, "results.jsonl"), encoding="utf-8")]
+            self.assertEqual([r["limit_seconds"] for r in rows], [300])
+
+            # Resuming the folder at another limit is refused before anything runs; the same limit resumes.
+            with self.assertRaises(bench.Refused) as err:
+                batch(out300, ["form", "menu"], 420)
+            self.assertIn("--limit 300", err.exception.message)
+            self.assertEqual(seen_limits, [300])
+            batch(out300, ["form", "menu"], 300)
+            self.assertEqual(seen_limits, [300, 300])
+
+            # bench record writes the limit into meta.json.
+            bench.record_run(out300, data, name="at-300")
+            with open(os.path.join(data, "runs", "at-300", "meta.json"), encoding="utf-8") as f:
+                meta = json.load(f)
+            self.assertEqual((meta["limit_seconds"], meta["rows_without_limit"]), (300, 0))
+
+            # The same cell at 600 s, and a row recorded before limits were, each stay in a table of their own.
+            with open(os.path.join(out600, "results.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps(cell(900.0, False, 600, ["limit reached"])) + "\n")
+            bench.record_run(out600, data, name="at-600")
+            with open(os.path.join(old, "results.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps(cell(10.0, True)) + "\n")
+            bench.record_run(old, data, name="before-limits")
+            with open(os.path.join(data, "runs", "before-limits", "meta.json"), encoding="utf-8") as f:
+                meta = json.load(f)
+            self.assertEqual((meta["limit_seconds"], meta["rows_without_limit"]), (None, 1))
+
+            env = dict(os.environ, AGENT_SKILLS_STATE=state)
+            tot = subprocess.run([sys.executable, "-I", bench_path, "totals", "--json"], capture_output=True, text=True, env=env)
+            self.assertEqual(tot.returncode, 0, tot.stderr)
+            tables = json.loads(tot.stdout)["sets"]
+            self.assertEqual([(t["set"], t["limit_seconds"]) for t in tables], [("1.0", 300), ("1.0", 600), ("1.0", None)])
+            self.assertEqual([(t["setups"][0]["passed"], t["setups"][0]["runs"]) for t in tables], [(2, 2), (0, 1), (1, 1)])
+            self.assertEqual(tables[1]["setups"][0]["failures"], {"timeout": 1})
+            self.assertEqual(tables[0]["other_limits"], {"600 s limit per attempt": 1, "time limit not recorded": 1})
+            md = subprocess.run([sys.executable, "-I", bench_path, "totals"], capture_output=True, text=True, env=env)
+            self.assertEqual(md.returncode, 0, md.stderr)
+            self.assertIn("(2 runs per full setup), 300 s limit per attempt.", md.stdout)
+            self.assertIn("(2 runs per full setup), time limit not recorded.", md.stdout)
+            self.assertIn("Runs at another time limit are in their own table, not comparable with this one:", md.stdout)
+            summ = subprocess.run([sys.executable, "-I", bench_path, "summarize", "--json"], capture_output=True, text=True, env=env)
+            self.assertEqual(summ.returncode, 0, summ.stderr)
+            self.assertEqual(sorted((l["task"], l["limit_seconds"] or 0) for l in json.loads(summ.stdout)), [("form", 0), ("form", 300), ("form", 600), ("menu", 300)])
+            summ_md = subprocess.run([sys.executable, "-I", bench_path, "summarize"], capture_output=True, text=True, env=env)
+            self.assertIn("Set 1.0, 600 s limit per attempt", summ_md.stdout)
+
+            # One limit: a single table, still naming its limit.
+            one = bench.totals_tables(rows)
+            self.assertEqual([t["limit_seconds"] for t in one], [300])
+            self.assertNotIn("other_limits", one[0])
+            with self.assertRaises(ValueError):
+                bench.totals_data(rows + [cell(10.0, True)])
+
+            # A placeholder row (usage-limited) goes with the limit of the redo that replaced it, whatever its own.
+            parts = bench.partition_by_limit([cell(10.0, False, None, ["codex limit"]), cell(20.0, True, 420)])
+            self.assertEqual([(lim, len(prows)) for lim, prows in parts], [(420, 2)])
+            self.assertEqual(bench.latest_runs(parts[0][1])[0]["passed"], True)
+            # ...but a placeholder after the last complete run keeps its own limit.
+            parts = bench.partition_by_limit([cell(10.0, True, 300), cell(20.0, False, 600, ["codex limit"])])
+            self.assertEqual([lim for lim, _ in parts], [300, 600])
+
+            # A folder that mixes two recorded limits isn't recorded, and a malformed limit is refused.
+            with open(os.path.join(mixed, "results.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps(cell(10.0, True, 300)) + "\n" + json.dumps(cell(20.0, True, 600, task="menu")) + "\n")
+            with self.assertRaises(bench.Refused) as err:
+                bench.record_run(mixed, data, name="mixed")
+            self.assertIn("mixes time limits", err.exception.message)
+            for bad in ("420", 0, True, 4.5):
+                with self.assertRaises(bench.Refused):
+                    bench.row_limit(cell(10.0, True, bad))
+
     def test_run_batch_unresolved_workspace_trust_is_resumable_setup_failure(self):
         with tempfile.TemporaryDirectory() as out:
             trust_fixed = [False]
