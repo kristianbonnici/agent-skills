@@ -172,7 +172,10 @@ path. OpenCode's `external_directory` refusal stopped its file tools but not its
 (the last that matches wins) stopped the rest. Antigravity's file tools refused a file outside its trusted
 workspace and ended the session; its command rules match only a command's start, so `git diff` was denied
 and `git show` read the change. Its `--sandbox` didn't limit reading. Codex wasn't tried: its read-only
-sandbox limits writing, not reading.
+sandbox limits writing, not reading. The review's round 1 found more ways round OpenCode's rules (a path in
+quotes, after `$PWD`, after a backslash, or through a redirection); with the rules of 1.4.0 each was refused,
+`git log --stdin < <a file in the copy>` too, while `git log`, `git show` and `git diff HEAD~1 HEAD` still
+ran. Antigravity refused `cat` and `ls` once they were denied, and its session went on to `git log`.
 
 ## Left out
 
