@@ -660,6 +660,37 @@ Before T3 Code 0.1.14, an Antigravity session's eager tool budget dropped 22 of 
 
 → *review-gate 8.9.0 (owner, 2026-11-29, `L-DGM5`, paired with `long-horizon-orchestrator 5.22.0`): load a missing T3 tool with the tool search and run it through `tool_call` (or by name) first; use `acp-mcp-call` only when no search gives the tool, as the whole shell command on its own.*
 
+## Pairwise correlation and team complementarity (2026-11-29)
+
+Measuring pairwise Pearson correlation ($r$) across the known-defect score vectors (`0`, `0.5`, `1`) of set 1.6 (16 changes, 194 known defects, 27 blockers; computed by `reviewer-benchmark`'s `scripts/bench pairs`) shows how strongly reviewers overlap by family and where vendor boundaries alone mislead:
+
+| Model | Neon (xhigh) | Neon (high) | Hydrogen | Sol (med) | Terra | Opus 5.5 | Sonnet 5.5 | DeepSeek Flash | GLM Flash | Haiku 5.5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Neon (xhigh)** | – | 0.61 | 0.42 | 0.06 | 0.07 | 0.20 | 0.22 | 0.14 | 0.14 | 0.17 |
+| **Neon (high)** | 0.61 | – | 0.42 | 0.01 | 0.14 | 0.21 | 0.31 | 0.10 | 0.14 | 0.23 |
+| **Hydrogen** | 0.42 | 0.42 | – | -0.03 | 0.08 | 0.20 | 0.28 | 0.27 | 0.19 | 0.29 |
+| **Sol (med)** | 0.06 | 0.01 | -0.03 | – | 0.44 | 0.20 | 0.14 | 0.07 | -0.03 | 0.04 |
+| **Terra** | 0.07 | 0.14 | 0.08 | 0.44 | – | 0.30 | 0.25 | 0.30 | 0.17 | 0.26 |
+| **Opus 5.5** | 0.20 | 0.21 | 0.20 | 0.20 | 0.30 | – | 0.44 | 0.30 | 0.16 | 0.26 |
+| **Sonnet 5.5** | 0.22 | 0.31 | 0.28 | 0.14 | 0.25 | 0.44 | – | 0.52 | 0.13 | 0.34 |
+| **DeepSeek Flash** | 0.14 | 0.10 | 0.27 | 0.07 | 0.30 | 0.30 | 0.52 | – | 0.21 | 0.34 |
+| **GLM Flash** | 0.14 | 0.14 | 0.19 | -0.03 | 0.17 | 0.16 | 0.13 | 0.21 | – | 0.15 |
+| **Haiku 5.5** | 0.17 | 0.23 | 0.29 | 0.04 | 0.26 | 0.26 | 0.34 | 0.34 | 0.15 | – |
+
+*(In the table above, Neon (xhigh) is the set 1.6 Orchestrator (Neon) run; 0-worker-call inspection in 8.7.0 confirmed those results carry over to plain `gemini-4-neon` at `xhigh`.)*
+
+- **Same-family models cluster tightly ($r \approx 0.42\text{–}0.61$):** Google models correlate 0.42–0.61 with each other, OpenAI's Sol and Terra 0.44, and Anthropic's Opus and Sonnet 0.44. Pairing two models from the same family (`Opus + Sonnet`) catches **74/194 defects and 13/27 blockers** in full.
+- **Google and OpenAI reviewers are nearly independent ($r \approx 0.01\text{–}0.06$):** `Sol (med) + Neon (xhigh)` ($r = 0.06$) catches **146/194 defects and 26/27 blockers** in full, backing Standard's primary cross-family pairing.
+- **Different lab does not guarantee independence:** `DeepSeek V4.1 Flash` correlates **$r = 0.52$ with `Sonnet 5.5`** (higher than `Opus` ↔ `Sonnet`'s 0.44) and $r = 0.30$ with `Opus`, while `GLM-5.3 Flash` correlates only $r = 0.13$ with `Sonnet` and $r = 0.16$ with `Opus`. Even though DeepSeek beats GLM-5.3 Flash solo (41 vs 29.5 defects), GLM-5.3 Flash adds slightly more beside Claude-only teams:
+
+| Reference team | Base (full defects / blockers) | + DeepSeek Flash | + GLM-5.3 Flash | + Opus 5.5 |
+| --- | --- | --- | --- | --- |
+| `Sol (med) + Neon (xhigh)` | 146 / 26 | +7 / +0 (153 / 26; mean $r$ 0.10) | +4 / +1 (150 / 27; mean $r$ 0.06) | +9 / +0 (155 / 26; mean $r$ 0.20) |
+| `Opus 5.5 + Sonnet 5.5` | 74 / 13 | +10 / +1 (84 / 14; mean $r$ 0.41) | +13 / +1 (87 / 14; mean $r$ 0.14) | – |
+| `Sonnet 5.5` alone | 48 / 6 | +12 / +2 (60 / 8; $r$ 0.52) | +17 / +3 (65 / 9; $r$ 0.13) | +26 / +7 (74 / 13; $r$ 0.44) |
+
+- **Limits:** 16 changes and 194 defects with one run per model means 3–5 defect gaps between pairs are within noise, and Pearson $r$ is sensitive to differences in base recall rate. Read correlation together with marginal full-defect and blocker gains; this evidence informs future `skill-evolution` proposals without changing `review-gate`'s static tables on its own.
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change:

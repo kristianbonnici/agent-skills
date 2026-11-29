@@ -20,8 +20,8 @@ flowchart TD
   second --> unblind["bench unblind<br/>scores saved under the models' names"]
   unblind -->|"findings that held up as real"| grow["Add them to the key,<br/>check today's code for each,<br/>raise the set's version"]
   grow --> totals
-  unblind --> totals["bench totals<br/>one line per model"]
-  totals --> report(["Report to the owner:<br/>the table, its limits,<br/>and the defects still in their code"])
+  unblind --> totals["bench totals & bench pairs<br/>per-model scores, pairwise r,<br/>and marginal gain over teams"]
+  totals --> report(["Report to the owner:<br/>the tables, their limits,<br/>and the defects still in their code"])
 ```
 
 ## What the table says
@@ -37,6 +37,16 @@ flowchart TD
 | False | Findings outside the key that the code contradicts. |
 | False share | False findings among all the blockers and follow-ups it raised. |
 | Min/review | Time per review, timed-out ones included. |
+
+## Pairwise correlation and team gain (`bench pairs`)
+
+Solo recall hides which models catch the same bugs and which ones complement each other. `scripts/bench pairs` computes, directly from `scores/`:
+
+- **Pairwise Pearson `r`:** correlation of each model's known-defect scores (`0`, `0.5`, `1`) across the whole set. Lower `r` means more independent finds; `-` marks the diagonal or a model with zero variance.
+- **Top pairs:** the pairs with the most known defects found in full together, with their combined blockers, shared defects, and `r`.
+- **Marginal gain (`--base <m1,m2,...>`):** for each named team (repeatable), how many new full defects (`+Defects`) and blockers (`+Blockers`) each other model adds to that team, with its mean and max `r` against the team's members.
+
+By default `bench pairs` includes models that tried every change and delivered at least one scored review; pass model names to narrow or include partial models, or `--json` for machine-readable output.
 
 ## Where things live
 

@@ -1,5 +1,10 @@
 # reviewer-benchmark changelog
 
+## 1.3.0 (2026-11-29)
+
+- **`scripts/bench pairs` reports pairwise correlation and marginal team gain** (owner, 2026-11-29): computes the Pearson `r` matrix over known-defect scores (`0`, `0.5`, `1`), the top pairs by full defects found together, and with `--base <m1,m2,...>` how many new full defects and blockers each model adds to a reference team (plus mean and max `r` against the team's members). Supports `--json` and explicit model lists, and shares score loading with `totals`.
+- **Section 6 (`Report`) now includes `bench pairs` alongside `bench totals`** so every new model's overlap with existing reviewers and marginal gain over the gate's teams are measured automatically without ad-hoc scripts.
+
 ## 1.2.0 (2026-11-18)
 
 - **A model in `models.json` can set its reasoning level with `effort`,** for `claude` and `codex`; left out, it is `high`, as before. Until now both were fixed at high, so a paid model couldn't be tried at another level (owner, 2026-11-18: GPT-6.2 Sol at medium, as a possible Codex reviewer at lower cost). `effort` on another kind is refused: OpenCode's level is part of the model's name.
