@@ -55,10 +55,10 @@ Launch every reviewer, a single one too, with mode `"async"`. Before a round's f
 | Claude Opus 5.5 (`claudeAgent`) | `{providerInstanceId: "claudeAgent", model: "claude-opus-5-5", options: [{id: "effort", value: "high"}]}` | Yes (Read tool) |
 | Claude Sonnet 5.5 (Antigravity) | `{providerInstanceId: "antigravity", model: "claude-sonnet-5-5", options: [{id: "thought_level", value: "high"}]}` (with `interactionMode: "plan"`; set the level, as Antigravity defaults it to `medium`) | Yes (read tool) |
 | Claude Opus 5.5 (Antigravity) | `{providerInstanceId: "antigravity", model: "claude-opus-5-5", options: [{id: "thought_level", value: "high"}]}` (with `interactionMode: "plan"`; set the level, as Antigravity defaults it to `medium`) | Yes (read tool) |
-| DeepSeek V4.1 Flash (free) | `{providerInstanceId: "opencode", model: "opencode/deepseek-v4.1-flash-free", options: [{id: "variant", value: "high"}]}` | No — omit pictures |
-| GLM-5.3 Flash (free) | `{providerInstanceId: "opencode", model: "opencode/glm-5.3-flash-free", options: [{id: "variant", value: "high"}]}` | No — omit pictures |
-| DeepSeek V4.1 Flash (Go) | `{providerInstanceId: "opencode", model: "opencode-go/deepseek-v4.1-flash", options: [{id: "variant", value: "high"}]}` | No — omit pictures |
-| GLM-5.3 Flash (Go) | `{providerInstanceId: "opencode", model: "opencode-go/glm-5.3-flash", options: [{id: "variant", value: "high"}]}` | No — omit pictures |
+| DeepSeek V4.1 Flash (free) | `{providerInstanceId: "opencode", model: "opencode/deepseek-v4.1-flash-free", options: [{id: "variant", value: "max"}]}` | No — omit pictures |
+| GLM-5.3 Flash (free) | `{providerInstanceId: "opencode", model: "opencode/glm-5.3-flash-free", options: [{id: "variant", value: "max"}]}` | No — omit pictures |
+| DeepSeek V4.1 Flash (Go) | `{providerInstanceId: "opencode", model: "opencode-go/deepseek-v4.1-flash", options: [{id: "variant", value: "max"}]}` | No — omit pictures |
+| GLM-5.3 Flash (Go) | `{providerInstanceId: "opencode", model: "opencode-go/glm-5.3-flash", options: [{id: "variant", value: "max"}]}` | No — omit pictures |
 | Kimi K3.1 Pro (Go, Codex-short Claude-only Standard/Deep rounds) | `{providerInstanceId: "opencode", model: "opencode-go/kimi-k3.1-pro", options: [{id: "variant", value: "high"}]}` | No — omit pictures |
 | Gemini 4 Neon (Neon) | `{providerInstanceId: "antigravity", model: "gemini-4-neon", options: [{id: "thought_level", value: "xhigh"}]}` (with `interactionMode: "plan"`; set the level, as Antigravity defaults it to `high`; in T3 the level is an option, on `agy`'s command line it is in the model's name) | Yes (read tool) |
 | Gemini 4 Hydrogen | `{providerInstanceId: "antigravity", model: "gemini-4-hydrogen", options: [{id: "thought_level", value: "high"}]}` (in T3 the level is an option; on `agy`'s command line, below, it is in the model's name) | Yes (read tool) |
@@ -92,10 +92,10 @@ A subagent can't launch agents of its own: there, use the command-line forms for
 - **Free reviewers:** a background Bash command from the worktree, with OpenCode's `plan` agent, which doesn't edit:
 
   ```sh
-  cd <worktree> && opencode run --agent plan -m 'opencode/deepseek-v4.1-flash-free#high' "<brief>"
+  cd <worktree> && opencode run --agent plan -m 'opencode/deepseek-v4.1-flash-free#max' "<brief>"
   ```
 
-  (GLM: `opencode/glm-5.3-flash-free#high`. On Go: `opencode-go/deepseek-v4.1-flash#high`, `opencode-go/glm-5.3-flash#high`, `opencode-go/kimi-k3.1-pro#high`.)
+  (GLM: `opencode/glm-5.3-flash-free#max`. On Go: `opencode-go/deepseek-v4.1-flash#max`, `opencode-go/glm-5.3-flash#max`, `opencode-go/kimi-k3.1-pro#high`.)
 
 ## In Codex without T3
 

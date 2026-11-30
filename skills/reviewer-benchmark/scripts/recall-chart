@@ -1,0 +1,621 @@
+#!/usr/bin/env python3
+"""Build the reviewer-benchmark recall & blocker catch-rate chart via excalidraw-drawing.
+
+Reads one `bench totals --json` result, groups reasoning-level variants of the
+same base model under family-colored brackets, writes an Excalidraw JSON spec,
+and builds the PNG (and editable .excalidraw beside it when --keep-excalidraw
+is set) with excalidraw-drawing's build.mjs.
+
+Usage:
+  recall-chart [--out <path.png>] [--spec-only <path.json>]
+               [--label <id>=<Display Name>]... [--allow-raw-ids]
+               [--title <text>] [--title-font <font>] [--date <YYYY-MM-DD>]
+               [--keep-excalidraw] [<model> ...]
+
+Defaults:
+  --out  <repo>/docs/skills/reviewer-benchmark/recall-chart.png
+         (pass --out into a separate worktree so the main checkout stays clean)
+"""
+
+import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+# Display metadata for known public benchmark model IDs:
+#   (base_name, variant_or_None, family, family_color)
+# Models sharing a base_name are grouped together under a left bracket when two
+# or more reasoning variants are present. Unknown IDs require
+# --label <id>=<Display Name> (or --allow-raw-ids for local scratch/tests) so a
+# private benchmark alias cannot leak into public docs.
+MODEL_META = {
+    "neon-orch":    ("Neon",           "xhigh", "Google",    "#6d28d9"),
+    "neon":         ("Neon",           "high",  "Google",    "#6d28d9"),
+    "hydrogen":     ("Hydrogen",       None,    "Google",    "#6d28d9"),
+    "sol-medium":   ("GPT-6.2 Sol",    None,    "OpenAI",    "#18181b"),
+    "terra":        ("GPT-6.1 Terra",  None,    "OpenAI",    "#18181b"),
+    "kimi31-max":   ("Kimi K3.1 Pro",  "max",   "Moonshot",  "#0284c7"),
+    "kimi31":       ("Kimi K3.1 Pro",  "high",  "Moonshot",  "#0284c7"),
+    "hungerg":      ("HungerG Free",   None,    "Other",     "#71717a"),
+    "opus":         ("Opus 5.5",       None,    "Anthropic", "#d97757"),
+    "sonnet":       ("Sonnet 5.5",     None,    "Anthropic", "#d97757"),
+    "haiku":        ("Haiku 5.5",      None,    "Anthropic", "#d97757"),
+    "deepseek-max": ("DeepSeek Flash", "max",   "DeepSeek",  "#4d6bfe"),
+    "deepseek":     ("DeepSeek Flash", "high",  "DeepSeek",  "#4d6bfe"),
+    "glm-max":      ("GLM-5.3 Flash",  "max",   "Z.AI",      "#0f766e"),
+    "glm":          ("GLM-5.3 Flash",  "high",  "Z.AI",      "#0f766e"),
+    "glm53":        ("GLM-5.3",        None,    "Z.AI",      "#0f766e"),
+    "minimax":      ("MiniMax M3.1",   None,    "MiniMax",   "#b45309"),
+    "muse":         ("Muse Spark 1.3", None,    "Muse",      "#be185d"),
+    "hy4flash":     ("Hy4 Flash",      None,    "Hy",        "#4f46e5"),
+}
+
+# Active review-gate reviewers (marked with the `gate` badge).
+ACTIVE_GATE_MODELS = frozenset({
+    "neon-orch", "hydrogen", "sol-medium", "opus", "sonnet", "haiku", "kimi31", "deepseek-max", "glm-max",
+})
+
+
+def fmt_num(v):
+    if v is None:
+        return "-"
+    return f"{int(v)}" if float(v).is_integer() else f"{v:.1f}"
+
+
+def split_variant(label):
+    clean = " ".join(label.split())
+    m = re.match(r"^(.*?)\s*\(([^()]+)\)$", clean)
+    if m and m.group(1).strip():
+        return m.group(1).strip(), m.group(2).strip()
+    return clean, None
+
+
+def meta_for(mid, labels, allow_raw):
+    if mid in labels:
+        base, variant = split_variant(labels[mid])
+        if mid in MODEL_META:
+            _, _, fam, color = MODEL_META[mid]
+            return (base, variant, fam, color)
+        return (base, variant, "Other", "#71717a")
+    if mid in MODEL_META:
+        return MODEL_META[mid]
+    if allow_raw:
+        base, variant = split_variant(mid)
+        return (base, variant, "Other", "#71717a")
+    sys.stderr.write(
+        f"recall-chart: unknown model ID '{mid}' has no public display label "
+        f"(pass --label {mid}=<Display Name>, add it to MODEL_META, or use --allow-raw-ids for scratch runs)\n"
+    )
+    sys.exit(64)
+
+
+def parse_args(argv):
+    opts = {
+        "out": None, "spec_only": None, "title": "Reviewer recall & blocker catch rate",
+        "title_font": None, "date": datetime.date.today().isoformat(),
+        "keep_excalidraw": False, "allow_raw_ids": False, "labels": {}, "models": [],
+    }
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help"):
+            print(__doc__.strip())
+            sys.exit(0)
+        elif a in ("--out", "--spec-only", "--title", "--title-font", "--date") and i + 1 < len(argv):
+            opts[a[2:].replace("-", "_")] = argv[i + 1]
+            i += 2
+        elif a == "--label" and i + 1 < len(argv):
+            spec = argv[i + 1]
+            if "=" not in spec:
+                sys.exit("recall-chart: --label expects <id>=<Display Name>")
+            k, v = spec.split("=", 1)
+            k, v = k.strip(), " ".join(v.split())
+            if not k or not v:
+                sys.exit("recall-chart: --label expects non-empty <id>=<Display Name>")
+            opts["labels"][k] = v
+            i += 2
+        elif a == "--keep-excalidraw":
+            opts["keep_excalidraw"] = True
+            i += 1
+        elif a == "--allow-raw-ids":
+            opts["allow_raw_ids"] = True
+            i += 1
+        elif a.startswith("-"):
+            sys.exit(f"recall-chart: unknown option {a}\n\n" + __doc__.strip())
+        else:
+            if a not in opts["models"]:
+                opts["models"].append(a)
+            i += 1
+    return opts
+
+
+def run_bench(bench_script, *args):
+    done = subprocess.run([sys.executable, bench_script, *args], capture_output=True, text=True)
+    if done.returncode != 0:
+        sys.stderr.write(done.stderr or f"recall-chart: bench {' '.join(args)} failed\n")
+        sys.exit(done.returncode)
+    return json.loads(done.stdout)
+
+
+def build_spec(totals_data, rows, opts):
+    n_changes = totals_data["changes"]
+    n_defects = totals_data["defects"]
+    n_blockers = totals_data["blockers"]
+    labels, allow_raw = opts["labels"], opts["allow_raw_ids"]
+
+    metas = {r["model"]: meta_for(r["model"], labels, allow_raw) for r in rows}
+
+    # Group by base model name; order groups by top recall descending, variants within group by recall descending.
+    by_base = {}
+    for r in rows:
+        base = metas[r["model"]][0]
+        by_base.setdefault(base, []).append(r)
+
+    groups = []
+    for base, items in by_base.items():
+        items.sort(key=lambda r: (-r["known"], -r["blockers"], r["model"]))
+        groups.append((base, items))
+    groups.sort(key=lambda g: (-g[1][0]["known"], -g[1][0]["blockers"], g[0]))
+
+    # Precompute display labels to size plot_x cleanly so labels never collide with the gate pill or axis.
+    row_display = []
+    for g_idx, (base, items) in enumerate(groups):
+        g_len = len(items)
+        for p_idx, r in enumerate(items):
+            b, var, _, fcol = metas[r["model"]]
+            if g_len == 1:
+                lbl = f"{b} ({var})" if var else b
+                lbl_x = 38
+            elif p_idx == 0:
+                lbl = f"{b} ({var})" if var else b
+                lbl_x = 46
+            else:
+                lbl = f"  ({var})" if var else b
+                lbl_x = 52
+            row_display.append((g_idx, p_idx, g_len, r, lbl, lbl_x, fcol))
+
+    max_lbl_right = max(lbl_x + len(lbl) * 9 for _, _, _, _, lbl, lbl_x, _ in row_display)
+    plot_x = max(278, int(max_lbl_right + 68))
+    plot_w = 490
+    bar_h = 12
+    pair_gap = 3
+    row_h = bar_h * 2 + pair_gap       # 27 px
+    in_group_gap = 8
+    between_group_gap = 15
+    top_y = 76
+
+    col_recall_x = plot_x + plot_w + 54
+    col_block_x = col_recall_x + 88
+    col_false_x = col_block_x + 90
+    col_time_x = col_false_x + 76
+    right_edge = col_time_x + 44
+
+    positioned = []
+    cur_y = top_y
+    prev_g = None
+    g_start_y = top_y
+    for item in row_display:
+        g_idx, p_idx, g_len, r, lbl, lbl_x, fcol = item
+        if prev_g is not None and g_idx != prev_g:
+            cur_y += between_group_gap
+        if p_idx == 0:
+            g_start_y = cur_y
+        else:
+            cur_y += in_group_gap
+        positioned.append((g_idx, p_idx, g_len, r, lbl, lbl_x, fcol, cur_y, g_start_y))
+        cur_y += row_h
+        prev_g = g_idx
+    grid_bottom = cur_y + 8
+
+    elements = []
+
+    # Top legend strip (two bar colors + gate badge)
+    elements.append({
+        "type": "rectangle",
+        "id": "leg_rec",
+        "x": plot_x,
+        "y": 11,
+        "width": 22,
+        "height": 12,
+        "backgroundColor": "#9381ec",
+        "strokeColor": "#5b21b6",
+        "strokeWidth": 1.3,
+        "roughness": 0.35,
+        "sharp": True,
+    })
+    elements.append({
+        "type": "text",
+        "id": "leg_rec_t",
+        "x": plot_x + 30,
+        "y": 8,
+        "fontSize": 13,
+        "color": "#3f3f46",
+        "text": "Known-defect recall %",
+    })
+    bx_leg = plot_x + 210
+    elements.append({
+        "type": "rectangle",
+        "id": "leg_blk",
+        "x": bx_leg,
+        "y": 11,
+        "width": 22,
+        "height": 12,
+        "backgroundColor": "#eb5a6c",
+        "strokeColor": "#be183e",
+        "strokeWidth": 1.3,
+        "roughness": 0.35,
+        "sharp": True,
+    })
+    elements.append({
+        "type": "text",
+        "id": "leg_blk_t",
+        "x": bx_leg + 30,
+        "y": 8,
+        "fontSize": 13,
+        "color": "#3f3f46",
+        "text": "Blocker catch rate %",
+    })
+    gx_leg = bx_leg + 204
+    elements.append({
+        "type": "rectangle",
+        "id": "leg_gate",
+        "x": gx_leg,
+        "y": 6,
+        "width": 46,
+        "height": 24,
+        "backgroundColor": "#ede9fe",
+        "strokeColor": "#7c3aed",
+        "strokeWidth": 1.0,
+        "roughness": 0.3,
+        "label": {"text": "gate", "fontSize": 11, "color": "#5b21b6"},
+    })
+    elements.append({
+        "type": "text",
+        "id": "leg_gate_t",
+        "x": gx_leg + 54,
+        "y": 8,
+        "fontSize": 13,
+        "color": "#3f3f46",
+        "text": "Active review-gate model",
+    })
+    leg_right = gx_leg + 54 + 210
+
+    # Vertical gridlines & axis ticks
+    for tick in (0, 20, 40, 60, 80, 100):
+        tx = plot_x + plot_w * (tick / 100.0)
+        elements.append({
+            "type": "text",
+            "id": f"xt_{tick}",
+            "x": tx,
+            "y": 44,
+            "fontSize": 12,
+            "align": "center",
+            "color": "#71717a",
+            "text": f"{tick}%",
+        })
+        elements.append({
+            "type": "line",
+            "id": f"xg_{tick}",
+            "points": [[tx, top_y - 8], [tx, grid_bottom]],
+            "strokeColor": "#a1a1aa" if tick == 0 else "#e4e4e7",
+            "strokeWidth": 1.3 if tick == 0 else 1.0,
+            "strokeStyle": "solid" if tick == 0 else "dashed",
+            "roughness": 0.15,
+        })
+
+    # Right-side table headers
+    for cid, cx, label in [
+        ("hdr_rec", col_recall_x, "Recall"),
+        ("hdr_blk", col_block_x, "Blockers"),
+        ("hdr_fls", col_false_x, "False"),
+        ("hdr_tim", col_time_x, "Min/rev"),
+    ]:
+        elements.append({
+            "type": "text",
+            "id": cid,
+            "x": cx,
+            "y": 44,
+            "fontSize": 13,
+            "align": "center",
+            "color": "#52525b",
+            "text": label,
+        })
+
+    seen_groups = set()
+    for idx, (g_idx, p_idx, g_len, r, lbl, lbl_x, fcol, ry, g_start_y) in enumerate(positioned):
+        mid = r["model"]
+        in_gate = mid in ACTIVE_GATE_MODELS
+        cy = ry + row_h / 2.0
+
+        if p_idx == 0 and g_idx > 0:
+            sep_y = ry - between_group_gap / 2.0
+            elements.append({
+                "type": "line",
+                "id": f"sep_{g_idx}",
+                "points": [[16, sep_y], [right_edge, sep_y]],
+                "strokeColor": "#e4e4e7",
+                "strokeWidth": 1.0,
+                "roughness": 0.1,
+            })
+
+        if g_len > 1 and g_idx not in seen_groups:
+            seen_groups.add(g_idx)
+            g_end_y = g_start_y + g_len * row_h + (g_len - 1) * in_group_gap
+            bx = 16
+            elements.append({
+                "type": "line",
+                "id": f"brk_{g_idx}",
+                "points": [[bx + 6, g_start_y + 2], [bx, g_start_y + 2], [bx, g_end_y - 2], [bx + 6, g_end_y - 2]],
+                "strokeColor": fcol,
+                "strokeWidth": 2.0,
+                "roughness": 0.2,
+            })
+
+        if p_idx == 0:
+            elements.append({
+                "type": "ellipse",
+                "id": f"dot_{idx}",
+                "x": 20 if g_len == 1 else 28,
+                "y": cy - 5,
+                "width": 10,
+                "height": 10,
+                "backgroundColor": fcol,
+                "strokeColor": fcol,
+                "strokeWidth": 1,
+                "roughness": 0.3,
+            })
+
+        elements.append({
+            "type": "text",
+            "id": f"row_{idx}",
+            "x": lbl_x,
+            "y": cy - 9,
+            "fontSize": 14 if p_idx == 0 else 13,
+            "color": "#18181b" if p_idx == 0 else "#52525b",
+            "text": lbl,
+        })
+
+        if in_gate:
+            elements.append({
+                "type": "rectangle",
+                "id": f"gate_{idx}",
+                "x": plot_x - 54,
+                "y": cy - 12,
+                "width": 42,
+                "height": 24,
+                "backgroundColor": "#ede9fe",
+                "strokeColor": "#7c3aed",
+                "strokeWidth": 1.0,
+                "roughness": 0.3,
+                "label": {"text": "gate", "fontSize": 10, "color": "#5b21b6"},
+            })
+
+        rec_pct = (100.0 * float(r["known"]) / n_defects) if n_defects else 0.0
+        blk_pct = (100.0 * float(r["blockers"]) / n_blockers) if n_blockers else 0.0
+        rec_w = max(4.0, plot_w * (min(100.0, rec_pct) / 100.0))
+        blk_w = max(4.0, plot_w * (min(100.0, blk_pct) / 100.0))
+
+        elements.append({
+            "type": "rectangle",
+            "id": f"rec_{idx}",
+            "x": plot_x,
+            "y": ry,
+            "width": rec_w,
+            "height": bar_h,
+            "backgroundColor": "#9381ec",
+            "strokeColor": "#5b21b6",
+            "strokeWidth": 1.2,
+            "roughness": 0.35,
+            "sharp": True,
+        })
+        elements.append({
+            "type": "rectangle",
+            "id": f"blk_{idx}",
+            "x": plot_x,
+            "y": ry + bar_h + pair_gap,
+            "width": blk_w,
+            "height": bar_h,
+            "backgroundColor": "#eb5a6c",
+            "strokeColor": "#be183e",
+            "strokeWidth": 1.2,
+            "roughness": 0.35,
+            "sharp": True,
+        })
+
+        false_pct = float(r["false_share"])
+        false_color = "#be183e" if false_pct >= 8.0 else ("#b45309" if false_pct >= 5.0 else "#18181b")
+        mins = r["minutes"]
+        min_txt = f"{mins:.1f}" if mins is not None else "-"
+        if r["reports"] < r["tried"]:
+            min_txt += "*"
+
+        elements.append({
+            "type": "text",
+            "id": f"vr_{idx}",
+            "x": col_recall_x,
+            "y": cy - 9,
+            "fontSize": 13,
+            "align": "center",
+            "color": "#18181b",
+            "text": f"{float(r['known_share']):.1f}%",
+        })
+        elements.append({
+            "type": "text",
+            "id": f"vb_{idx}",
+            "x": col_block_x,
+            "y": cy - 9,
+            "fontSize": 13,
+            "align": "center",
+            "color": "#9f1239",
+            "text": f"{fmt_num(r['blockers'])}/{n_blockers}",
+        })
+        elements.append({
+            "type": "text",
+            "id": f"vf_{idx}",
+            "x": col_false_x,
+            "y": cy - 9,
+            "fontSize": 13,
+            "align": "center",
+            "color": false_color,
+            "text": f"{false_pct:.1f}%",
+        })
+        elements.append({
+            "type": "text",
+            "id": f"vt_{idx}",
+            "x": col_time_x,
+            "y": cy - 9,
+            "fontSize": 13,
+            "align": "center",
+            "color": "#52525b",
+            "text": min_txt,
+        })
+
+    note_y = grid_bottom + 14
+    partial_notes = []
+    for _, _, _, r, _, _, _, _, _ in positioned:
+        if r["reports"] < r["tried"]:
+            b, var, _, _ = metas[r["model"]]
+            disp = f"{b} ({var})" if var else b
+            partial_notes.append(f"{disp} {r['reports']}/{r['tried']}")
+    note_prefix = f"* Timeouts ({', '.join(partial_notes)}) · " if partial_notes else ""
+    bracket_note = "Brackets group reasoning levels of the same model · " if seen_groups else ""
+    note_text = f"{note_prefix}{bracket_note}False: red >= 8%, amber >= 5%"
+    elements.append({
+        "type": "text",
+        "id": "footnote",
+        "x": 18,
+        "y": note_y,
+        "fontSize": 12,
+        "color": "#52525b",
+        "text": note_text,
+    })
+
+    note_right = 18 + len(note_text) * 7.5
+    width = max(1240, int(max(right_edge, leg_right, note_right) + 120))
+    spec = {
+        "width": width,
+        "title": opts["title"],
+        "format": "fit",
+        "frame": False,
+        "panels": [{
+            "id": "recall",
+            "span": 2,
+            "elements": elements,
+        }],
+        "footer": (
+            f"Reviewer benchmark set {totals_data['set']} ({n_changes} changes, {n_defects} known defects, "
+            f"{n_blockers} blockers, {opts['date']}) · {len(positioned)} complete runs · ~±4 pp sampling noise"
+        ),
+    }
+    if opts["title_font"]:
+        spec["titleFont"] = opts["title_font"]
+    return spec
+
+
+def find_builder(repo_root):
+    candidates = [repo_root]
+    common = subprocess.run(["git", "-C", repo_root, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                            capture_output=True, text=True)
+    if common.returncode == 0:
+        main_root = os.path.dirname(common.stdout.strip())
+        if main_root and main_root not in candidates:
+            candidates.append(main_root)
+    for root in candidates:
+        build = os.path.join(root, "skills", "excalidraw-drawing", "scripts", "build.mjs")
+        runtime = os.path.join(root, "runtime", "excalidraw", "node_modules")
+        if os.path.isfile(build) and os.path.isdir(runtime):
+            return build
+    return os.path.join(repo_root, "skills", "excalidraw-drawing", "scripts", "build.mjs")
+
+
+def main(argv):
+    opts = parse_args(argv)
+    here = os.path.dirname(os.path.realpath(__file__))
+    bench_script = os.path.join(here, "bench")
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(here)))
+    build_mjs = find_builder(repo_root)
+
+    totals_data = run_bench(bench_script, "totals", "--json")
+    n_changes = totals_data["changes"]
+    by_model = {r["model"]: r for r in totals_data["models"]}
+
+    if opts["models"]:
+        chosen, incomplete = [], []
+        for m in opts["models"]:
+            row = by_model.get(m)
+            if not row:
+                sys.stderr.write(f"recall-chart: no runs for {m}\n")
+                sys.exit(64)
+            if row["tried"] < n_changes or row["unscored"] or row["uncovered"] or row["reports"] == 0:
+                incomplete.append(m)
+            else:
+                chosen.append(row)
+        if incomplete:
+            sys.stderr.write("recall-chart: cannot plot models with incomplete or unscored coverage: "
+                             + ", ".join(incomplete) + "\n")
+            sys.exit(64)
+    else:
+        chosen, omitted = [], []
+        for r in totals_data["models"]:
+            if r["tried"] < n_changes:
+                omitted.append(f"{r['model']} (partial: {r['tried']} of {n_changes})")
+            elif r["unscored"] or r["uncovered"]:
+                parts = []
+                if r["unscored"]:
+                    parts.append(f"{r['unscored']} unscored")
+                if r["uncovered"]:
+                    parts.append(f"{r['uncovered']} uncovered")
+                omitted.append(f"{r['model']} ({', '.join(parts)})")
+            elif r["reports"] == 0:
+                omitted.append(f"{r['model']} (no scored reports)")
+            else:
+                chosen.append(r)
+        if omitted:
+            sys.stderr.write("recall-chart: omitted incomplete models: " + ", ".join(omitted) + "\n")
+
+    if not chosen:
+        sys.stderr.write("recall-chart: no complete models matched\n")
+        sys.exit(64)
+
+    spec = build_spec(totals_data, chosen, opts)
+
+    if opts["spec_only"]:
+        out_spec = opts["spec_only"]
+        os.makedirs(os.path.dirname(os.path.abspath(out_spec)), exist_ok=True)
+        with open(out_spec, "w", encoding="utf-8") as handle:
+            json.dump(spec, handle, indent=2)
+            handle.write("\n")
+        print(f"wrote spec: {out_spec} ({len(chosen)} models)")
+        return 0
+
+    out_png = opts["out"] or os.path.join(repo_root, "docs", "skills", "reviewer-benchmark", "recall-chart.png")
+    out_png = os.path.abspath(out_png)
+    if not os.path.isfile(build_mjs):
+        sys.stderr.write(f"recall-chart: excalidraw-drawing builder not found at {build_mjs}\n")
+        sys.exit(1)
+
+    with tempfile.TemporaryDirectory(prefix="bench-recall-") as tmp:
+        spec_path = os.path.join(tmp, "page.json")
+        with open(spec_path, "w", encoding="utf-8") as handle:
+            json.dump(spec, handle, indent=2)
+        done = subprocess.run(["node", build_mjs, spec_path], capture_output=True, text=True)
+        if done.returncode != 0:
+            sys.stderr.write(done.stdout + done.stderr)
+            sys.exit(done.returncode)
+        os.makedirs(os.path.dirname(out_png), exist_ok=True)
+        shutil.copy2(os.path.join(tmp, "page.png"), out_png)
+        if opts["keep_excalidraw"]:
+            out_ex = os.path.splitext(out_png)[0] + ".excalidraw"
+            shutil.copy2(os.path.join(tmp, "page.excalidraw"), out_ex)
+            print(f"wrote: {out_png} and {out_ex}")
+        else:
+            print(f"wrote: {out_png} ({len(chosen)} models, set {totals_data['set']})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

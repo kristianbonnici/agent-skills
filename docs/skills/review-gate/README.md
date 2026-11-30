@@ -48,7 +48,7 @@ flowchart TD
   of a change Codex wrote (and Light's reviewer on Gemini changes), Opus's partner at Deep on Codex changes and Codex-short Gemini changes, and the Claude substitute for Opus's
   change when Codex is short and Neon can't review.
 - **Codex soft-reserve ("Codex is reserved for Deep") and "Codex is short":** an orchestrator or brief can reserve Codex for Deep reviews (before the hard "Codex is short" cutoff, never self-detected per task so parallel gates don't race). Standard reviews of Claude changes then drop Sol for Neon + one free (keeping Sol if Neon can't review), while Deep reviews, Gemini/Codex/free changes, Light fallbacks, and Sol re-reviews keep Sol until Codex is short. When Codex is short, Neon takes Sol's place on Claude changes at Standard and Deep (while Gemini changes run Opus + Sonnet + free, plus fresh Neon open look at Deep).
-- **Free reviewers** (OpenCode's DeepSeek V4.1 Flash and GLM-5.3 Flash) run on OpenCode's free tier,
+- **Free reviewers** (OpenCode's DeepSeek V4.1 Flash and GLM-5.3 Flash, at their `max` variant from 8.13.0) run on OpenCode's free tier,
   which shares one limit for the whole computer with the tasks' research helpers, and then on the owner's
   flat-rate OpenCode Go plan. So they review first rounds only, and only where they help most for least:
   alone on light changes when Hydrogen or Sonnet can't review, in Neon's or Sol's place on standard ones, as an extra

@@ -79,6 +79,10 @@ given team. Because Pearson $r$ is sensitive to base rate, reading it alongside 
 blocker additions over existing teams gives a direct check of what a candidate adds. → *`bench pairs` (with
 `--base`) and `scripts/heatmap` report both automatically in section 6.*
 
+## Reasoning-level lift and recall chart (2026-11-30)
+
+Running three OpenCode Go models at their `max` reasoning variant on set 1.8 (16 changes, 203 known defects, 27 blockers; 6 new real follow-ups added, 5 still in code) showed that reasoning-level gains vary sharply by model: DeepSeek V4.1 Flash jumped from 20.2% (5 blockers) at `high` to 27.3% (9 blockers, 16/16 delivered, 6.5% false share, 8.3 vs 6.4 min) at `max`, and GLM-5.3 Flash jumped from 14.5% (3.5 blockers, 4.4% false) to 20.0% (6 blockers, 0.0% false, 14/16 delivered, 7.9 vs 7.6 min, adding +16/+4 over `Opus + Sonnet`), whereas Kimi K3.1 Pro gained +3.7 pp overall (20.9% → 24.6%) with no blocker lift (11.5 → 11) at ~1.5× the OpenCode Go quota. Grouping same-model reasoning variants under one bracket on a dedicated horizontal recall & blocker chart lets the lift of a reasoning bump be read directly alongside the correlation heatmap. → *`scripts/recall-chart` renders the grouped recall & blocker chart alongside `scripts/heatmap` in section 6.*
+
 ## Outside sources
 
 - **Pereira, Sinha, Ghosh and Dutta, [CR-Bench-v2: Evaluating the Real-World Utility of AI Code Review Agents](https://arxiv.org/abs/2611.02566)**

@@ -39,6 +39,12 @@ flowchart TD
 | False share | False findings among all the blockers and follow-ups it raised. |
 | Min/review | Time per review, timed-out ones included. |
 
+## Recall & blocker catch rate (`scripts/recall-chart`)
+
+`scripts/recall-chart` turns one `bench totals --json` result into an Excalidraw horizontal bar chart (via `excalidraw-drawing`, refusing incomplete models and unknown model IDs without `--label`), showing known-defect recall %, blocker catch rate %, false share, and review time for every complete model, grouping reasoning levels of the same model under brackets and marking active `review-gate` reviewers, rebuilt alongside the heatmap in a separate worktree with `--out` whenever a full-set model is added or the set's version changes:
+
+![Reviewer recall and blocker catch rate](recall-chart.png)
+
 ## Pairwise correlation and team gain (`bench pairs`)
 
 Solo recall hides which models catch the same bugs and which ones complement each other. `scripts/bench pairs` computes, directly from `scores/`:

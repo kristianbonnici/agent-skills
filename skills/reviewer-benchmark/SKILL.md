@@ -2,7 +2,7 @@
 name: reviewer-benchmark
 description: Measure how well a model reviews code, by having it review past changes whose defects are known and scoring its reports blind. Run models through the owner's private set of past changes, score each report against the set's answer key, check every other finding against the code (real, minor or false), add the confirmed finds to the key, and report one table for the set's version. Use when the owner asks how good a model is as a reviewer, wants reviewers compared or a new model tested before it reviews in the review gate, or wants changes added to the benchmark. It never changes who reviews in the review gate.
 metadata:
-  version: 1.5.0
+  version: 1.6.0
 ---
 
 # Reviewer Benchmark
@@ -59,7 +59,7 @@ A finding outside the key that held up as real is a defect the first reviews mis
 
 ## 6. Report
 
-Run `scripts/bench totals` and give the owner its table, all of it: reports delivered, known defects found, blockers, defects only that model found, and its other findings by verdict. Run `scripts/bench pairs` (with `--base <m1,m2>` for the gate's current teams) to report pairwise correlation (Pearson $r$), top pairs, and how many new defects and blockers each model adds to those teams. Whenever a full-set model is added or the set's version changes, rebuild the heatmap with `scripts/heatmap` (passing `--label <id>=<Display Name>` for any model ID not already in `MODEL_META`; by default it includes every complete active `review-gate` reviewer plus any other complete model at or above 15% known share, logging omitted models to stderr) into `<data>/correlation-heatmap.png` for the private state repo, and in a separate worktree of the skills repository with `--out <worktree>/docs/skills/reviewer-benchmark/correlation-heatmap.png` for the owner to merge (never dirtying or switching the main checkout, so `scripts/sync` and `doctor` stay clean). Then, in a few lines:
+Run `scripts/bench totals` and give the owner its table, all of it: reports delivered, known defects found, blockers, defects only that model found, and its other findings by verdict. Run `scripts/bench pairs` (with `--base <m1,m2>` for the gate's current teams) to report pairwise correlation (Pearson $r$), top pairs, and how many new defects and blockers each model adds to those teams. Whenever a full-set model is added or the set's version changes, rebuild both charts — `scripts/recall-chart` (all complete models, grouping reasoning levels of the same model under brackets and marking active `review-gate` reviewers) and `scripts/heatmap` (all complete active `review-gate` reviewers plus any other complete model at or above 15% known share), passing `--label <id>=<Display Name>` for any model ID not already in `MODEL_META` and logging omitted models to stderr — into `<data>/recall-chart.png` and `<data>/correlation-heatmap.png` for the private state repo, and in a separate worktree of the skills repository with `--out <worktree>/docs/skills/reviewer-benchmark/recall-chart.png` and `--out <worktree>/docs/skills/reviewer-benchmark/correlation-heatmap.png` for the owner to merge (never dirtying or switching the main checkout, so `scripts/sync` and `doctor` stay clean). Then, in a few lines:
 
 - what the numbers can't carry: a share is good to about four points either way on a hundred defects, so name tiers, not an order, and treat small differences in pairwise counts or correlation as noise;
 - which models didn't report in time, and how often;

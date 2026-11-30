@@ -2,7 +2,7 @@
 name: review-gate
 description: Review a finished code change with independent reviewer agents before it merges. Pick a level (light, standard or deep) from what the diff touches, choose reviewers from other model families with fallbacks when a subscription is short, give them a neutral brief, verify and tag every finding, fix what is real, and re-review only fixes that changed logic, for as long as the review keeps converging (five rounds at most). Use before an agent merges its own change, whenever a brief says to run the review gate, and when the user asks for an independent review of a change by other models.
 metadata:
-  version: 8.12.0
+  version: 8.13.0
 ---
 
 # Review Gate
@@ -26,7 +26,7 @@ Read the whole diff against its base. Judge by what it touches, not by its size.
 
 ## 2. Choose the reviewers
 
-Reviewers come from four families: Claude (`Opus 5.5`, `Sonnet 5.5`), Codex (`GPT-6.2 Sol`), Gemini (`Gemini 4 Neon`, and `Gemini 4 Hydrogen` at Light, both on Antigravity) and the free pool (`DeepSeek V4.1 Flash` and `GLM-5.3 Flash`, on OpenCode's free tier first, then on OpenCode Go, plus `Kimi K3.1 Pro` on OpenCode Go as the Codex-short Claude-only lead below). Paid reviewers run at `high` reasoning, except Sol at `medium` and Neon at `xhigh` (extra high); free-pool OpenCode reviewers run at their `high` variant, Hydrogen at `high`.
+Reviewers come from four families: Claude (`Opus 5.5`, `Sonnet 5.5`), Codex (`GPT-6.2 Sol`), Gemini (`Gemini 4 Neon`, and `Gemini 4 Hydrogen` at Light, both on Antigravity) and the free pool (`DeepSeek V4.1 Flash` and `GLM-5.3 Flash`, on OpenCode's free tier first, then on OpenCode Go, plus `Kimi K3.1 Pro` on OpenCode Go as the Codex-short Claude-only lead below). Paid reviewers run at `high` reasoning, except Sol at `medium` and Neon at `xhigh` (extra high); the two free-pool OpenCode flash reviewers run at their `max` variant, `Kimi K3.1 Pro (Go)` at `high`, and Hydrogen at `high`.
 
 - **A "paid reviewer"** is Opus, Sonnet, Sol or Neon (`Gemini 4 Neon` at `xhigh`, replacing Orchestrator (Neon)).
 - **Claude buckets:** Opus and Sonnet run on `claudeAgent`, or on Antigravity's separate `claude_and_gpt_models` bucket (`interactionMode: "plan"`, `thought_level: "high"` in T3) when your brief says to prefer Antigravity's Claude bucket or when `claudeAgent` is short, provided `providers.antigravity.windows` includes at least one `claude_and_gpt_models_*` window and every reported `claude_and_gpt_models_*` window (`claude_and_gpt_models_five_hour`, `claude_and_gpt_models_weekly`) from `provider-usage --only antigravity` is under about 80% (exception: if `provider-usage` is missing, returns an error, or has no `antigravity` entry, prefer `claudeAgent` unless `claudeAgent` is short — then launch Antigravity Claude and fail over on a quota error; distinct from a successful Antigravity report with no `claude_and_gpt_models_*` window, where the bucket is disabled). If either bucket hits a usage limit, is at or past 80% (for Antigravity), or is unavailable, fall back seamlessly to the other bucket. **Claude is short** only when both buckets are limited or unavailable (or when your brief says so).

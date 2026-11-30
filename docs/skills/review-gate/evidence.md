@@ -775,6 +775,20 @@ In one Standard gate on a visible UI change, each of three rounds' reviewers nam
 
 → *review-gate 8.12.0 (owner, 2026-11-29, `L-RC79`): before round 1 the author lists the states the diff draws in, captures each or leaves one uncaptured only where the diff draws it as a captured state, and keeps the list current for each head; that list is what "every required state" means, and a reviewer reports a gap only for a false `rendered is enough` claim, a state the list leaves out or misstates, a state left uncaptured for any other reason, or a state listed as captured whose capture is missing or unrepresentative.*
 
+## OpenCode flash reviewers at max reasoning (2026-11-30)
+
+Benchmarking three OpenCode models at their `max` reasoning variant on `reviewer-benchmark` set 1.8 (16 changes, 203 known defects, 27 blockers; all three variants verified available on OpenCode) showed large recall and blocker gains for both free-pool flash models and diminishing returns for Kimi K3.1 Pro:
+
+| Model | Delivered | Known found | Blockers | False share | Min/rev | + over `Opus + Sonnet` |
+| --- | --- | --- | --- | --- | --- | --- |
+| DeepSeek V4.1 Flash (`high` → `max`) | 16/16 → **16/16** | 41.0 (20.2%) → **55.5 (27.3%)** | 5 → **9 / 27** | 6.5% → 6.5% | 6.4 → 8.3 | +10/+1 → **+14/+2** |
+| GLM-5.3 Flash (`high` → `max`) | 14/16 → **14/16** | 29.5 (14.5%) → **40.5 (20.0%)** | 3.5 → **6 / 27** | 4.4% → **0.0%** | 7.6 → 7.9 | +13/+1 → **+16/+4** |
+| Kimi K3.1 Pro (`high` → `max`) | 16/16 → 16/16 | 42.5 (20.9%) → 50.0 (24.6%) | **11.5** → 11 / 27 | 3.8% → 3.0% | 6.1 → 7.7 | **+17/+4** → +18/+2 |
+
+Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers on the 15-minute free-reviewer brief with no delivery drop (DeepSeek `max` matched Sonnet 5.5's recall at 26.1% while beating its blockers; GLM-5.3 Flash `max` hit 0.0% false share and added +16/+4 over `Opus + Sonnet` at ~0.09% of Go's month per review or free). Kimi K3.1 Pro `max` cost ~1.5× more Go quota (~2.31% vs ~1.56% monthly/review) without beating `high` on blockers or blocker additions over `Opus + Sonnet`.
+
+→ *review-gate 8.13.0 (owner, 2026-11-30, `L-ET79`): run OpenCode's two free-pool flash reviewers (`DeepSeek V4.1 Flash` and `GLM-5.3 Flash`, both free and Go) at their `max` variant (`variant: "max"` / `#max`), keeping `Kimi K3.1 Pro (Go)` at `high`.*
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change:
