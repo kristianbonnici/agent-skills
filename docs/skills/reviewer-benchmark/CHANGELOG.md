@@ -3,7 +3,7 @@
 ## 1.6.0 (2026-11-30)
 
 - **`scripts/recall-chart` builds the docs recall & blocker catch-rate chart via `excalidraw-drawing`** (`docs/skills/reviewer-benchmark/recall-chart.png`; owner, 2026-11-30): reads one `bench totals --json` result, plots known-defect recall % and blocker catch rate % alongside false share and review time for every complete model, groups reasoning-level variants of the same base model under family-colored left brackets (including custom `--label` values carrying a trailing `(variant)`), marks active `review-gate` reviewers with a `gate` badge, refuses incomplete models and unknown model IDs without `--label`, and logs omitted incomplete models to stderr.
-- **Updated `MODEL_META` and `ACTIVE_GATE_MODELS` across `scripts/heatmap` and `scripts/recall-chart`** for Set 1.8 (`deepseek-max`, `glm-max`, `kimi31-max`, aligning `ACTIVE_GATE_MODELS` with `review-gate 8.13.0`), rebuilt both Set 1.8 charts (`recall-chart.png` with 19 complete runs across 4 multi-level brackets; `correlation-heatmap.png` with 15 models), and updated `SKILL.md` §6, `README.md`, `evidence.md`, `AGENTS.md`, and `tests/reviewer-benchmark-test`.
+- **Added built-in `deepseek-max` and `glm-max` models to `scripts/bench`** (keeping `deepseek` and `glm` at `#high` for saved runs), updated `MODEL_META` and `ACTIVE_GATE_MODELS` across `scripts/heatmap` and `scripts/recall-chart` for Set 1.8 (`deepseek-max`, `glm-max`, `kimi31-max`, aligning `ACTIVE_GATE_MODELS` with `review-gate 8.13.0`), rebuilt both Set 1.8 charts (`recall-chart.png` with 19 models across 4 multi-level brackets; `correlation-heatmap.png` with 15 models), and updated `SKILL.md` §3 & §6, `README.md`, `evidence.md`, `AGENTS.md`, and `tests/reviewer-benchmark-test`.
 
 ## 1.5.0 (2026-11-29)
 

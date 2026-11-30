@@ -785,7 +785,7 @@ Benchmarking three OpenCode models at their `max` reasoning variant on `reviewer
 | GLM-5.3 Flash (`high` → `max`) | 14/16 → **14/16** | 29.5 (14.5%) → **40.5 (20.0%)** | 3.5 → **6 / 27** | 4.4% → **0.0%** | 7.6 → 7.9 | +13/+1 → **+16/+4** |
 | Kimi K3.1 Pro (`high` → `max`) | 16/16 → 16/16 | 42.5 (20.9%) → 50.0 (24.6%) | **11.5** → 11 / 27 | 3.8% → 3.0% | 6.1 → 7.7 | **+17/+4** → +18/+2 |
 
-Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers on the 15-minute free-reviewer brief with no delivery drop (DeepSeek `max` matched Sonnet 5.5's recall at 26.1% while beating its blockers; GLM-5.3 Flash `max` hit 0.0% false share and added +16/+4 over `Opus + Sonnet` at ~0.09% of Go's month per review or free). Kimi K3.1 Pro `max` cost ~1.5× more Go quota (~2.31% vs ~1.56% monthly/review) without beating `high` on blockers or blocker additions over `Opus + Sonnet`.
+Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers on the 15-minute free-reviewer brief with no delivery drop (DeepSeek `max` passed Sonnet 5.5's recall at 27.3% against 26.1% while beating its blockers; GLM-5.3 Flash `max` hit 0.0% false share and added +16/+4 over `Opus + Sonnet` at ~0.09% of Go's month per review or free). Kimi K3.1 Pro `max` cost ~1.5× more Go quota (~2.31% vs ~1.56% monthly/review) without beating `high` on blockers or blocker additions over `Opus + Sonnet`.
 
 → *review-gate 8.13.0 (owner, 2026-11-30, `L-ET79`): run OpenCode's two free-pool flash reviewers (`DeepSeek V4.1 Flash` and `GLM-5.3 Flash`, both free and Go) at their `max` variant (`variant: "max"` / `#max`), keeping `Kimi K3.1 Pro (Go)` at `high`.*
 
