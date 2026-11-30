@@ -3,6 +3,7 @@
 ## 8.13.0 (2026-11-30)
 
 - **Run the free-pool OpenCode flash reviewers at `max` reasoning (`L-ET79`; [evidence](evidence.md#opencode-flash-reviewers-at-max-reasoning-2026-11-30)):** on `reviewer-benchmark` set 1.8 (16 changes, 203 defects, 27 blockers), `DeepSeek V4.1 Flash` at `max` rose from 20.2% (5 blockers) to 27.3% (9 blockers, 16/16 delivered, 6.5% false share, 8.3 vs 6.4 min/review), and `GLM-5.3 Flash` at `max` rose from 14.5% (3.5 blockers, 4.4% false) to 20.0% (6 blockers, 0.0% false, 14/16 delivered, +16/+4 over `Opus + Sonnet`, 7.9 vs 7.6 min/review), while `Kimi K3.1 Pro (Go)` at `max` cost ~1.5× more Go quota without beating `high` on blockers. Both OpenCode flash reviewers (free and Go) now run at `variant: "max"` / `#max` (`SKILL.md` §2, `references/launching.md`), while `Kimi K3.1 Pro (Go)` stays at `high`. `references/record.md`'s example `gate` version is now `8.13.0`.
+- **Review (Standard, 3 rounds, blockers 0, 0, 0 — paired with `reviewer-benchmark 1.6.0`):** Codex GPT-6.2 Sol (`medium`, rounds 1–3) and Claude Sonnet 5.5 (`high`, rounds 1–3). Fixed in round 1: corrected DeepSeek `max` vs Sonnet 5.5 recall wording (`27.3% against 26.1%`) in `evidence.md`. Nothing open in this skill.
 
 ## 8.12.0 (2026-11-29)
 
