@@ -182,7 +182,7 @@ private records.
 Rules that are the owner's choice, with when they made it:
 
 - **2026-10:** Codex's computer use is stronger, so its steps go there; from 2026-10-28 on GPT-6.1 Terra,
-  which is cheaper than Sol and faster at computer use.
+  which is cheaper than Sol and faster at computer use. (Replaced on 2026-12-01, below.)
 - **2026-10-16:** fast helpers are used freely for research and retrieval, and only two of OpenCode's free
   models are good enough for it. Simple, fully specified steps go to them too (2026-10).
 - **2026-10-17:** bounded harder sub-tasks may go to Gemini 4 Argon, within a budget.
@@ -207,6 +207,17 @@ Rules that are the owner's choice, with when they made it:
   Claude".
 - **2026-11-22:** helpers and second opinions follow `delegate_task`'s 45-second wait ("Apply this also on the next run").
 - **2026-11-22:** Claude Max 20x and Google AI Ultra ($200) operate as peer primary subscriptions (relaxing "home harness first"); weekly limits or weekly budgets may spill queued or running tasks once per running task between peer primary subscriptions via clean handoff (while 5-hour resets pause on the same thread, and small plans never absorb primary tasks); fast helpers prefer Hydrogen first while its 5-hour window is under ~85% and the Gemini weekly budget has room; Antigravity's `claude_and_gpt_models` bucket carries Claude reviews (under ~80%) and optional bounded Claude tasks (never `GPT-OSS 120B`); Fable 5.2 stays the only orchestrator second-opinion model; plain `gemini-4-neon` at `xhigh` replaces `Orchestrator (Neon)` in `review-gate 8.6.0`.
+- **2026-12-01:** computer use no longer prefers Codex. Codex's plan has the lowest usage limits of the
+  owner's subscriptions, so the larger ones, Claude and Antigravity, do computer use by default with Cua
+  Driver from the task's own harness; Codex's computer use, which "might be better", is tried only as a
+  fallback for a step their attempt failed, logged with that failure. The graded comparison of 2026-11-25
+  (below) supports it: Cua Driver from Claude Code or Antigravity did nearly as well as Codex (21/24 against
+  23/24), and only Cua Driver saw the app's own panels. The review gate's visual look follows: Claude or
+  Gemini reviewers first, Sol as the fallback.
+- **2026-12-01:** "fix the cause, not the case" is a rule every task gets: the owner asked that every fix
+  "investigate and fix the underlying cause", not "ad hoc … quick and dirty fixes that only apply to one
+  specific case", as "a very important principle … generalized to all kinds of things you do, and all
+  agents do".
 - **2026-11-26:** plain `gemini-4-neon` (`high`, or `xhigh` with a named benefit) replaces `gemini-pro-orchestrator-neon` (Orchestrator (Neon)) for all Antigravity primary tasks after a 33-task trace analysis showed Orchestrator (Neon) ran ~75% of tokens on Hydrogen while prompt-cache misses on model switches erased the price discount.
 
 ### Ultra $200 calibration observations and dual-primary routing (2026-11-22)

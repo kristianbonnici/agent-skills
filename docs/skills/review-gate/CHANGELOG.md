@@ -1,5 +1,10 @@
 # review-gate changelog
 
+## 8.14.0 (2026-12-01)
+
+- **The visual look prefers Claude or Gemini, Sol as the fallback (`L-SBW4`; [evidence](evidence.md#the-owners-decisions-of-2026-12-01)):** pictures taken or retaken after round 1 go to Sonnet (`high`), else Neon (`xhigh`, never on a Gemini change), from a family other than the author's, and to Sol only when neither can; the cross reviewer no longer does visual looks. Why: the owner moved computer use off Codex, whose plan has the lowest limits (2026-12-01). Paired with `long-horizon-orchestrator 5.24.0`.
+- **Reviewers check that each fix covers its family of cases (`L-UHKZ`):** the reviewer's brief asks whether each fix addresses the cause and covers other values, lengths, forms and callers, and reports a fix matched to one reported text, a list of exact cases or a threshold tuned to one sample as an issue, unless the change names it a stopgap; the author's blocker rule says to fix the cause and test the family. Why: the owner asked that every fix address the underlying cause (2026-12-01).
+
 ## 8.13.0 (2026-11-30)
 
 - **Run the free-pool OpenCode flash reviewers at `max` reasoning (`L-ET79`; [evidence](evidence.md#opencode-flash-reviewers-at-max-reasoning-2026-11-30)):** on `reviewer-benchmark` set 1.8 (16 changes, 203 defects, 27 blockers), `DeepSeek V4.1 Flash` at `max` rose from 20.2% (5 blockers) to 27.3% (9 blockers, 16/16 delivered, 6.5% false share, 8.3 vs 6.4 min/review), and `GLM-5.3 Flash` at `max` rose from 14.5% (3.5 blockers, 4.4% false) to 20.0% (6 blockers, 0.0% false, 14/16 delivered, +16/+4 over `Opus + Sonnet`, 7.9 vs 7.6 min/review), while `Kimi K3.1 Pro (Go)` at `max` cost ~1.5× more Go quota without beating `high` on blockers. Both OpenCode flash reviewers (free and Go) now run at `variant: "max"` / `#max` (`SKILL.md` §2, `references/launching.md`), while `Kimi K3.1 Pro (Go)` stays at `high`. `references/record.md`'s example `gate` version is now `8.13.0`.

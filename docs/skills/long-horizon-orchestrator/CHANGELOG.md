@@ -1,5 +1,10 @@
 # long-horizon-orchestrator changelog
 
+## 5.24.0 (2026-12-01)
+
+- **Computer use stays on Claude and Antigravity; Codex is the fallback (`L-SBW4`; [evidence](evidence.md#the-owners-decisions)):** a task does every computer-use step itself with Cua Driver, and hands a step to Codex (GPT-6.1 Terra, high) only after its own attempt failed (it couldn't operate the app, or a check caught a wrong verdict), logging the failure with the hand-off; a task that is mostly computer use stays on its primary subscription. Changed in `SKILL.md`'s strengths rule, `references/routing.md` (sections 1, 4 and 5, the "Help available" section, the profile template, and the `Codex is reserved for Deep` line, which no longer keeps Sol for computer use), `references/task-brief.md`, `references/machine.md` and `references/computers.md`. Why: the owner (2026-12-01): Codex's plan has the lowest limits of the subscriptions, and in the graded comparison Cua Driver from Claude Code or Antigravity did nearly as well as Codex and alone saw the app's own panels. Paired with `review-gate 8.14.0`, whose visual look now prefers Claude or Gemini reviewers.
+- **Fix the cause, not the case (`L-UHKZ`):** the common rules every task gets now say to state a fault's cause and what else it breaks before fixing, fix its siblings together, and test the family of cases rather than the example; a fix matched to the reported text, a list of cases or a threshold tuned to one sample is not a fix, and a narrower stopgap ships only when the handoff names it one. Why: the owner asked for it as a principle for every agent (2026-12-01).
+
 ## 5.23.0 (2026-11-29)
 
 - **Align `references/routing.md` with `review-gate 8.10.0` (`L-P6CU`):** update the required `review-gate` floor to `8.10.0+`, defer free-reviewer ordering to `review-gate`, and note that Codex-short Claude-only Standard/Deep rounds lead with `opencode-go/kimi-k3.1-pro` (~7.7% of Go's 5-hour window and ~1.56% of Go's month per review, gated on a live Go headroom check under 85%) so runs where Codex may go short account for Go headroom alongside helpers and free-pool tasks.

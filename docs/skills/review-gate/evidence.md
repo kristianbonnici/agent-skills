@@ -789,6 +789,20 @@ Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers
 
 → *review-gate 8.13.0 (owner, 2026-11-30, `L-ET79`): run OpenCode's two free-pool flash reviewers (`DeepSeek V4.1 Flash` and `GLM-5.3 Flash`, both free and Go) at their `max` variant (`variant: "max"` / `#max`), keeping `Kimi K3.1 Pro (Go)` at `high`.*
 
+## The owner's decisions of 2026-12-01
+
+- **The visual look prefers Claude or Gemini, Sol as the fallback.** Codex's plan has the lowest usage
+  limits of the owner's subscriptions, and the owner moved computer use to the larger ones by default
+  (long-horizon-orchestrator's evidence, the owner's decisions). A visual look judges pictures, which every
+  paid reviewer can open, so it goes to Sonnet, else Neon, from a family other than the author's, and to
+  Sol only when neither can.
+- **Reviewers check that a fix covers its family.** The owner asked that every fix address the
+  underlying cause, not one reported case. The reviewer's brief now asks whether each fix covers the
+  family of cases, and reports a case-only patch as an issue with a case that still fails; the author's
+  rule for a blocker says the same.
+
+→ *review-gate 8.14.0 (owner, 2026-12-01, `L-SBW4` and `L-UHKZ`).*
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change:

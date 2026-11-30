@@ -12,7 +12,7 @@ Tasks run on your computer unless the contract places one elsewhere and says why
 - **A tool that exists only there:** a harness or helper installed and signed in on one computer, a simulator, a device, a signed-in service.
 - **The owner's wish.**
 
-Read what each computer can do from its `## Machine` section in the profile before placing anything: its role, what is installed and signed in there, and what can't run there. A preference that names a tool ("computer use on Codex") applies only on a computer where that tool exists.
+Read what each computer can do from its `## Machine` section in the profile before placing anything: its role, what is installed and signed in there, and what can't run there. A preference that names a tool ("Codex as the computer-use fallback") applies only on a computer where that tool exists.
 
 - **Keep a task that uses the real screen** (including any desktop task with `Live UI check: required`) on a computer with a usable screen whose warm-up you ran with the owner at it. The warm-up needs them at that computer's keyboard ([machine.md](machine.md#3-the-warm-up)), so never place a live-UI-required desktop task on a headless machine or on a computer the owner won't sit at before they leave.
 - **A weak computer** (an older chip, little memory or free disk, on battery) takes fewer tasks at once, and no task whose builds or installs are heavy there: on an Intel Mac, for example, some package installs compile from source and take far longer.
