@@ -23,6 +23,7 @@ Work out what the tasks need, then add what the kind of project usually needs. B
 |---|---|---|
 | **Admin commands** | The user pastes one block into Terminal | Developer mode (`sudo DevToolsSecurity -enable`), so profilers and debuggers run without prompts; toolchain licenses and first-launch steps (`sudo xcodebuild -license accept`, `xcodebuild -runFirstLaunch`); toolchain components and tools the tasks will install |
 | **Privacy permissions for the harness app** | Prompts in the warm-up, or System Settings → Privacy & Security | Accessibility, Screen Recording, Developer Tools, Automation of System Events, Finder and each app the tasks script; Full Disk Access if tasks read protected folders |
+| **Cua Driver,** the tasks' computer use | Its own prompts in the warm-up; its `check_permissions` tool shows what is missing | Accessibility, Screen Recording |
 | **The computer-use fallback** (Codex) | The same, if it is listed separately | Accessibility, Screen Recording |
 | **The app the tasks build or test** | Prompts in the warm-up | Whatever it asks for: Accessibility, Microphone, Camera, Speech Recognition, Automation… Test builds must keep one signing identity, or every build asks again. |
 | **Credentials** | Resolve dependencies once, before launch | Run the project's install or resolve step in the integration checkout (`npm ci`, `uv sync`, `swift package resolve`…), so worktrees find packages cached. A keychain prompt then gets "Always Allow". Tasks never create keychain items: test keys and secrets live in files in the run directory. |
