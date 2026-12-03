@@ -17,6 +17,11 @@ With more than about four tasks merging into one branch, every merge sends the o
 
 If fast-forwards still race after that (a task fails its fast-forward twice running), declare a one-slot `merge` lease ([machine.md](machine.md#6-shared-resources-and-disk)): a task takes it after its review and its GPU, VM or screen checks, for its last rebase, the re-check and the fast-forward only, and never waits on another lease while it holds it. If that last rebase invalidates a live UI check (by touching files that draw the captured window), the task releases the `merge` lease first, retakes the live captures and gets a `"visual look"`, and only then queues for `merge` again.
 
+When **more than about eight tasks** are expected to merge into one integration branch (across this run and any concurrent run on the same branch):
+
+- **Set a merge cadence in the contract:** batch merges into set intervals or merge windows (for example every 30–60 minutes, or per wave through the `merge` lease) so tasks finish implementation, checks and review on their branch and rebase onto the integration branch only at their merge gate instead of chasing every merge mid-work.
+- **Split large Deep tasks into smaller milestones:** even below the usual ~800-line split threshold when a Deep task would otherwise remain open across many merges and multi-round reviews, break it into smaller milestones that each pass review and merge on their own, cutting repeated rebase churn.
+
 ### A narrow, measured miss
 
 Work merges only when every check passes. There is one exception, and you decide it, never the task: a task that meets its main goal with a broad, measured improvement, but misses one named check narrowly, for a reason it understands. The task reports `ready` with the numbers, and you may let it merge when all of these hold:
