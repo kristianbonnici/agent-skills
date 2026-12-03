@@ -57,12 +57,15 @@ for line in shown.splitlines()[2:4]:
     assert line in skill_text, line
 assert "*Tagged lower than the reviewer's blocker or follow-up: <n> (<n> rejected).*" in skill_text
 assert "*Skipped: <model>: <why" in skill_text
+assert "*Duration: round 1 <m>m, round 2 <m>m (<total>m total).*" in skill_text
 assert "*Record: <the record folder's path>.*" in skill_text
 assert "*Replies on the blockers tagged lower: <n> agreed, <n> held, <n> no answer.*" in skill_text
 assert "*Replies on the blockers tagged lower: 1 agreed, 1 held, 0 no answer.*" in shown, shown
+assert "*Duration: round 1 11.5m, round 2 4.5m (16m total).*" in shown, shown
 
-# One round, nothing found, nobody skipped: a singular round, dashes, and no lines after the table.
+# One round, nothing found, nobody skipped, no duration: a singular round, dashes, and no lines after the table.
 clean = copy.deepcopy(example)
+clean.pop("round_minutes", None)
 clean["reviewers"] = [{"name": "Codex GPT-6.1 Terra, high", "rounds": [1], "reports": ["round-1-terra.md"]}]
 clean["findings"], clean["skipped"], clean["level"] = [], [], "standard"
 done = run("table", save(os.path.join(work, "clean"), clean))
@@ -71,6 +74,19 @@ lines = done.stdout.rstrip("\n").splitlines()
 assert lines[0] == "**Review: Standard, 1 round.**" and len(lines) == 7, lines
 assert lines[5] == "" and lines[6].startswith("*Record: ") and lines[6].endswith("/clean.*"), lines
 assert lines[4] == "| Codex GPT-6.1 Terra, high | 1 | – | – | – | – | – | – |", lines[4]
+
+# Backwards compatibility: an 8.14.0 record omitting provider_instance, excluded_instances, minutes and
+# round_minutes validates cleanly with and without --forbid-instance, and prints no Duration line.
+legacy = copy.deepcopy(example)
+legacy["gate"] = "8.14.0"
+legacy.pop("round_minutes", None)
+for rev in legacy["reviewers"]:
+    rev.pop("provider_instance", None)
+    rev.pop("minutes", None)
+legacy_dir = save(os.path.join(work, "legacy-814"), legacy)
+for args in (("table", legacy_dir), ("table", "--forbid-instance", "claudeAgent_api", legacy_dir)):
+    done = run(*args)
+    assert done.returncode == 0 and "*Duration:" not in done.stdout, (args, done.stdout, done.stderr)
 
 # A look outside the rounds is named in the Rounds cell and doesn't count as a round; a finding that
 # comes back "not fixed" counts once for its reviewer.
@@ -343,9 +359,107 @@ for place in [p for p in places(example) if p]:
 assert tried > 1000, tried
 
 # A mistake in the command prints the usage; an empty folder name is one, not the current folder.
-for args in ((), ("table",), ("table", ""), ("table", good, "extra"), ("totals", "--since", "yesterday"), ("totals", "--all"), ("sum",)):
+for args in ((), ("table",), ("table", ""), ("table", good, "extra"), ("table", "--forbid-instance"),
+             ("table", "--forbid-instance", "", good), ("table", "--forbid-instance", "   ", good),
+             ("table", "--forbid-instance=", good), ("table", "--unknown", good), ("table", "--"),
+             ("totals", "--since", "yesterday"), ("totals", "--all"), ("sum",)):
     done = run(*args)
     assert done.returncode == 64 and done.stderr.startswith("Usage:") and done.stdout == "", (args, done.stderr)
+
+# Excluded provider_instance enforcement (L-7N58): via review.json's excluded_instances and via
+# --forbid-instance CLI flags (repeatable, before/after folder, =form, and -- separator).
+excl_ok = copy.deepcopy(example)
+excl_ok["excluded_instances"] = ["claudeAgent_api", "provider_billed"]
+excl_ok_dir = save(os.path.join(work, "excl-ok"), excl_ok)
+for args in (("table", excl_ok_dir),
+             ("table", "--forbid-instance", "claudeAgent_api", excl_ok_dir),
+             ("table", excl_ok_dir, "--forbid-instance", "claudeAgent_api", "--forbid-instance=provider_other"),
+             ("table", "--forbid-instance", "claudeAgent_api", "--", excl_ok_dir)):
+    done = run(*args)
+    assert done.returncode == 0, (args, done.stderr)
+
+# A reviewer using an excluded instance fails validation (including whitespace-padded values and reply-only entries).
+fails("excluded-in-record",
+      lambda r: (r.update(excluded_instances=["claudeAgent_api"]),
+                 r["reviewers"][1].update(provider_instance="claudeAgent_api")),
+      'reviewer "Claude Sonnet 5.5, high": "provider_instance" "claudeAgent_api" is excluded by the run\'s rules')
+fails("excluded-whitespace",
+      lambda r: (r.update(excluded_instances=[" claudeAgent_api "]),
+                 r["reviewers"][1].update(provider_instance="  claudeAgent_api")),
+      'reviewer "Claude Sonnet 5.5, high": "provider_instance" "claudeAgent_api" is excluded by the run\'s rules')
+def reply_only_excluded(record):
+    record["excluded_instances"] = ["claudeAgent_api"]
+    record["reviewers"].append({"name": "Claude Opus 5.5, high", "provider_instance": "claudeAgent_api",
+                                "rounds": ["reply"], "reports": ["reply-3-opus.md"]})
+fails("excluded-reply-only", reply_only_excluded,
+      'reviewer "Claude Opus 5.5, high": "provider_instance" "claudeAgent_api" is excluded by the run\'s rules')
+
+cli_bad = copy.deepcopy(example)
+cli_bad["reviewers"][1]["provider_instance"] = "claudeAgent_api"
+cli_bad_dir = save(os.path.join(work, "bad", "cli-forbid"), cli_bad)
+for args in (("table", "--forbid-instance", "claudeAgent_api", cli_bad_dir),
+             ("table", cli_bad_dir, "--forbid-instance=claudeAgent_api"),
+             ("table", "--forbid-instance", "other_api", "--forbid-instance", "claudeAgent_api", cli_bad_dir)):
+    done = run(*args)
+    assert done.returncode == 64 and done.stdout == "", (args, done.returncode, done.stdout)
+    assert '"provider_instance" "claudeAgent_api" is excluded by the run\'s rules' in done.stderr, done.stderr
+
+# Bad provider_instance and excluded_instances shapes.
+fails("bad-provider-instance-empty", lambda r: r["reviewers"][0].update(provider_instance=""),
+      'reviewer "Codex GPT-6.1 Terra, high": "provider_instance" isn\'t a non-empty string')
+fails("bad-provider-instance-type", lambda r: r["reviewers"][0].update(provider_instance=42),
+      '"provider_instance" isn\'t a non-empty string')
+fails("bad-skipped-instance", lambda r: r["skipped"][0].update(provider_instance="   "),
+      'skipped "Claude Opus 5.5": "provider_instance" isn\'t a non-empty string')
+fails("bad-excluded-type", lambda r: r.update(excluded_instances="claudeAgent_api"),
+      '"excluded_instances" isn\'t a list of provider instance IDs')
+fails("bad-excluded-item", lambda r: r.update(excluded_instances=["ok", ""]),
+      '"excluded_instances" isn\'t a list of provider instance IDs')
+
+# Duration fields (L-LWZA): valid formatting (single round, multi-round + named look, zero minutes, skipped minutes)
+# and rejection of invalid values (negative, bool, string, over-max, huge int, NaN/Infinity, bad round keys).
+dur_one = copy.deepcopy(clean)
+dur_one["round_minutes"] = {"1": 8}
+dur_one["reviewers"][0]["minutes"] = 0
+dur_one["skipped"] = [{"name": "DeepSeek V4.1 Flash (Go)", "provider_instance": "opencode",
+                       "minutes": 10.0, "why": "stalled (no activity for 10m)"}]
+done = run("table", save(os.path.join(work, "dur-one"), dur_one))
+assert done.returncode == 0 and "*Duration: round 1 8m.*" in done.stdout, (done.stdout, done.stderr)
+
+dur_mix = copy.deepcopy(clean)
+dur_mix["round_minutes"] = {"3": 4, "visual look": 3.5, "1": 10}
+done = run("table", save(os.path.join(work, "dur-mix"), dur_mix))
+assert done.returncode == 0 and "*Duration: round 1 10m, round 3 4m, visual look 3.5m (17.5m total).*" in done.stdout, done.stdout
+
+dur_empty = copy.deepcopy(clean)
+dur_empty["round_minutes"] = {}
+done = run("table", save(os.path.join(work, "dur-empty"), dur_empty))
+assert done.returncode == 0 and "*Duration:" not in done.stdout, (done.stdout, done.stderr)
+
+fails("neg-rev-minutes", lambda r: r["reviewers"][0].update(minutes=-0.1), '"minutes" isn\'t a number of minutes')
+fails("bool-rev-minutes", lambda r: r["reviewers"][0].update(minutes=True), '"minutes" isn\'t a number of minutes')
+fails("str-rev-minutes", lambda r: r["reviewers"][0].update(minutes="5"), '"minutes" isn\'t a number of minutes')
+fails("huge-rev-minutes", lambda r: r["reviewers"][0].update(minutes=10 ** 400), '"minutes" isn\'t a number of minutes')
+fails("bad-skipped-minutes", lambda r: r["skipped"][0].update(minutes=-1),
+      'skipped "Claude Opus 5.5": "minutes" isn\'t a number of minutes')
+fails("bad-round-minutes-type", lambda r: r.update(round_minutes=[5, 6]),
+      '"round_minutes" isn\'t an object mapping rounds to minutes')
+fails("bad-round-minutes-val", lambda r: r.update(round_minutes={"1": False}),
+      '"round_minutes"["1"] isn\'t a number of minutes')
+fails("bad-round-minutes-over", lambda r: r.update(round_minutes={"1": 10001}),
+      '"round_minutes"["1"] isn\'t a number of minutes')
+for bad_key in ("", "   ", "0", "-1", "+1", "01", "1.5", " 1 ", "9999999"):
+    fails(f"bad-round-key-{repr(bad_key)}", lambda r, k=bad_key: r.update(round_minutes={k: 5}),
+          "isn't a round number or named look")
+
+# Raw JSON NaN / Infinity in duration fields are rejected cleanly.
+for nonfinite in ("NaN", "Infinity", "-Infinity"):
+    nf_dir = save(os.path.join(work, "bad", f"nonfinite-{nonfinite}"), clean)
+    raw = json.dumps(clean)
+    raw = raw[:-1] + f', "round_minutes": {{"1": {nonfinite}}}}}'
+    write(os.path.join(nf_dir, "review.json"), raw)
+    done = run("table", nf_dir)
+    assert done.returncode == 64 and '"round_minutes"["1"] isn\'t a number of minutes' in done.stderr, (nonfinite, done.stderr)
 
 # With no records at all, totals says so.
 done = run("totals")
@@ -702,18 +816,20 @@ assert before == snapshot()
 state860 = os.path.join(work, "state-860")
 env860 = dict(os.environ, XDG_STATE_HOME=state860)
 g1 = copy.deepcopy(example)
-g1["gate"], g1["date"], g1["findings"], g1["skipped"] = "8.6.0", "2026-11-22", [], []
+g1["gate"], g1["date"], g1["findings"], g1["skipped"] = "8.15.0", "2026-11-22", [], []
+g1["round_minutes"] = {"1": 9.5}
 g1["reviewers"] = [
-    {"name": "Codex GPT-6.2 Sol, medium", "rounds": [1], "reports": ["round-1-sol.md"]},
-    {"name": "Antigravity Claude Opus 5.5, high", "rounds": [1], "reports": ["round-1-ag-opus.md"]},
-    {"name": "Gemini 4 Neon, xhigh", "rounds": [1], "reports": ["round-1-neon.md"]},
+    {"name": "Codex GPT-6.2 Sol, medium", "provider_instance": "codex", "minutes": 4.5, "rounds": [1], "reports": ["round-1-sol.md"]},
+    {"name": "Antigravity Claude Opus 5.5, high", "provider_instance": "antigravity", "minutes": 5.0, "rounds": [1], "reports": ["round-1-ag-opus.md"]},
+    {"name": "Gemini 4 Neon, xhigh", "provider_instance": "antigravity", "minutes": 8.0, "rounds": [1], "reports": ["round-1-neon.md"]},
 ]
 g2 = copy.deepcopy(g1)
+g2["round_minutes"] = {"1": 10.0, "2": 4.5}
 g2["reviewers"] = [
-    {"name": "Antigravity Claude Sonnet 5.5, high", "rounds": [1], "reports": ["round-1-ag-sonnet.md"]},
-    {"name": "Claude Sonnet 5.5, high", "rounds": [2], "reports": ["round-2-sonnet.md"]},
-    {"name": "Claude Opus 5.5, high", "rounds": [1], "reports": ["round-1-opus.md"]},
-    {"name": "Antigravity Orchestrator (Neon), extra high", "rounds": [1], "reports": ["round-1-orch.md"]},
+    {"name": "Antigravity Claude Sonnet 5.5, high", "provider_instance": "antigravity", "minutes": 5.0, "rounds": [1], "reports": ["round-1-ag-sonnet.md"]},
+    {"name": "Claude Sonnet 5.5, high", "provider_instance": "claudeAgent", "minutes": 3.5, "rounds": [2], "reports": ["round-2-sonnet.md"]},
+    {"name": "Claude Opus 5.5, high", "provider_instance": "claudeAgent", "minutes": 6.0, "rounds": [1], "reports": ["round-1-opus.md"]},
+    {"name": "Antigravity Orchestrator (Neon), extra high", "provider_instance": "antigravity", "minutes": 7.0, "rounds": [1], "reports": ["round-1-orch.md"]},
 ]
 g2["findings"] = [
     {"id": 1, "round": 1, "reviewer": "Antigravity Claude Sonnet 5.5, high", "reviewer_tag": "blocker",
@@ -750,6 +866,12 @@ assert (parsed860["tagged_by_reviewer"], parsed860["differed"]) == (2, 1), parse
 assert parsed860["replies"] == {"agrees": 1}, parsed860["replies"]
 assert "Gemini 4 Neon" in parsed860["reviewers"] and "Orchestrator Neon" in parsed860["reviewers"], parsed860["reviewers"]
 assert "Antigravity Claude Opus 5.5" not in parsed860["reviewers"], parsed860["reviewers"]
+# Durations aggregate round_minutes across gates and sum same-gate bucket failover minutes under canonical reviewer.
+assert parsed860["durations"]["gates"] == 2 and parsed860["durations"]["total_round_minutes"] == 24.0, parsed860["durations"]
+assert parsed860["durations"]["reviewers"]["Claude Sonnet 5.5"] == {"reviews": 1, "total_minutes": 8.5}, parsed860["durations"]
+assert parsed860["durations"]["reviewers"]["Claude Opus 5.5"] == {"reviews": 2, "total_minutes": 11.0}, parsed860["durations"]
+tot860_plain = subprocess.run([sys.executable, "-I", script, "totals"], capture_output=True, text=True, env=env860, timeout=60)
+assert tot860_plain.returncode == 0 and "Duration (review.json with round_minutes): 2 gates, avg 12m (24m total)." in tot860_plain.stdout, tot860_plain.stdout
 # Conflicting replies in the same round across two Claude bucket names are refused by shape_problems().
 conflict_failover = copy.deepcopy(g2)
 conflict_failover["reviewers"][1]["rounds"] = [1, 2]

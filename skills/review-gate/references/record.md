@@ -21,7 +21,7 @@ Add each finding as you settle it, and finish the file before you write the Revi
 
 ```json
 {
-  "gate": "8.14.0",
+  "gate": "8.15.0",
   "date": "2026-11-14",
   "repository": "notes-app",
   "base": "3f2a91c",
@@ -29,11 +29,14 @@ Add each finding as you settle it, and finish the file before you write the Revi
   "author": "Claude Opus 5.5, high",
   "level": "deep",
   "result": "passed",
+  "round_minutes": {"1": 11.5, "2": 4.5},
   "reviewers": [
-    {"name": "Codex GPT-6.1 Terra, high", "rounds": [1, 2],
+    {"name": "Codex GPT-6.1 Terra, high", "provider_instance": "codex", "minutes": 7.5, "rounds": [1, 2],
      "reports": ["round-1-terra.md", "round-2-terra.md", "reply-2-terra.md", "reply-3-terra.md"]},
-    {"name": "Claude Sonnet 5.5, high", "rounds": [1], "reports": ["round-1-sonnet.md"]},
-    {"name": "Gemini 4 Hydrogen, high", "rounds": [1], "reports": ["round-1-hydrogen.md"]}
+    {"name": "Claude Sonnet 5.5, high", "provider_instance": "claudeAgent", "minutes": 6.0, "rounds": [1],
+     "reports": ["round-1-sonnet.md"]},
+    {"name": "Gemini 4 Hydrogen, high", "provider_instance": "antigravity", "minutes": 5.5, "rounds": [1],
+     "reports": ["round-1-hydrogen.md"]}
   ],
   "skipped": [
     {"name": "Claude Opus 5.5", "why": "usage limit"},
@@ -66,8 +69,10 @@ The gate:
 - `author`: the model that made the change, with its reasoning level.
 - `level`: `light`, `standard` or `deep`.
 - `result`: `passed` (no blocker left and all required visual evidence verified — or cleared by a recorded orchestrator fallback inspection when every eligible reviewer could not open valid captures or had its verdict voided, or verified directly by the owner on the final window-drawing commit, noted in `note`), `stopped` (the review didn't converge, or stopped on a visual-evidence gap / unable-to-open pictures / visual-look reviewer limit — explain in `note`, such as `"live UI check pending: <why>"`), `no reviewer` (none had room; `reviewers` and `findings` are then empty), or `reported` (the user asked for a review only, and you changed nothing).
-- `reviewers`: every reviewer that reported, named as the Review table names them. `rounds` lists the rounds it reviewed, and by name any look outside the count of rounds (`"second opinion"`, `"rebase look"`, `"visual look"`). `reports` lists its files in the folder, its replies about tags among them. A reviewer launched only to answer about a tag has `"rounds": ["reply"]`: it reviewed nothing, so it gets no row in the table and no review in the totals, and no finding is its own. If it reports a defect while answering, give it the round it did that in.
-- `skipped`: every model that was skipped or that a reviewer moved on from, and why; a reviewer stopped on an approval prompt and relaunched is listed too, with why "asked for approval, relaunched" ([launching.md](launching.md#in-t3)).
+- `reviewers`: every reviewer that reported, named as the Review table names them. `rounds` lists the rounds it reviewed, and by name any look outside the count of rounds (`"second opinion"`, `"rebase look"`, `"visual look"`). `reports` lists its files in the folder, its replies about tags among them. Optional `provider_instance`: the explicit `providerInstanceId` used to launch that reviewer (record it for every T3 reviewer so `review-records` can catch excluded instances; omitted on older or CLI-only records). Optional `minutes`: total wall-clock minutes that reviewer spent across its passes (non-negative finite number; omitted on older records). A reviewer launched only to answer about a tag has `"rounds": ["reply"]`: it reviewed nothing, so it gets no row in the table and no review in the totals, and no finding is its own. If it reports a defect while answering, give it the round it did that in.
+- `skipped`: every model that was skipped or that a reviewer moved on from, and why; a reviewer stopped on an approval prompt and relaunched is listed too, with why `"asked for approval, relaunched"`, a stalled reviewer with why `"stalled (no activity for 10m)"` (or `"stalled (deadline)"`), and a demoted model with `"demoted after 2 stalls"` ([launching.md](launching.md#in-t3)). Each entry may also carry optional `provider_instance` and `minutes` (elapsed minutes before cancellation).
+- `round_minutes`: optional object mapping each round number as a string (`"1"`, `"2"`, …) or named look (`"visual look"`, `"rebase look"`, `"second opinion"`) to its wall-clock minutes (non-negative finite number, from first launch to last report or cancellation). Older records without `round_minutes` remain valid.
+- `excluded_instances`: optional list of `providerInstanceId` strings excluded by the owner's profile or run rules (such as API-only instances). Any entry in `reviewers` whose `provider_instance` matches `excluded_instances` (or a `--forbid-instance <id>` flag passed to `scripts/review-records table`) fails the check.
 - `note`: optional, one line on what a reader of the record must know and no field holds. When no reviewer had room and you read the diff yourself in a fresh pass, say that here and what you found: your own pass isn't a review, so it has no reviewer and no findings.
 
 Each finding:
@@ -83,7 +88,7 @@ Each finding:
 
 ## The Review lines
 
-`scripts/review-records table <folder>` checks the record and prints the lines the Review section starts with. For the record above:
+`scripts/review-records table [--forbid-instance <id> ...] <folder>` checks the record (including flagging any reviewer whose `provider_instance` matches `excluded_instances` or `--forbid-instance`) and prints the lines the Review section starts with. For the record above:
 
 ```markdown
 **Review: Deep, 2 rounds.**
@@ -99,6 +104,8 @@ Each finding:
 *Replies on the blockers tagged lower: 1 agreed, 1 held, 0 no answer.*
 
 *Skipped: Claude Opus 5.5: usage limit; DeepSeek V4.1 Flash (free): Free usage limit reached.*
+
+*Duration: round 1 11.5m, round 2 4.5m (16m total).*
 
 *Record: /Users/you/.local/state/agent-skills/review-gate/20261114-0930-notes-app.*
 ```

@@ -803,6 +803,14 @@ Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers
 
 → *review-gate 8.14.0 (owner, 2026-12-01, `L-SBW4` and `L-UHKZ`).*
 
+## Operational lessons of 2026-12-01 (L-7N58, L-LWZA, L-XYGY)
+
+- **Explicit `providerInstanceId` and API-only instance refusal (`L-7N58`):** in an overnight run, 8 Claude reviewer threads started from non-Claude tasks routed to an API-billed Claude provider instance instead of the subscription instance, spending about $12.47 in estimated API credits despite run rules restricting reviews to subscription instances. Naming an explicit `providerInstanceId` from the profile or common file, refusing API-only/excluded instances at launch, and checking `provider_instance` against `excluded_instances` / `--forbid-instance` in `review-records` prevents silent routing to billed instances.
+- **Inactivity stall checks, diff-sized deadlines, duration logging, and 2-stall demotion (`L-LWZA`):** in an overnight run, a hung OpenCode Go reviewer produced nothing and held a review round for about 50 minutes until a fixed deadline cancelled it, while `review.json` recorded no reviewer or round durations to measure the cost. Applying a ~10-minute inactivity stall check to every reviewer (paid and free), sizing round deadlines to the diff, demoting a model/bucket after two stalls in a run, and recording `minutes` and `round_minutes` in `review.json` bounds stall latency and makes round durations measurable.
+- **`Kimi K3.1 Pro (Go)` first across all Codex-short Standard and Deep rounds (`L-XYGY`):** across two Codex-short runs, Standard and Deep rounds whose paid reviewers included Gemini alongside Claude filled the Go reviewer slot with `DeepSeek V4.1 Flash (Go)` instead of `Kimi K3.1 Pro (Go)` because 8.10.0 limited Kimi to Claude-only rounds. Widening Kimi to lead the free order on every Codex-short Standard and Deep round (while Go windows are under ~85%, keeping it out of Light and normal rounds) preserves stronger cross-family coverage at the same plan cost.
+
+→ *review-gate 8.15.0 (owner, 2026-12-04, `L-7N58`, `L-LWZA`, and `L-XYGY`).*
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change:
