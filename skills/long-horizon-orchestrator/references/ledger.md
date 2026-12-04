@@ -8,7 +8,7 @@ SKILL.md ("Ledger") says where the ledger and the run directory are, and what is
   - the user's approval, quoted with its time, which starts the run's clock for the report, and every amendment they sent during the run, quoted with its time;
   - the port and resource allocation;
   - any other active run: its ledger, the notes you exchanged and what you agreed.
-- **Orchestrator identity:** your own thread or session ID; your harness, model and reasoning level as the host reports them; the versions of this skill and `review-gate`, and this skill's folder; and the IDs of the heartbeat, the warm-up wake and any resume wake.
+- **Orchestrator identity:** your own thread or session ID; your harness, model and reasoning level as the host reports them; the versions of this skill and `review-gate`, and this skill's folder; and the IDs of the heartbeat, any merge-cadence wake, the warm-up wake and any resume wake.
 - **One row per task:**
   - ID, title, dependencies, and (for any task changing visible UI) its effective `Live UI check` classification (`required`, `rendered is enough`, or `waived`, updated immediately if upgraded by the task or reviewer);
   - host, provider, model and effort, as the host reports them after launch;
