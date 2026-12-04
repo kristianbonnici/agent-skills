@@ -132,15 +132,15 @@ schedule_task({
 
 ## Merge-cadence wake: when clock merge windows are active
 
-When the contract sets clock-based merge windows for a run with more than about eight tasks merging into one branch ([integration.md](integration.md#many-tasks-merging-at-once)), schedule a dedicated cadence wake so idle heartbeats or `watch-wait` never skip an open window:
+When the contract sets clock-based merge windows for a run with more than about eight tasks merging into one branch ([integration.md](integration.md#many-tasks-merging-at-once)), schedule dedicated cadence wakes aligned to the contract's window openings so idle heartbeats or `watch-wait` never skip an open window and a misaligned tick never releases tasks early:
 
 ```text
 schedule_task({
   title: "<run> merge-cadence wake",
-  schedule: {type: "interval", everyMs: <1800000–3600000, matching the contract's window>},
+  schedule: {type: "once", runAt: "<next agreed window opening ISO-8601>"}, // or fixed_time for daily/clock openings
   bindToCurrentThread: true,
-  clientRequestId: "<run>-merge-cadence",
-  prompt: "Merge-cadence wake for long-horizon-orchestrator run <run>. Read the ledger at <path>. If the run is paused, stopped or finished, end the turn (delete this wake at finish). Otherwise release every task marked ready with 'waiting for merge window' (sending each a follow-up serialized through the merge lease to rebase, re-check, and fast-forward; or run integration.md step 3 if its agent is gone) and check any dependents unblocked."
+  clientRequestId: "<run>-merge-cadence-<n>",
+  prompt: "Merge-cadence wake for long-horizon-orchestrator run <run>. Read the ledger at <path>. If the run is paused, stopped or finished, end the turn (delete this wake at finish). Check the current clock against the contract's agreed merge windows first (including after a pause or delayed delivery): if no merge window is open now and other tasks still remain, schedule the next window opening if needed and end the turn without releasing waiting tasks. Otherwise release every task marked ready with 'waiting for merge window' (sending each a follow-up serialized through the merge lease to rebase, re-check, and fast-forward; or run integration.md step 3 if its agent is gone), schedule the next window opening while tasks remain, and check any dependents unblocked."
 })
 ```
 

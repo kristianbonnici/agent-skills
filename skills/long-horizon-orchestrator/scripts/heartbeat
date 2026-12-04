@@ -63,7 +63,8 @@ It appends "- HH:MM heartbeat: <the summary>" to the ledger (<run directory>.md)
 --no-ledger. It passes RUN_WATCH_DEFER_ACK to run-watch (using HEARTBEAT_DEFER_ACK when set by
 watch-wait, else a private temporary folder) so local one-time lines stay pending until printed and
 acknowledged. It exits 0, or 2 for a usage error. For tests, HEARTBEAT_RUN_WATCH and
-HEARTBEAT_PROVIDER_USAGE replace the two scripts it runs, and HEARTBEAT_PS the ps it lists processes with.
+HEARTBEAT_PROVIDER_USAGE replace the two scripts it runs, HEARTBEAT_PS the ps it lists processes with,
+and HEARTBEAT_NOW (ISO-8601) overrides wall-clock time for boundary checks.
 """
 
 import sys
@@ -97,6 +98,7 @@ REMINDER = re.compile(r"^(vm|leftover) \d+ .*: still running")
 DIALOG_PATH = "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent"
 CARRIED_CAP = 200
 RESET_TOLERANCE_S = 300
+WEEKLY_RESET_TOLERANCE_S = 3600
 WEEKLY_RESET_DROP = 20.0
 WEEKLY_JUMP_MIN_PREV = 10.0
 WEEKLY_JUMP_MIN_DROP = 5.0
@@ -108,18 +110,11 @@ def is_weekly_window(key: str) -> bool:
     return "weekly" in key
 
 
-def effective_now(clock_ts, obs_ts) -> float:
+def effective_now() -> float:
     env_now = parse_iso(os.environ.get("HEARTBEAT_NOW"))
     if env_now is not None:
         return env_now
-    wall = time.time()
-    ts_candidates = [t for t in (clock_ts, obs_ts) if finite_num(t)]
-    if ts_candidates:
-        base = max(ts_candidates)
-        if 0 <= wall - base <= FINAL_DAY_S:
-            return wall
-        return base
-    return wall
+    return time.time()
 
 
 def load_json_dict(path: str) -> dict:
@@ -150,12 +145,13 @@ def finite_num(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def same_reset_window(prev_resets, cur_resets) -> bool:
+def same_reset_window(prev_resets, cur_resets, weekly: bool = False) -> bool:
     if not prev_resets or not cur_resets or prev_resets == cur_resets:
         return True
     t_prev, t_cur = parse_iso(prev_resets), parse_iso(cur_resets)
     if t_prev is not None and t_cur is not None:
-        return abs(t_cur - t_prev) <= RESET_TOLERANCE_S
+        tol = WEEKLY_RESET_TOLERANCE_S if weekly else RESET_TOLERANCE_S
+        return abs(t_cur - t_prev) <= tol
     return False
 
 
@@ -168,18 +164,19 @@ def run(cmd, timeout=60):
 
 
 def near_limits(providers: dict, key_used: str, marks: dict, delivered: dict,
-                observed: dict, windows_state: dict, obs_by_window: dict, source: str,
-                clock_ts=None) -> list[str]:
+                observed: dict, windows_state: dict, obs_by_window: dict, source: str) -> list[str]:
     """Windows crossing a threshold or weekly reset/final-day boundary: a 5-hour window past 85%, any
     window at 95% or more, any window at or past its watch.json "usage_marks" threshold, a weekly window
-    reset (sharp drop >= 20 points, reset/reset_since_observed flag on a tracked >= 10% or warned window,
-    or resets_at advancing > 12h with a drop >= 5 points or <= 50% from >= 10%), and a weekly window
-    entering its final 24 hours before resets_at while at >= 70% or with a weekly mark below 95%.
-    Tracks each channel independently, evaluates time-advancing final-day and expiry checks against the
-    newest accepted per-window state even when cached readings are stale or frozen, retains newest
-    observation timestamps so older sampler readings never replay or clear newer live readings, and
-    suppresses repeated unchanged lines."""
+    reset (sharp drop >= 20 points, reset/reset_since_observed flag or wall-clock resets_at expiry on a
+    tracked >= 10% or warned window, or resets_at advancing > 12h with a drop >= 5 points or <= 50% from
+    >= 10%), and a weekly window entering its final 24 hours before resets_at while at >= 70% or with a
+    weekly mark below 95%. Tracks each channel independently, evaluates wall-clock final-day and expiry
+    boundaries against the newest accepted per-window state even when cached readings are stale, frozen
+    past 24h, or omitted, decouples expiry notices from provider observation timestamps so a late-arriving
+    fresh recovery reading still wakes once, retains newest observation timestamps so older sampler
+    readings never replay or clear newer live readings, and suppresses repeated unchanged lines."""
     out = []
+    now_ts = effective_now()
 
     def is_stale(prev, obs_ts) -> bool:
         if not isinstance(prev, dict):
@@ -192,17 +189,19 @@ def near_limits(providers: dict, key_used: str, marks: dict, delivered: dict,
         return False
 
     def handle_channel(ckey: str, state, line, resets_at, obs_ts) -> None:
+        weekly = is_weekly_window(ckey.split(":", 1)[0])
         prev = delivered.get(ckey)
         if state is None:
             if prev is not None and not is_stale(prev, obs_ts):
                 delivered.pop(ckey, None)
             return
-        if is_stale(prev, obs_ts):
-            return
         prev_state = prev.get("state") if isinstance(prev, dict) else None
+        confirm_after_expiry = (prev_state == "reset_flag" and isinstance(state, str) and state.startswith("reset:"))
+        if not confirm_after_expiry and is_stale(prev, obs_ts):
+            return
         prev_resets = (prev.get("resets_at") if isinstance(prev, dict) and isinstance(prev.get("resets_at"), str)
                        and prev.get("resets_at") else None)
-        if prev_state == state and same_reset_window(prev_resets, resets_at):
+        if prev_state == state and same_reset_window(prev_resets, resets_at, weekly=weekly):
             prev_obs = prev.get("observed_at") if isinstance(prev, dict) else None
             best_obs = (max(prev_obs, obs_ts) if finite_num(prev_obs) and finite_num(obs_ts)
                         else (obs_ts if finite_num(obs_ts) else prev_obs))
@@ -224,43 +223,47 @@ def near_limits(providers: dict, key_used: str, marks: dict, delivered: dict,
 
     def check_final_day(name: str, key: str, wkey: str, used: float, resets_at, mark, obs_ts) -> None:
         near_reset_ckey = f"{wkey}:near_reset"
-        now_ts = effective_now(clock_ts, obs_ts)
         resets_ts = parse_iso(resets_at) if resets_at else None
         in_final_day = (resets_ts is not None) and (0 < resets_ts - now_ts <= FINAL_DAY_S)
         prev_nr = delivered.get(near_reset_ckey)
         already_notified = (isinstance(prev_nr, dict) and prev_nr.get("state") == "near_reset:24h"
-                            and same_reset_window(prev_nr.get("resets_at"), resets_at))
+                            and same_reset_window(prev_nr.get("resets_at"), resets_at, weekly=True))
         if in_final_day and (already_notified or (used < 95 and (used >= 70 or (finite_num(mark) and mark < 95)))):
             handle_channel(
                 near_reset_ckey,
                 "near_reset:24h",
                 f"usage: {name} {key} at {used:g}% within 24h of reset (resets {resets_at}): re-check weekly flags and marks",
                 resets_at,
-                now_ts,
+                obs_ts,
             )
         else:
-            handle_channel(near_reset_ckey, None, None, resets_at, now_ts)
+            handle_channel(near_reset_ckey, None, None, resets_at, obs_ts)
 
     def handle_reset_flag(name: str, key: str, wkey: str, resets_at, prev_win, obs_ts) -> None:
+        weekly = is_weekly_window(key)
         mark_ckey, builtin_ckey = f"{wkey}:mark", f"{wkey}:builtin"
         reset_ckey, near_reset_ckey = f"{wkey}:reset", f"{wkey}:near_reset"
-        event_ts = effective_now(clock_ts, obs_ts)
-        was_active = any(k in delivered for k in (mark_ckey, builtin_ckey, near_reset_ckey))
-        handle_channel(mark_ckey, None, None, None, event_ts)
-        handle_channel(builtin_ckey, None, None, None, event_ts)
-        handle_channel(near_reset_ckey, None, None, None, event_ts)
-        if is_weekly_window(key):
+        was_active = False
+        for ckey in (mark_ckey, builtin_ckey, near_reset_ckey):
+            prev_entry = delivered.get(ckey)
+            if isinstance(prev_entry, dict) and same_reset_window(prev_entry.get("resets_at"), resets_at, weekly=weekly):
+                was_active = True
+                delivered.pop(ckey, None)
+        if weekly:
             prev_used = prev_win.get("used") if isinstance(prev_win, dict) else None
+            prev_obs = (prev_win.get("observed_at")
+                        if isinstance(prev_win, dict) and finite_num(prev_win.get("observed_at"))
+                        else obs_ts)
             if prev_win is not None and ((finite_num(prev_used) and prev_used >= WEEKLY_JUMP_MIN_PREV) or was_active):
                 handle_channel(
                     reset_ckey,
-                    f"reset_flag:{resets_at or 'unknown'}",
+                    "reset_flag",
                     f"usage: {name} {key} reset (previous window expired): re-plan routing",
                     resets_at,
-                    event_ts,
+                    prev_obs,
                 )
-            # Keep prev_win["used"] intact (do not synthesize 0%) so the first confirmed fresh reading
-            # can still trigger live confirmation if live confirmation failed on this expiry wake.
+            # Keep prev_win["used"] and prev_win["observed_at"] intact (do not synthesize 0% or stamp wall time)
+            # so the first fresh recovery reading can still trigger confirmation even if observed before this notice.
             if prev_win is not None:
                 updated = dict(prev_win)
                 updated["expired_resets_at"] = resets_at
@@ -282,20 +285,27 @@ def near_limits(providers: dict, key_used: str, marks: dict, delivered: dict,
             stale_sample = (finite_num(last_obs) and finite_num(obs_ts) and obs_ts < last_obs) or is_stale(prev_win, obs_ts)
             if stale_sample:
                 if weekly and prev_win is not None:
-                    now_ts = effective_now(clock_ts, prev_win.get("observed_at"))
-                    if (w.get("reset") or w.get("reset_since_observed")) and (
-                            not finite_num(last_obs) or now_ts >= last_obs) and same_reset_window(prev_win.get("resets_at"), resets_at):
-                        handle_reset_flag(name, key, wkey, resets_at or prev_win.get("resets_at"), prev_win, prev_win.get("observed_at"))
+                    prev_resets = prev_win.get("resets_at")
+                    prev_resets_ts = parse_iso(prev_resets) if isinstance(prev_resets, str) and prev_resets else None
+                    flag_expired = bool(w.get("reset") or w.get("reset_since_observed")) and same_reset_window(prev_resets, resets_at, weekly=True)
+                    clock_expired = (prev_resets_ts is not None) and (now_ts >= prev_resets_ts)
+                    if flag_expired or clock_expired:
+                        handle_reset_flag(name, key, wkey, prev_resets or resets_at, prev_win, prev_win.get("observed_at"))
                     else:
-                        check_final_day(name, key, wkey, prev_win["used"], prev_win.get("resets_at"), marks.get(wkey), prev_win.get("observed_at"))
+                        check_final_day(name, key, wkey, prev_win["used"], prev_resets, marks.get(wkey), prev_win.get("observed_at"))
+                continue
+            mark_ckey, builtin_ckey = f"{wkey}:mark", f"{wkey}:builtin"
+            reset_ckey, near_reset_ckey = f"{wkey}:reset", f"{wkey}:near_reset"
+            resets_ts = parse_iso(resets_at) if resets_at else None
+            flag_expired = bool(w.get("reset") or w.get("reset_since_observed"))
+            clock_expired = weekly and (resets_ts is not None) and (now_ts >= resets_ts)
+            if flag_expired or clock_expired:
+                if not weekly and finite_num(obs_ts) and (not finite_num(last_obs) or obs_ts > last_obs):
+                    observed[wkey] = obs_ts
+                handle_reset_flag(name, key, wkey, resets_at, prev_win, obs_ts)
                 continue
             if finite_num(obs_ts) and (not finite_num(last_obs) or obs_ts > last_obs):
                 observed[wkey] = obs_ts
-            mark_ckey, builtin_ckey = f"{wkey}:mark", f"{wkey}:builtin"
-            reset_ckey, near_reset_ckey = f"{wkey}:reset", f"{wkey}:near_reset"
-            if w.get("reset") or w.get("reset_since_observed"):
-                handle_reset_flag(name, key, wkey, resets_at, prev_win, obs_ts)
-                continue
             used = w.get(key_used)
             if not finite_num(used):
                 continue
@@ -361,13 +371,18 @@ def near_limits(providers: dict, key_used: str, marks: dict, delivered: dict,
                 handle_channel(builtin_ckey, None, None, resets_at, obs_ts)
             if weekly:
                 check_final_day(name, key, wkey, used, resets_at, mark, obs_ts)
-    # Also evaluate final-day transitions for tracked weekly windows omitted from the latest row.
+    # Also evaluate wall-clock expiry and final-day transitions for tracked weekly windows omitted from the latest row.
     for wkey, prev_win in sorted(windows_state.items()):
         if wkey in seen_wkeys or "." not in wkey or not isinstance(prev_win, dict):
             continue
         name, key = wkey.split(".", 1)
         if is_weekly_window(key) and finite_num(prev_win.get("used")):
-            check_final_day(name, key, wkey, prev_win["used"], prev_win.get("resets_at"), marks.get(wkey), prev_win.get("observed_at"))
+            prev_resets = prev_win.get("resets_at")
+            prev_resets_ts = parse_iso(prev_resets) if isinstance(prev_resets, str) and prev_resets else None
+            if prev_resets_ts is not None and now_ts >= prev_resets_ts:
+                handle_reset_flag(name, key, wkey, prev_resets, prev_win, prev_win.get("observed_at"))
+            else:
+                check_final_day(name, key, wkey, prev_win["used"], prev_resets, marks.get(wkey), prev_win.get("observed_at"))
     return out
 
 
@@ -403,7 +418,7 @@ def usage(run_dir: str, live: bool, marks: dict, delivered: dict, observed: dict
                     for wk in wins:
                         obs_by_window[f"{pname}.{wk}"] = win_obs
             line = windows_line(providers, "used_percent")
-            limits = near_limits(providers, "used_percent", marks, delivered, observed, windows_state, obs_by_window, "live", gen_obs)
+            limits = near_limits(providers, "used_percent", marks, delivered, observed, windows_state, obs_by_window, "live")
             if not line:
                 limits.append("usage: the live reading had no windows: read provider-usage yourself")
             elif fable and "weekly_fable" not in ((providers.get("claude") or {}).get("windows") or {}):
@@ -421,7 +436,6 @@ def usage(run_dir: str, live: bool, marks: dict, delivered: dict, observed: dict
     latest_meta: dict = {}
     latest_wins: dict = {}    # pname -> {wkey: (p_obs, row_ts, wdict)}
     when = ""
-    latest_row_ts = None
     for row in rows:
         try:
             record = json.loads(row)
@@ -429,8 +443,6 @@ def usage(run_dir: str, live: bool, marks: dict, delivered: dict, observed: dict
             continue
         if isinstance(record, dict) and isinstance(record.get("providers"), dict):
             row_ts = parse_iso(record.get("t"))
-            if finite_num(row_ts) and (not finite_num(latest_row_ts) or row_ts > latest_row_ts):
-                latest_row_ts = row_ts
             for pname, pval in record["providers"].items():
                 if not isinstance(pval, dict):
                     continue
@@ -451,11 +463,21 @@ def usage(run_dir: str, live: bool, marks: dict, delivered: dict, observed: dict
                             pw[wk] = (p_obs, row_ts, dict(wv))
                         else:
                             prev_obs, prev_rts, prev_w = prev
-                            if (not finite_num(prev_obs)) or (finite_num(p_obs) and p_obs >= prev_obs):
+                            prev_expired = bool(prev_w.get("reset") or prev_w.get("reset_since_observed"))
+                            cur_expired = bool(wv.get("reset") or wv.get("reset_since_observed"))
+                            weekly_wk = is_weekly_window(wk)
+                            if prev_expired and not cur_expired:
+                                t_prev_r = parse_iso(prev_w.get("resets_at"))
+                                t_cur_r = parse_iso(wv.get("resets_at"))
+                                tol = WEEKLY_RESET_TOLERANCE_S if weekly_wk else RESET_TOLERANCE_S
+                                newer_window = (t_prev_r is not None and t_cur_r is not None and t_cur_r > t_prev_r + tol)
+                                if newer_window or (not finite_num(prev_obs)) or (finite_num(p_obs) and p_obs >= prev_obs):
+                                    pw[wk] = (p_obs, row_ts, dict(wv))
+                            elif (not finite_num(prev_obs)) or (finite_num(p_obs) and p_obs >= prev_obs):
                                 pw[wk] = (p_obs, row_ts, dict(wv))
-                            elif (wv.get("reset") or wv.get("reset_since_observed")) and (
+                            elif cur_expired and (
                                     not finite_num(prev_rts) or (finite_num(row_ts) and row_ts >= prev_rts)):
-                                if same_reset_window(prev_w.get("resets_at"), wv.get("resets_at")):
+                                if same_reset_window(prev_w.get("resets_at"), wv.get("resets_at"), weekly=weekly_wk):
                                     merged_w = dict(prev_w)
                                     merged_w["reset"] = True
                                     pw[wk] = (prev_obs, row_ts, merged_w)
@@ -471,7 +493,7 @@ def usage(run_dir: str, live: bool, marks: dict, delivered: dict, observed: dict
                 obs_by_window[f"{pname}.{wk}"] = w_obs
         latest[pname] = entry
     line = windows_line(latest, "used")
-    return ((f"sampled {when}: " + line) if line else "usage: no sampler readings"), near_limits(latest, "used", marks, delivered, observed, windows_state, obs_by_window, "sampled", latest_row_ts)
+    return ((f"sampled {when}: " + line) if line else "usage: no sampler readings"), near_limits(latest, "used", marks, delivered, observed, windows_state, obs_by_window, "sampled")
 
 
 def t3_pending(watch: dict, running: list, here: str) -> tuple[list, list]:
