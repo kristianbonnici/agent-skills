@@ -1,5 +1,9 @@
 # reviewer-benchmark changelog
 
+## 1.6.1 (2026-12-05)
+
+- **Inherit model family and group reasoning levels together in `scripts/heatmap`, and add `sol-high` to `MODEL_META` across both chart scripts** (owner, 2026-12-05): `scripts/heatmap`'s `meta_for()` previously placed any `--label` model ID outside `MODEL_META` into `Other` instead of matching its base name via `FAMILY_BY_BASE`, putting `GPT-6.2 Sol (high)` at the bottom of the Set 1.9 heatmap with cross-family dashed boxes against `GPT-6.2 Sol (medium)` and `GPT-6.1 Terra`. `scripts/heatmap` now shares `split_variant`/`FAMILY_BY_BASE` family inheritance with `scripts/recall-chart`, sorts same-base reasoning variants adjacent inside their family frame, and both `scripts/heatmap` and `scripts/recall-chart` include `sol-high` in `MODEL_META` (`sol-medium` labeled `GPT-6.2 Sol (medium)` on the heatmap). Rebuilt both Set 1.9 charts (`docs/skills/reviewer-benchmark/recall-chart.png`, `correlation-heatmap.png`) and added regression tests in `tests/reviewer-benchmark-test`.
+
 ## 1.6.0 (2026-11-30)
 
 - **`scripts/recall-chart` builds the docs recall & blocker catch-rate chart via `excalidraw-drawing`** (`docs/skills/reviewer-benchmark/recall-chart.png`; owner, 2026-11-30): reads one `bench totals --json` result, plots known-defect recall % and blocker catch rate % alongside false share and review time for every complete model, groups reasoning-level variants of the same base model under family-colored left brackets (including custom `--label` values carrying a trailing `(variant)`), marks active `review-gate` reviewers with a `gate` badge, refuses incomplete models and unknown model IDs without `--label`, and logs omitted incomplete models to stderr.
