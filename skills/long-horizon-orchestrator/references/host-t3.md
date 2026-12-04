@@ -144,7 +144,7 @@ schedule_task({
 })
 ```
 
-Record its ID in the ledger, disable it during an owner-requested pause (`enabled: false`), and delete it with `delete_scheduled_task` at the finish.
+Record its ID in the ledger, disable it during an owner-requested pause (`enabled: false`), and delete it with `delete_scheduled_task` at the finish. On resume after a pause (or if a turn fails before chaining the next opening), calculate and schedule the next future opening rather than re-enabling a `once` wake whose `runAt` already passed.
 
 ## When a task's run fails or is cancelled
 
