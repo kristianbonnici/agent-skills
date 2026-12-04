@@ -76,17 +76,24 @@ assert lines[5] == "" and lines[6].startswith("*Record: ") and lines[6].endswith
 assert lines[4] == "| Codex GPT-6.1 Terra, high | 1 | – | – | – | – | – | – |", lines[4]
 
 # Backwards compatibility: an 8.14.0 record omitting provider_instance, excluded_instances, minutes and
-# round_minutes validates cleanly with and without --forbid-instance, and prints no Duration line.
+# round_minutes validates cleanly with and without --forbid-instance (and even with excluded_instances
+# present, proving the missing-instance requirement gates on >= 8.15.0), and prints no Duration line.
 legacy = copy.deepcopy(example)
 legacy["gate"] = "8.14.0"
 legacy.pop("round_minutes", None)
 for rev in legacy["reviewers"]:
     rev.pop("provider_instance", None)
     rev.pop("minutes", None)
+for skip in legacy["skipped"]:
+    skip.pop("provider_instance", None)
+    skip.pop("minutes", None)
 legacy_dir = save(os.path.join(work, "legacy-814"), legacy)
 for args in (("table", legacy_dir), ("table", "--forbid-instance", "claudeAgent_api", legacy_dir)):
     done = run(*args)
     assert done.returncode == 0 and "*Duration:" not in done.stdout, (args, done.stdout, done.stderr)
+legacy_excl = copy.deepcopy(legacy)
+legacy_excl["excluded_instances"] = ["claudeAgent_api"]
+assert run("table", save(os.path.join(work, "legacy-814-excl"), legacy_excl)).returncode == 0
 
 # A look outside the rounds is named in the Rounds cell and doesn't count as a round; a finding that
 # comes back "not fixed" counts once for its reviewer.
@@ -386,17 +393,57 @@ for args in (("table", excl_ok_dir),
     done = run(*args)
     assert done.returncode == 0, (args, done.stderr)
 
-# On gate >= 8.15.0, omitting provider_instance on a reviewer when exclusions are enforced fails validation
-# (while older < 8.15.0 records and 8.15.0+ records with no exclusions still pass).
+# On gate >= 8.15.0 (including short forms like "v8.15"), omitting provider_instance on a reviewer or on
+# a launched skipped attempt (with minutes or launched=True) fails when exclusions are enforced, while
+# pre-launch skips and non-T3 8.15.0 records without exclusions still pass.
 missing_inst_815 = copy.deepcopy(example)
 missing_inst_815["reviewers"][1].pop("provider_instance")
 missing_inst_dir = save(os.path.join(work, "bad", "missing-inst-815"), missing_inst_815)
 assert run("table", missing_inst_dir).returncode == 0
 done = run("table", "--forbid-instance", "claudeAgent_api", missing_inst_dir)
 assert done.returncode == 64 and '"provider_instance" is missing, though excluded instances are enforced' in done.stderr, done.stderr
+missing_inst_short = copy.deepcopy(missing_inst_815)
+missing_inst_short["gate"] = "v8.15"
+done_short = run("table", "--forbid-instance", "claudeAgent_api", save(os.path.join(work, "bad", "missing-inst-v815"), missing_inst_short))
+assert done_short.returncode == 64 and '"provider_instance" is missing, though excluded instances are enforced' in done_short.stderr, done_short.stderr
 fails("missing-inst-excluded-record",
       lambda r: (r.update(excluded_instances=["claudeAgent_api"]), r["reviewers"][1].pop("provider_instance")),
       'reviewer "Claude Sonnet 5.5, high": "provider_instance" is missing, though excluded instances are enforced')
+fails("missing-inst-launched-skip-minutes",
+      lambda r: (r.update(excluded_instances=["claudeAgent_api"]),
+                 r["skipped"][0].pop("provider_instance", None),
+                 r["skipped"][0].update(minutes=10)),
+      'skipped "Claude Opus 5.5": "provider_instance" is missing on a launched skipped attempt, though excluded instances are enforced')
+fails("missing-inst-launched-skip-flag",
+      lambda r: (r.update(excluded_instances=["claudeAgent_api"]),
+                 r["skipped"][0].pop("provider_instance", None),
+                 r["skipped"][0].pop("minutes", None),
+                 r["skipped"][0].update(launched=True)),
+      'skipped "Claude Opus 5.5": "provider_instance" is missing on a launched skipped attempt')
+fails("contradictory-unlaunched-skip",
+      lambda r: r["skipped"][0].update(launched=False),
+      'skipped "Claude Opus 5.5": unlaunched skipped entry shouldn\'t carry "provider_instance" or "minutes"')
+fails("bad-launched-type", lambda r: r["skipped"][0].update(launched="yes"), 'skipped "Claude Opus 5.5": "launched" isn\'t a boolean')
+# A pre-launch skip (no minutes, no provider_instance) passes even with exclusions enforced.
+prelaunch_ok = copy.deepcopy(example)
+prelaunch_ok["excluded_instances"] = ["claudeAgent_api"]
+prelaunch_ok["skipped"] = [{"name": "Kimi K3.1 Pro (Go)", "launched": False, "why": "demoted after 2 stalls"}]
+assert run("table", save(os.path.join(work, "prelaunch-skip-ok"), prelaunch_ok)).returncode == 0
+
+# Cancelled excluded-launch recovery via incidents[]: preserves audit trail and validates cleanly.
+inc_ok = copy.deepcopy(example)
+inc_ok["excluded_instances"] = ["claudeAgent_api"]
+inc_ok["incidents"] = [{"name": "Claude Opus 5.5", "provider_instance": "claudeAgent_api", "minutes": 0.2,
+                        "why": "host reported excluded instance; cancelled and relaunched on claudeAgent"}]
+inc_done = run("table", "--forbid-instance", "claudeAgent_api", save(os.path.join(work, "incident-ok"), inc_ok))
+assert inc_done.returncode == 0, inc_done.stderr
+assert "*Incident: Claude Opus 5.5 (claudeAgent_api): host reported excluded instance; cancelled and relaunched on claudeAgent.*" in inc_done.stdout, inc_done.stdout
+assert isinstance(module.gate_from_record(os.path.join(work, "incident-ok")), dict)
+fails("bad-incidents-shape", lambda r: r.update(incidents=[{"name": "Claude Opus 5.5", "why": "missing instance"}]),
+      '"incidents" isn\'t a list of {"name", "provider_instance", "why"}')
+fails("bad-incidents-minutes",
+      lambda r: r.update(incidents=[{"name": "Claude Opus 5.5", "provider_instance": "claudeAgent_api", "why": "x", "minutes": -1}]),
+      'incident "Claude Opus 5.5": "minutes" isn\'t a number of minutes')
 
 # A reviewer or launched skipped attempt using an excluded instance fails validation (including whitespace-padded values and reply-only entries).
 fails("excluded-in-record",
