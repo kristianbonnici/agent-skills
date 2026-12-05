@@ -149,6 +149,17 @@ QUOTE_WORDS = 10      # words in a row of the key's wording that a report repeat
 GIT_ENV = {"GIT_AUTHOR_NAME": "bench", "GIT_AUTHOR_EMAIL": "bench@example.invalid", "GIT_COMMITTER_NAME": "bench",
            "GIT_COMMITTER_EMAIL": "bench@example.invalid", "GIT_AUTHOR_DATE": "2026-01-01T12:00:00",
            "GIT_COMMITTER_DATE": "2026-01-01T12:00:00", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+# What `git rev-parse --local-env-vars` names: set by a shell or hook bench runs from, they would point git at
+# another repository than the one -C gives, or change its configuration.
+GIT_REPO_VARS = ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+                 "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
+                 "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE",
+                 "GIT_COMMON_DIR")
+
+
+def git_env():
+    """The environment bench runs git in: its own, less what would send git to another repository, plus GIT_ENV."""
+    return dict({k: v for k, v in os.environ.items() if k not in GIT_REPO_VARS}, **GIT_ENV)
 
 
 class Refused(Exception):
@@ -299,7 +310,7 @@ def state_of(meta, key):
 
 
 def git(folder, *args):
-    done = subprocess.run(["git", "-C", folder, *args], capture_output=True, text=True, env=dict(os.environ, **GIT_ENV))
+    done = subprocess.run(["git", "-C", folder, *args], capture_output=True, text=True, env=git_env())
     if done.returncode:
         raise Refused(f"git {' '.join(args[:2])} in {folder}: {done.stderr.strip()[:200]}")
     return done.stdout.strip()
@@ -480,32 +491,37 @@ def toml_string(text):
 
 def checkouts(repo):
     """Every checkout of the change's repository, as git lists them (the main one and each linked worktree,
-    any of which may hold the commits after the change), and its shared git folder; None when git can't say
-    for sure. Paths are read as bytes, NUL between them (git 2.36 or later): decoding text would turn a carriage
+    any of which may hold the commits after the change), and its shared git folder; or None and why, when git
+    can't say for sure. Paths are read as bytes, NUL between them (git 2.36 or later): decoding text would turn a carriage
     return in one into a newline, and a list a line a path would split a path with a newline in it. git lists
     the checkouts it can read the registration of and still succeeds, so a registration it can't read, or
     one it left out, is also not knowing."""
     def ask(*args):
-        done = subprocess.run(["git", "-C", repo, *args], capture_output=True, env=dict(os.environ, **GIT_ENV))
+        done = subprocess.run(["git", "-C", repo, *args], capture_output=True, env=git_env())
         return done.stdout if done.returncode == 0 else None
-    listed = ask("worktree", "list", "--porcelain", "-z")
     common = ask("rev-parse", "--path-format=absolute", "--git-common-dir")
-    if listed is None or common is None or not common.endswith(b"\n"):
-        return None
+    if common is None or not common.endswith(b"\n"):
+        return None, "git can't read the change's repository: restore the repository the key names"
     common = os.fsdecode(common[:-1])           # git's one line end: a newline the folder's name ends in stays
     if not os.path.isabs(common) or not os.path.isdir(common):
-        return None
+        return None, "git names no shared git folder for the change's repository: restore the repository the key names"
+    listed = ask("worktree", "list", "--porcelain", "-z")
+    if listed is None:
+        return None, "git can't list the repository's worktrees with NUL between them: a git 2.36 or later is needed"
     found = [os.fsdecode(f[len(b"worktree "):]) for f in listed.split(b"\0") if f.startswith(b"worktree ")]
     registry = os.path.join(common, "worktrees")
     if os.path.lexists(registry):
         try:
             registered = [os.path.join(registry, n) for n in os.listdir(registry)]
         except OSError:
-            return None
+            return None, f"the repository's worktree registrations ({registry}) can't be read: fix their permissions"
         registered = [r for r in registered if os.path.isdir(r)]
-        if any(not os.access(r, os.R_OK | os.X_OK) for r in registered) or len(found) < 1 + len(registered):
-            return None
-    return {p for p in (*found, common) if os.path.isabs(p)}
+        if any(not os.access(r, os.R_OK | os.X_OK) for r in registered):
+            return None, f"a worktree registration in {registry} can't be read: fix its permissions"
+        if len(found) < 1 + len(registered):
+            return None, (f"git left out a worktree registered in {registry} (one being added, or broken): "
+                          "run it again, or `git worktree prune` there")
+    return {p for p in (*found, common) if os.path.isabs(p)}, None
 
 
 def sandbox_denied(data, key, work, scoring):
@@ -514,10 +530,10 @@ def sandbox_denied(data, key, work, scoring):
     host may have changed it from), the other copies and the scoring folder (other models' reports and
     scores), wherever they are."""
     places = set(hidden_places(data, key))
-    found = checkouts(key["repo"])
+    found, why = checkouts(key["repo"])
     if found is None:       # its other checkouts, which may hold the fix, can't be refused
-        raise Refused(f"{key['id']}: git can't list the checkouts of the change's repository, which a review tool's "
-                      "sandbox must refuse: restore the repository the key names, or run this model on the other changes by name")
+        raise Refused(f"{key['id']}: a review tool's sandbox must refuse every checkout of the change's repository, "
+                      f"and they can't be listed: {why}; or run this model on the other changes by name")
     for place in found:
         places.update((os.path.abspath(place), os.path.realpath(place)))
     homes = (os.path.expanduser("~"), pwd.getpwuid(os.getuid()).pw_dir)
@@ -601,7 +617,6 @@ def run(data, copies, scoring, name, given):
         if note.get("of") != copy_of(key):
             raise Refused(f"{change}: its copy is of other commits than its key's: run setup")
         denied = sandbox_denied(data, key, work, scoring) if spec["kind"] in HARNESSES else []   # may refuse
-        drop_score(data, change, name)          # a score of an earlier review isn't this review's
         report, last = os.path.join(folder, change + ".md"), os.path.join(logs, change + ".last")
         text = brief(key, work, note, spec)
         argv, by_stdin, more_env = command(spec, text, work, last, note, denied)
@@ -641,6 +656,7 @@ def run(data, copies, scoring, name, given):
         except KeyboardInterrupt:
             print(f"bench: stopped during {name}'s review of {change}; nothing of it is kept", file=sys.stderr)
             return 130
+        drop_score(data, change, name)          # a score of an earlier review isn't this review's (kept until one ran)
         if spec["kind"] in ("codex", "codex-review"):
             # Codex prints its whole session; its last message alone is the report, and without one there is none.
             if os.path.exists(last):
@@ -675,7 +691,7 @@ def words_in_a_row(text):
 def quiet_git(repo, *args, given=None):
     """git's output in the change's repository, or None where it fails (the repository gone, a commit not there)."""
     done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, errors="replace", input=given,
-                          env=dict(os.environ, **GIT_ENV))
+                          env=git_env())
     return done.stdout if done.returncode == 0 else None
 
 
@@ -725,7 +741,7 @@ def answer_signs(key, text):
         if any(quiet_git(repo, "grep", "-q", "-i", "-F", "-e", name, tree) is not None for tree in (key["head"], key["base"])):
             continue            # the change's own files name it, so the copy shows it
         ancestor = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", commit, key["head"]],
-                                  capture_output=True, env=dict(os.environ, **GIT_ENV)).returncode
+                                  capture_output=True, env=git_env()).returncode
         after = ancestor == 1
         signs.append(f"it names {name}, a commit of the change's repository{' made after the change' if after else ''}, "
                      "which its copy doesn't show")
