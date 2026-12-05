@@ -34,9 +34,10 @@ folder, with the review gate's brief. A model with "paid" gets no time line in i
 environment names neither the data folder nor the change's repository, and claude, opencode and agy are
 limited to reading the copy; codex and a command can still read the rest of the computer. claude-review and
 codex-review run a host's own review tool as it ships (Claude Code's /code-review at the model's "effort",
-codex exec review --commit), with no brief of ours: claude-review's shell runs in Claude Code's sandbox, which
-reads only the copy, writes nothing and reaches no network; codex-review's read-only sandbox reads the whole
-disk. The report is
+codex exec review --commit), with no brief of ours. Each runs in its host's sandbox, which refuses to read the
+home folder, the data folder, the change's repository, the other copies and the scoring folder (the copy
+readable again), writes nothing and reaches no network; either may run the copy's code under it, and Codex
+runs without the owner's configuration and memories. The report is
 saved as it came, with how long it took, how it ended and an id of its own. A review that passes its
 minutes is stopped and recorded as timed out, and the run goes on. One whose tool ends in an error (a limit,
 a login) is recorded as failed, whatever it printed, and run again by the next run. So is a review of other
@@ -52,7 +53,8 @@ scored nor counted. One whose change's repository can't be read is left unchecke
 one gets "answer_check": "clean"; a void the owner overrules is kept by
 replacing "void" with "answer_check". Then it copies the reports that have no score yet to
 blind/<change>/<letter>.md, in an order of its own for each change, and writes blind/<change>/scores.json
-for the scorer to fill. A review that timed out, failed, was voided or left under 400 bytes gets no file,
+for the scorer to fill. A review that timed out, failed, was voided or left under 400 bytes (a review tool's,
+nothing at all) gets no file,
 and neither does one whose score is saved. The letters'
 meaning is kept in blind/map.json, which scorers aren't given. It refuses while the scores of an earlier
 blind aren't saved; --discard throws them away.
@@ -86,6 +88,7 @@ import hashlib
 import json
 import math
 import os
+import pwd
 import random
 import re
 import shutil
@@ -288,7 +291,8 @@ def state_of(meta, key):
         return "failed"
     if meta.get("void"):
         return "void"
-    return "none" if meta.get("timed_out") or meta.get("bytes", 0) < 400 else "report"
+    # A brief of ours asks for a report at some length; a review tool's own may be one finding, or "no issues".
+    return "none" if meta.get("timed_out") or meta.get("bytes", 0) < (1 if meta.get("harness") else 400) else "report"
 
 
 # setup
@@ -385,32 +389,45 @@ def brief(key, work, note, spec):
         + (timed + "\n" if timed else "") + "\n" + ISSUE)
 
 
-def command(spec, text, work, last, note, hidden):
+def command(spec, text, work, last, note, denied):
     """The command for a review, whether the brief goes in on its standard input, and what it adds to the
-    reviewer's environment. hidden: the places a reviewer must not read (hidden_places)."""
+    reviewer's environment. denied: the folders a review tool's sandbox refuses to read (sandbox_denied)."""
     kind, model = spec["kind"], spec.get("model", "")
     if kind == "claude-review":
         # /code-review reads the diff with one compound shell command (cd, $(...), ;, redirections) that no
         # allow rule matches, and gives up when it is refused. So its shell runs in Claude Code's sandbox
-        # instead, where every command is allowed without asking: it reads only the copy (the home folder,
-        # the data folder, the state repository and the change's repository are refused), writes nothing to
-        # the copy, and reaches no network. A command the sandbox can't run isn't run unsandboxed, and where
-        # there is no sandbox dontAsk refuses the shell outright. The file tools stay in the copy by
+        # instead, where every command is allowed without asking, the copy's code included: it reads none of
+        # the denied folders but the copy, writes nothing to the copy, and reaches no network. A command the
+        # sandbox can't run isn't run unsandboxed, and a sandbox that can't start ends the session
+        # (failIfUnavailable) rather than running the shell unconfined. The file tools stay in the copy by
         # restricted mode; Agent lets its higher levels start their subagents, which run under the same rules.
         copy = sorted({os.path.abspath(work), os.path.realpath(work)})
-        settings = {"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
-                                "filesystem": {"denyRead": [os.path.expanduser("~"), *hidden], "allowRead": copy,
-                                               "denyWrite": copy},
+        settings = {"sandbox": {"enabled": True, "failIfUnavailable": True, "autoAllowBashIfSandboxed": True,
+                                "allowUnsandboxedCommands": False,
+                                "filesystem": {"denyRead": denied, "allowRead": copy, "denyWrite": copy},
                                 "network": {"allowedDomains": []}}}
+        # From a file in the logs, a folder the sandbox refuses: on the command line, the denied paths would name
+        # the keys' folder to a reviewer that lists its processes.
+        settings_file = os.path.splitext(last)[0] + ".settings.json"
+        write(settings_file, settings)
         return ["claude", "-p", "--safe-mode", "--restricted", "--tools", "Read,Grep,Glob,Bash,Agent", "--model", model,
                 "--effort", spec.get("effort", "high"), "--permission-mode", "dontAsk", "--permission-prompts", "none",
-                "--setting-sources", "", "--settings", json.dumps(settings), "--allowedTools", "Read,Grep,Glob,Agent"], True, {
+                "--setting-sources", "", "--settings", settings_file, "--allowedTools", "Read,Grep,Glob,Agent"], True, {
                     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}    # git needs no file the sandbox refuses
     if kind == "codex-review":
-        # Its read-only sandbox reads the whole disk and may run the copy's code (nothing written, no network).
-        return ["codex", "exec", "review", "--commit", note["head"], "--ephemeral", "-m", model, "-c",
-                f'model_reasoning_effort="{spec.get("effort", "high")}"', "-c", 'sandbox_mode="read-only"',
-                "--output-last-message", last], False, {}
+        # Codex's own review, without the owner's configuration: it would load their memories (summaries of
+        # past sessions, the first reviews of these changes among them), MCP servers, rules and review_model,
+        # which runs the review on another model than -m. A permission profile of its own reads as the
+        # read-only sandbox does, less the denied folders (the copy readable again), and writes nothing; the
+        # copy's code may run under it. A path goes in a TOML inline table: -c keeps a dotted key's quotes.
+        effort = spec.get("effort", "high")
+        paths = {**{place: "deny" for place in denied}, **{place: "read" for place in {os.path.abspath(work), os.path.realpath(work)}}}
+        table = "{" + ", ".join(f"{json.dumps(place)} = {json.dumps(rule)}" for place, rule in paths.items()) + "}"
+        return ["codex", "exec", "review", "--commit", note["head"], "--ephemeral", "--ignore-user-config", "--ignore-rules",
+                "--disable", "memories", "--disable", "chronicle", "-m", model, "-c", f"review_model={json.dumps(model)}",
+                "-c", f'model_reasoning_effort="{effort}"', "-c", 'default_permissions="bench"',
+                "-c", 'permissions.bench.extends=":read-only"', "-c", f"permissions.bench.filesystem={table}",
+                "--output-last-message", last], False, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     if kind == "opencode":
         # Its own server (--standalone): the background one wouldn't read the permissions given here.
         return (["opencode", "run", "--standalone", "--agent", "plan", "-m", model, text], False,
@@ -448,6 +465,21 @@ def hidden_places(data, key):
     change's repository (the commits after the change), each as given and as it resolves."""
     places = (data, os.path.dirname(data), key["repo"])
     return sorted(p for p in {*map(os.path.abspath, places), *map(os.path.realpath, places)} if p != os.sep)
+
+
+def sandbox_denied(data, key, work, scoring):
+    """The folders a review tool's sandbox refuses to read, the copy apart: the hidden places, the change's
+    repository's shared git folder (a worktree's history lives there), the home folder (by $HOME and by the
+    account, which a host may have changed it from), the other copies and the scoring folder (other models'
+    reports and scores), wherever they are."""
+    places = set(hidden_places(data, key))
+    common = quiet_git(key["repo"], "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common and common.strip():
+        places.add(common.strip())
+    homes = (os.path.expanduser("~"), pwd.getpwuid(os.getuid()).pw_dir)
+    for place in (*homes, os.path.dirname(work), scoring):
+        places.update((os.path.abspath(place), os.path.realpath(place)))
+    return sorted(p for p in places if p and p != os.sep)
 
 
 def reviewer_env(data, key, work):
@@ -525,7 +557,8 @@ def run(data, copies, scoring, name, given):
         drop_score(data, change, name)          # a score of an earlier review isn't this review's
         report, last = os.path.join(folder, change + ".md"), os.path.join(logs, change + ".last")
         text = brief(key, work, note, spec)
-        argv, by_stdin, more_env = command(spec, text, work, last, note, hidden_places(data, key))
+        denied = sandbox_denied(data, key, work, scoring) if spec["kind"] in HARNESSES else []
+        argv, by_stdin, more_env = command(spec, text, work, last, note, denied)
         run_env = dict(reviewer_env(data, key, work), **more_env)
         sent = os.path.join(logs, change + ".brief")
         with open(sent, "w", encoding="utf-8") as handle:
@@ -575,6 +608,8 @@ def run(data, copies, scoring, name, given):
                   "id": uuid.uuid4().hex}
         if spec["kind"] in ("claude", "codex", *HARNESSES):
             result["effort"] = spec.get("effort", "high")   # the level the report was made at
+        if spec["kind"] in HARNESSES:
+            result["harness"] = spec["kind"]    # a tool as it ships: a short report of one finding is still one
         if code != 0 and not timed_out:
             result["failed"] = True             # the tool ended in an error: what it printed is no report
         write(meta, result)
