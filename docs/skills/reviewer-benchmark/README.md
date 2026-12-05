@@ -25,6 +25,10 @@ flowchart TD
   totals --> report(["Report to the owner:<br/>the tables, their limits,<br/>and the defects still in their code"])
 ```
 
+## Hosts' own review tools
+
+Besides models under the gate's brief, `bench` can run a host's own review tool as it ships: Claude Code's `/code-review` (kind `claude-review`, at `low` to `max`; never `ultra`, which only the owner starts) and Codex's `codex exec review` (kind `codex-review`). They get no brief of ours and report with their own tags, which the scorers read as the gate's ([scoring.md](../../../skills/reviewer-benchmark/references/scoring.md)). Their rows measure the tool with its model, so they are read beside the same model under the gate's brief: the difference is the tool's recipe. `/code-review` reads the diff with one compound shell command that no allow rule matches, so its shell runs in Claude Code's sandbox, which reads only the copy, writes nothing and reaches no network.
+
 ## What the table says
 
 | Column | What it counts |

@@ -32,7 +32,11 @@ nothing in the copy names the key's repository or its commits. It only reads the
 run: has one model review each change it has no review of, one at a time, read-only, from the copy's
 folder, with the review gate's brief. A model with "paid" gets no time line in its brief. The reviewer's
 environment names neither the data folder nor the change's repository, and claude, opencode and agy are
-limited to reading the copy; codex and a command can still read the rest of the computer. The report is
+limited to reading the copy; codex and a command can still read the rest of the computer. claude-review and
+codex-review run a host's own review tool as it ships (Claude Code's /code-review at the model's "effort",
+codex exec review --commit), with no brief of ours: claude-review's shell runs in Claude Code's sandbox, which
+reads only the copy, writes nothing and reaches no network; codex-review's read-only sandbox reads the whole
+disk. The report is
 saved as it came, with how long it took, how it ended and an id of its own. A review that passes its
 minutes is stopped and recorded as timed out, and the run goes on. One whose tool ends in an error (a limit,
 a login) is recorded as failed, whatever it printed, and run again by the next run. So is a review of other
@@ -110,7 +114,11 @@ OPENCODE_PERMISSION = {"external_directory": "deny", "shell": {
     "* /*": "deny", "* ~*": "deny", "* ..*": "deny", "*../*": "deny", "*=/*": "deny", "*<*": "deny", "*>*": "deny",
     '*"*': "deny", "*'*": "deny", "*$*": "deny", "*`*": "deny", "*\\*": "deny", "*{*": "deny", "*}*": "deny",
     "*\t*": "deny", "*\n*": "deny", "*;*": "deny", "*|*": "deny", "*&*": "deny"}}
-KINDS = ("opencode", "claude", "codex", "agy", "command")
+KINDS = ("opencode", "claude", "codex", "agy", "command", "claude-review", "codex-review")
+# A host's own review tool, run as it ships: no brief of ours, its own recipe and tags. claude-review is Claude
+# Code's /code-review at the model's "effort" (also its review level); codex-review is codex exec review.
+HARNESSES = ("claude-review", "codex-review")
+REVIEW_LEVELS = ("low", "medium", "high", "xhigh", "max")      # /code-review's levels; ultra is in the cloud
 MODELS = {
     "deepseek-max": {"kind": "opencode", "model": "opencode-go/deepseek-v4.1-flash#max"},
     "deepseek": {"kind": "opencode", "model": "opencode-go/deepseek-v4.1-flash#high"},
@@ -256,8 +264,10 @@ def models(data):
         effort = spec.get("effort", "high")
         if not (isinstance(effort, str) and effort.isalpha() and effort.islower()):
             raise Refused(f'model {name}: "effort" is a reasoning level in lowercase letters, as "medium"')
-        if "effort" in spec and spec["kind"] not in ("claude", "codex"):
-            raise Refused(f'model {name}: "effort" is for claude and codex, not {spec["kind"]} (OpenCode names its level in "model")')
+        if "effort" in spec and spec["kind"] not in ("claude", "codex", *HARNESSES):
+            raise Refused(f'model {name}: "effort" is for claude, codex and the review tools, not {spec["kind"]} (OpenCode names its level in "model")')
+        if spec["kind"] == "claude-review" and effort not in REVIEW_LEVELS:
+            raise Refused(f'model {name}: "effort" for claude-review is a /code-review level: {", ".join(REVIEW_LEVELS)}')
     return known
 
 
@@ -339,6 +349,11 @@ def setup(data, copies, given):
 
 def brief(key, work, note, spec):
     kind, minutes = spec["kind"], spec.get("minutes", 15)
+    if kind == "claude-review":
+        # The tool as it ships: its own command, on the copy's change (its last commit), and nothing of ours.
+        return f"/code-review {spec.get('effort', 'high')} HEAD~1"
+    if kind == "codex-review":
+        return ""                               # codex exec review --commit, with no instructions of ours
     # The tools' allow rules match the start of a command, and refuse "git -C <path> diff"; agy has no git diff.
     here = "run from that folder, where your shell starts (no cd, no -C)"
     diff = (f"git show {note['head']}, {here} (the change is its last commit; git diff is refused)" if kind in ("agy", "opencode")
@@ -370,10 +385,32 @@ def brief(key, work, note, spec):
         + (timed + "\n" if timed else "") + "\n" + ISSUE)
 
 
-def command(spec, text, work, last):
+def command(spec, text, work, last, note, hidden):
     """The command for a review, whether the brief goes in on its standard input, and what it adds to the
-    reviewer's environment."""
+    reviewer's environment. hidden: the places a reviewer must not read (hidden_places)."""
     kind, model = spec["kind"], spec.get("model", "")
+    if kind == "claude-review":
+        # /code-review reads the diff with one compound shell command (cd, $(...), ;, redirections) that no
+        # allow rule matches, and gives up when it is refused. So its shell runs in Claude Code's sandbox
+        # instead, where every command is allowed without asking: it reads only the copy (the home folder,
+        # the data folder, the state repository and the change's repository are refused), writes nothing to
+        # the copy, and reaches no network. A command the sandbox can't run isn't run unsandboxed, and where
+        # there is no sandbox dontAsk refuses the shell outright. The file tools stay in the copy by
+        # restricted mode; Agent lets its higher levels start their subagents, which run under the same rules.
+        copy = sorted({os.path.abspath(work), os.path.realpath(work)})
+        settings = {"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
+                                "filesystem": {"denyRead": [os.path.expanduser("~"), *hidden], "allowRead": copy,
+                                               "denyWrite": copy},
+                                "network": {"allowedDomains": []}}}
+        return ["claude", "-p", "--safe-mode", "--restricted", "--tools", "Read,Grep,Glob,Bash,Agent", "--model", model,
+                "--effort", spec.get("effort", "high"), "--permission-mode", "dontAsk", "--permission-prompts", "none",
+                "--setting-sources", "", "--settings", json.dumps(settings), "--allowedTools", "Read,Grep,Glob,Agent"], True, {
+                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}    # git needs no file the sandbox refuses
+    if kind == "codex-review":
+        # Its read-only sandbox reads the whole disk and may run the copy's code (nothing written, no network).
+        return ["codex", "exec", "review", "--commit", note["head"], "--ephemeral", "-m", model, "-c",
+                f'model_reasoning_effort="{spec.get("effort", "high")}"', "-c", 'sandbox_mode="read-only"',
+                "--output-last-message", last], False, {}
     if kind == "opencode":
         # Its own server (--standalone): the background one wouldn't read the permissions given here.
         return (["opencode", "run", "--standalone", "--agent", "plan", "-m", model, text], False,
@@ -406,11 +443,16 @@ def command(spec, text, work, last):
             {})
 
 
-def reviewer_env(data, key, work):
-    """The environment a reviewer starts with: bench's own, less anything that names the data folder (the
-    keys), the state repository it is in, or the change's repository (the commits after the change)."""
+def hidden_places(data, key):
+    """What a reviewer must not reach: the data folder (the keys), the state repository it is in, and the
+    change's repository (the commits after the change), each as given and as it resolves."""
     places = (data, os.path.dirname(data), key["repo"])
-    hidden = [p for p in {*map(os.path.abspath, places), *map(os.path.realpath, places)} if p != os.sep]
+    return sorted(p for p in {*map(os.path.abspath, places), *map(os.path.realpath, places)} if p != os.sep)
+
+
+def reviewer_env(data, key, work):
+    """The environment a reviewer starts with: bench's own, less anything that names a hidden place."""
+    hidden = hidden_places(data, key)
     env = {}
     for name, value in os.environ.items():
         if name.startswith(("AGENT_SKILLS", "REVIEWER_BENCHMARK")) or name in ("OLDPWD", "OPENCODE_CONFIG_CONTENT"):
@@ -483,7 +525,7 @@ def run(data, copies, scoring, name, given):
         drop_score(data, change, name)          # a score of an earlier review isn't this review's
         report, last = os.path.join(folder, change + ".md"), os.path.join(logs, change + ".last")
         text = brief(key, work, note, spec)
-        argv, by_stdin, more_env = command(spec, text, work, last)
+        argv, by_stdin, more_env = command(spec, text, work, last, note, hidden_places(data, key))
         run_env = dict(reviewer_env(data, key, work), **more_env)
         sent = os.path.join(logs, change + ".brief")
         with open(sent, "w", encoding="utf-8") as handle:
@@ -520,7 +562,7 @@ def run(data, copies, scoring, name, given):
         except KeyboardInterrupt:
             print(f"bench: stopped during {name}'s review of {change}; nothing of it is kept", file=sys.stderr)
             return 130
-        if spec["kind"] == "codex":
+        if spec["kind"] in ("codex", "codex-review"):
             # Codex prints its whole session; its last message alone is the report, and without one there is none.
             if os.path.exists(last):
                 shutil.copyfile(last, report)
@@ -531,7 +573,7 @@ def run(data, copies, scoring, name, given):
         result = {"model": name, "change": change, "seconds": round(time.time() - started), "returncode": code,
                   "timed_out": timed_out, "bytes": size, "set": found["version"], "commits": [key["base"], key["head"]],
                   "id": uuid.uuid4().hex}
-        if spec["kind"] in ("claude", "codex"):
+        if spec["kind"] in ("claude", "codex", *HARNESSES):
             result["effort"] = spec.get("effort", "high")   # the level the report was made at
         if code != 0 and not timed_out:
             result["failed"] = True             # the tool ended in an error: what it printed is no report

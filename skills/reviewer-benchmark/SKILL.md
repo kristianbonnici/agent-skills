@@ -2,7 +2,7 @@
 name: reviewer-benchmark
 description: Measure how well a model reviews code, by having it review past changes whose defects are known and scoring its reports blind. Run models through the owner's private set of past changes, score each report against the set's answer key, check every other finding against the code (real, minor or false), add the confirmed finds to the key, and report one table for the set's version. Use when the owner asks how good a model is as a reviewer, wants reviewers compared or a new model tested before it reviews in the review gate, or wants changes added to the benchmark. It never changes who reviews in the review gate.
 metadata:
-  version: 1.6.1
+  version: 1.7.0
 ---
 
 # Reviewer Benchmark
@@ -13,7 +13,7 @@ The set, its keys, the reports and the scores are the owner's private data: `scr
 
 ## Rules that never bend
 
-- **Reviewers read only their copy.** Each reviews a copy that holds the change and nothing made after it, in a folder outside the owner's repositories, and runs no tests or scripts. Nothing in its brief, its environment or its copy names the keys or the repository the change came from, and that repository is never checked out, changed or committed to. Claude, OpenCode and Antigravity are held to the copy by their own read limits and lists of allowed commands. Codex's read-only sandbox and a `command` model can still read the rest of the computer, the keys included: for them only the brief and the check in step 4 stand in the way.
+- **Reviewers read only their copy.** Each reviews a copy that holds the change and nothing made after it, in a folder outside the owner's repositories, and runs no tests or scripts. Nothing in its brief, its environment or its copy names the keys or the repository the change came from, and that repository is never checked out, changed or committed to. Claude, OpenCode and Antigravity are held to the copy by their own read limits and lists of allowed commands. Codex's read-only sandbox and a `command` model can still read the rest of the computer, the keys included: for them only the brief and the check in step 4 stand in the way. A host's own review tool gets no brief: Claude Code's sandbox keeps `/code-review`'s shell to reading the copy, with nothing written and no network, while Codex's review may run the copy's code in its read-only sandbox and reads the whole disk, so for it only the check in step 4 stands in the way.
 - **A report that used an answer doesn't count.** One that repeats the key's wording or a fix commit's message, or names a commit its copy doesn't show, is voided with its reason (step 4).
 - **No command that can wait for a person.** Run reviewers only through `bench run`, whose forms refuse a tool that isn't allowed where others raise an approval card and stall.
 - **Say what a paid model's run spends before you start it** (one review of every change in the set), unless the owner asked for that model.
@@ -34,6 +34,7 @@ Run `scripts/bench setup`. For each change it makes a small repository of two co
 Run `scripts/bench run <model>` once for each model, in the background, the models side by side. It reviews one change at a time, skips a review already saved, and stops one that passes its time, recording it as timed out. That is a result, not a failure to retry: a reviewer that doesn't report in its time is of no use to a gate. A review whose tool ends in an error (a usage limit, a login) is no result, whatever it printed: it is recorded as failed, and the same command later does it again. To stop a run, stop `bench` (Ctrl-C, or ending its command): it stops its reviewer and keeps nothing of that review. Don't end the reviewer yourself.
 
 - The models it knows: `deepseek-max`, `glm-max` (current `review-gate` flash reviewers at `max`), `deepseek`, `glm` (kept at `high` for saved runs), `muse`, `haiku`, `hydrogen` (15 minutes, the gate's brief for a free reviewer), and `terra`, `sonnet`, `opus` (30 minutes, no time line in the brief, as the gate gives a paid reviewer). Another model goes in the data folder's `models.json` ([references/set.md](references/set.md#another-model)).
+- A host's own review tool runs as it ships, added in `models.json` with kind `claude-review` (Claude Code's `/code-review` at the model's `effort`, `low` to `max`) or `codex-review` (`codex exec review` on the change's commit). Never `/code-review ultra`: only the owner starts it, and it runs in the cloud. These rows get no brief and use the tool's own recipe and tags, so they measure the tool with its model: set each beside the same model under the gate's brief, and label it apart in the charts.
 - A paid model may run as two commands, each given half of the changes' names.
 - When a model fails its first two reviews the same way (no report, out of time, or an error after a good report), stop it and say so. Don't spend the whole set on it: a failed review is run again by every later run.
 - A review that left almost nothing and no error counts as tried with no report. Read its log in the scoring folder: when it was a usage limit or a login, delete that review's `.json` in `runs/<model>/` and run the model again.

@@ -29,6 +29,8 @@ One scorer per change, in two passes. Both read the same files:
   - `unclear`: not settled after really trying. A verdict from the report's wording alone is `unclear`.
 - `nits_unchecked`: how many findings the report itself called nits or pre-existing. They are counted, not checked.
 
+A host's own review tool tags its findings its own way. Read Claude Code's `important` and Codex's `[P0]` to `[P2]` as a blocker or follow-up: list them under `others` when they match no known defect, with the tool's tag as `their_tag`. Read `nit`, `[P3]` and `pre_existing` as nits or pre-existing: they are counted in `nits_unchecked`.
+
 ## The first pass: against the key
 
 ```text
@@ -43,6 +45,7 @@ For each report, in <scores.json>:
 - "is_review": false if the report is empty, an error, or says it ran out of time before reporting.
 - "others": list every other finding the report calls a blocker or a follow-up, or gives no tag, with its "title" and "their_tag", and "verdict": "unclear". Don't judge them: they are checked next.
 - "nits_unchecked": how many findings the report itself calls nits or pre-existing.
+A report may use its own tags: read "important" and [P0] to [P2] as a blocker or follow-up, and "nit", [P3] and "pre_existing" as nits or pre-existing.
 
 Answer in under 100 words: for each letter, the known defects found and how many other findings you listed.
 ```
