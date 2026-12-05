@@ -18,7 +18,7 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 python3 -I - "$repo_root/skills/reviewer-benchmark/scripts/bench" "$work" <<'EOF'
 import json, os, re, shutil, signal, subprocess, sys, tempfile, time
 def bench_sandbox_rule():
-    return re.search(r'^SANDBOX_RULE = "([^"]+)"', open(sys.argv[1]).read(), re.M).group(1)
+    return int(re.search(r'^SANDBOX_RULE = (\d+)$', open(sys.argv[1]).read(), re.M).group(1))
 script, work = sys.argv[1], os.path.realpath(sys.argv[2])
 state, cache, app, tools = (os.path.join(work, n) for n in ("agent-skills-state", "cache", "app", "tools"))
 data = os.path.join(state, "reviewer-benchmark")
@@ -382,7 +382,8 @@ assert not [p for p in readable if account_can_write(p) and p != copy and not p.
 assert "/opt/homebrew" not in readable and "/usr/local" not in readable and "/usr" not in readable, readable
 # Apple's git is pinned to the developer tools the sandbox reads (the command line tools, or an Xcode whole).
 developer = open(env["TOOL_LOG"] + ".developer.claude").read()
-assert developer and any(os.path.join(developer, "usr", "bin", "git").startswith(p + os.sep) for p in readable), ("DEVELOPER_DIR", developer)
+developer_git = os.path.join(developer, "usr", "bin", "git")
+assert developer and any(developer_git == p or developer_git.startswith(p + os.sep) for p in readable), ("DEVELOPER_DIR", developer)
 assert os.path.realpath("/tmp") in denied and os.path.realpath("/Users") in denied, denied
 assert any((os.path.realpath(tempfile.gettempdir()) + os.sep).startswith(p + os.sep) for p in denied), "the account's temp folder"
 # Claude Code's shell gets a temp folder of its own, empty, readable, and gone after the review: not the one
@@ -396,7 +397,7 @@ assert load(data, "runs", "cr", "one.json")["sandbox"] == bench_sandbox_rule(), 
 claude_log = next(os.path.join(work, n) for n in os.listdir(work) if n.startswith("tool-log.-p--safe-mode"))
 calls = open(claude_log).read().count("TOOL ")
 assert bench("run", "cr", "one").returncode == 0 and open(claude_log).read().count("TOOL ") == calls, "not run again"
-record = load(data, "runs", "cr", "one.json"); del record["sandbox"]; put(runs_cr, json.dumps(record))
+record = load(data, "runs", "cr", "one.json"); record["sandbox"] = bench_sandbox_rule() - 1; put(runs_cr, json.dumps(record))
 # Until then it is neither shown to a scorer nor counted: a model's row doesn't mix reviews of two sandboxes.
 counted = bench("totals")
 assert counted.returncode == 0 and "or in another sandbox, run again by the next run: cr (1)" in counted.stdout, counted.stdout
@@ -460,6 +461,11 @@ assert load(data, "runs", "xr", "one.json")["harness"] == "codex-review" and loa
 calls = open(next(os.path.join(work, n) for n in os.listdir(work) if n.startswith("tool-log.execreview"))).read().count("TOOL ")
 assert bench("run", "xr", "one").returncode == 0
 assert open(next(os.path.join(work, n) for n in os.listdir(work) if n.startswith("tool-log.execreview"))).read().count("TOOL ") == calls
+# A review saved by another kind of reviewer than the model is now (a model changed to a review tool) is run again.
+record = load(data, "runs", "xr", "one.json"); xr_harness = record.pop("harness"); put(os.path.join(data, "runs", "xr", "one.json"), json.dumps(record))
+assert bench("run", "xr", "one").returncode == 0
+assert open(next(os.path.join(work, n) for n in os.listdir(work) if n.startswith("tool-log.execreview"))).read().count("TOOL ") == calls + 1, "run again"
+assert load(data, "runs", "xr", "one.json")["harness"] == xr_harness
 # ...and goes to the scorers, where another kind's report that short would not (blind, below).
 done = bench("blind", "xr")
 assert done.returncode == 0 and "1 reports of 2 changes" in done.stdout, (done.stdout, done.stderr)
@@ -848,6 +854,14 @@ def load_py_script(mod_name, path):
 bench_mod = load_py_script("bench_mod", script)
 # A path goes to Codex's profile as a TOML string: a character past U+FFFF as itself (JSON would write two
 # surrogate escapes, which TOML refuses), a quote, a backslash, a control character and DEL escaped.
+# A saved review counts only as the kind of reviewer the model is now, and a review tool's only in this sandbox.
+the_key_ = {"base": "b", "head": "h"}
+plain_review = {"commits": ["b", "h"], "id": "r", "bytes": 500}
+tool_review = dict(plain_review, harness="codex-review", sandbox=bench_sandbox_rule())
+assert bench_mod.state_of(plain_review, the_key_, "codex") == "report" and bench_mod.state_of(plain_review, the_key_, "codex-review") == "stale"
+assert bench_mod.state_of(tool_review, the_key_, "codex-review") == "report" and bench_mod.state_of(tool_review, the_key_, "codex") == "stale"
+assert bench_mod.state_of(tool_review, the_key_, "claude-review") == "stale" and bench_mod.state_of(tool_review, the_key_) == "report"
+assert bench_mod.state_of(dict(tool_review, sandbox=bench_sandbox_rule() - 1), the_key_, "codex-review") == "stale"
 assert bench_mod.toml_string("/v/🧪 x") == '"/v/🧪 x"'
 assert bench_mod.toml_string('a"b\\c\td\x7f') == '"a\\"b\\\\c\\u0009d\\u007f"', bench_mod.toml_string('a"b\\c\td\x7f')
 # A review tool's sandbox reads the system's folders, the copy and its temp folder, and refuses the rest: each
@@ -861,7 +875,8 @@ for d in ("bin/home", "opt/homebrew/var", "opt/other", "private/etc", "private/t
           "Library/Logs", "Library/Developer/Tools.app/Contents/Inner.app/Contents/Developer/usr/bin",
           "Applications/Xcode.app/Contents/Developer/usr/bin"):
     os.makedirs(os.path.join(fake, d))
-for f in ("bin/sh", "Library/Developer/CommandLineTools/usr/bin/git", "Applications/Xcode.app/Contents/Developer/usr/bin/git",
+os.makedirs(os.path.join(fake, "private/etc/locked"))
+for f in ("bin/sh", "private/etc/hosts", "Library/Developer/CommandLineTools/usr/bin/git", "Applications/Xcode.app/Contents/Developer/usr/bin/git",
           "Library/Developer/Tools.app/Contents/Developer/usr/bin/git",
           "Library/Developer/Tools.app/Contents/Inner.app/Contents/Developer/usr/bin/git"):
     put(os.path.join(fake, f), "")
@@ -869,7 +884,8 @@ for name, to in (("tmp", "private/tmp"), ("etc", "private/etc"), ("var", "privat
     os.symlink(to, os.path.join(fake, name))
 put(os.path.join(fake, "loose-file"), "")
 R = lambda *p: os.path.join(fake, *p)
-locked = [R(), R("bin"), R("bin/sh"), R("opt"), R("private"), R("private/etc"), R("private/var"), R("private/var/select"),
+locked = [R(), R("bin"), R("bin/sh"), R("opt"), R("private"), R("private/etc"), R("private/etc/hosts"), R("private/etc/locked"),
+          R("private/var"), R("private/var/select"),
           R("Library"), R("Library/Developer")]       # as root owns them; the rest stays the account's (bin/home among it)
 locked += [os.path.join(top, n) for tree in (R("Library/Developer/CommandLineTools"), R("Library/Developer/Tools.app"))
            for top, folders, files in os.walk(tree) for n in folders + files] + [R("Library/Developer/CommandLineTools"), R("Library/Developer/Tools.app")]
@@ -895,6 +911,11 @@ try:
     readable, refused = bench_mod.sandbox_reads([], R("Users/me/copy"), None, root=fake, system=system)
     assert R("Library/Developer/CommandLineTools") not in readable and R("Library") in refused, (readable, refused)
     os.chmod(R("Library"), 0o555)
+    # A folder in a system folder that can't be looked into may hold anything: it is refused, the rest read around it.
+    os.chmod(R("private/etc/locked"), 0)
+    readable, refused = bench_mod.sandbox_reads([], R("Users/me/copy"), None, root=fake, system=system)
+    os.chmod(R("private/etc/locked"), 0o555)
+    assert R("private/etc/hosts") in readable and R("private/etc") not in readable and R("private/etc/locked") in refused, (readable, refused)
     # A copy or temp folder in a folder on the way is read, not refused as well.
     readable, refused = bench_mod.sandbox_reads([], R("private/var/copy-here"), None, root=fake, system=system)
     assert R("private/var/copy-here") in readable and R("private/var/copy-here") not in refused, (readable, refused)
@@ -941,6 +962,14 @@ try:
     assert bench_mod.developer_tools({"PATH": stub, "DEVELOPER_DIR": app_dev}, tools=R("private/etc"), root=fake) == (app_dev, tools_app)
     assert bench_mod.developer_tools({"PATH": stub, "DEVELOPER_DIR": app_dev, "XS_EXIT": "1"}, tools=R("private/etc"), root=fake) == (None, None)
     assert bench_mod.developer_tools({"PATH": stub, "DEVELOPER_DIR": R("Applications/Xcode.app/Contents/Developer")}, tools=R("absent"), root=fake) == (None, None)
+    # Nor git that doesn't run, or that is in a folder the account can write to (the sandbox wouldn't read it).
+    clt_git = os.path.join(clt, "usr", "bin", "git")
+    os.chmod(clt_git, 0o444)
+    assert bench_mod.developer_tools({"PATH": stub, "DEVELOPER_DIR": app_dev}, tools=clt, root=fake) == (app_dev, tools_app), "git that doesn't run"
+    os.chmod(clt_git, 0o555)
+    os.chmod(os.path.dirname(clt_git), 0o755)
+    assert bench_mod.developer_tools({"PATH": stub, "DEVELOPER_DIR": app_dev}, tools=clt, root=fake) == (app_dev, tools_app), "git the account can write to"
+    os.chmod(os.path.dirname(clt_git), 0o555)
 finally:
     lock(False)
 assert bench_mod.developer_tools({"PATH": stub}, tools=clt, root=fake) == (None, None), "the account can write to it"

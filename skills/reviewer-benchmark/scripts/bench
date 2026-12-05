@@ -137,8 +137,9 @@ SYSTEM_READS = ("/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libe
                 "/System/Cryptexes", "/System/Volumes/Preboot", "/System/iOSSupport", "/dev", "/private/etc",
                 "/private/var/select", "/private/var/db/timezone")
 COMMAND_LINE_TOOLS = "/Library/Developer/CommandLineTools"
-# The sandbox a review tool's saved review ran in: one saved under another (or none) is run again.
-SANDBOX_RULE = "1.7.1"
+# The revision of what a review tool's sandbox reads, raised with every change to it: a review saved under
+# another (or none: 1.7.0's) is stale, run again and not counted.
+SANDBOX_RULE = 2
 TEMPS = set()       # review tools' temp folders not removed yet, removed when bench ends however it ends
 atexit.register(lambda: [shutil.rmtree(temp, ignore_errors=True) for temp in list(TEMPS)])
 MODELS = {
@@ -304,6 +305,11 @@ def models(data):
     return known
 
 
+def kind_of(configured, name):
+    """A model's kind now, or None for one no longer in models.json."""
+    return configured[name]["kind"] if name in configured else None
+
+
 def wanted(found, given):
     unknown = [c for c in given if c not in found["changes"]]
     if unknown:
@@ -311,12 +317,15 @@ def wanted(found, given):
     return given or found["changes"]
 
 
-def state_of(meta, key):
+def state_of(meta, key, kind=None):
     """How a saved review stands: "report", "none" (out of time, or nearly nothing), "failed" (to run again),
     "void" (its report showed signs of an answer) or "stale" (a review of other commits than the key's, one
-    with no id of its own, or a review tool's run in another sandbox than SANDBOX_RULE's: neither run again,
-    shown to a scorer, saved from a score nor counted)."""
+    with no id of its own, a review tool's run in another sandbox than SANDBOX_RULE's, or, given the model's
+    kind now, one made by another kind of reviewer, a review tool or not: run again, and neither shown to a
+    scorer, saved from a score nor counted)."""
     if meta.get("commits") != [key["base"], key["head"]] or not isinstance(meta.get("id"), str) or not meta["id"]:
+        return "stale"
+    if kind is not None and meta.get("harness") != (kind if kind in HARNESSES else None):
         return "stale"
     if meta.get("harness") and meta.get("sandbox") != SANDBOX_RULE:
         return "stale"
@@ -591,12 +600,13 @@ def developer_tools(env, tools=COMMAND_LINE_TOOLS, root=os.sep):
     """The developer folder a review tool's Apple tools (/usr/bin's git and python3) are pinned to, as
     DEVELOPER_DIR, and the folder its sandbox reads for it: the command line tools, else the folder xcode-select
     names in the reviewer's environment (the Xcode app that holds it whole, whose tools use its other
-    frameworks), if it has git and the account can't write to it. (None, None) without one: /Applications,
+    frameworks), if it has git that runs and the account can't write to it, nor to the folders it is in. (None, None) without one: /Applications,
     where Xcode is, admins can write to, and an install cut short may have left a folder without its tools."""
-    def has_git(folder):
-        return os.path.isfile(os.path.join(folder, "usr", "bin", "git"))
+    def has_git(folder):        # git that runs, and that the account can't write to nor to a folder above it
+        git = os.path.join(folder, "usr", "bin", "git")
+        return os.path.isfile(git) and os.access(git, os.X_OK) and not writable(git, root)
 
-    if has_git(tools) and not writable(tools, root):
+    if has_git(tools):
         return os.path.realpath(tools), os.path.realpath(tools)
     try:
         done = subprocess.run(["xcode-select", "-p"], capture_output=True, text=True, env=env, timeout=60)
@@ -611,21 +621,21 @@ def developer_tools(env, tools=COMMAND_LINE_TOOLS, root=os.sep):
     return (None, None) if writable(whole, root) else (found, whole)
 
 
-@functools.lru_cache(maxsize=None)
 def exposed(folder):
     """The folders and files in folder the account can write to: any of its sessions may have left an answer in
     one. None on a volume mounted read-only (the sealed system volume, a cryptex) or on the device file system
     (/dev), where no file can be made and /dev/fd lists the looking process's own. Devices (/dev/null) and
     links aren't counted: a device holds no file, and a link's target is under the rule for its own path. A
-    folder found is not looked into: it is left out whole. Nor is a volume mounted in it: only an administrator
-    mounts one in a folder the account can't write to."""
+    folder found is not looked into: it is left out whole. Nor is one that can't be looked into (it can't be
+    listed, or another volume is mounted on it): what is in it is unknown, so it is left out too. Looked for
+    again for each review: a folder may have changed since the last."""
     try:
         if os.statvfs(folder).f_flag & os.ST_RDONLY or os.stat(folder).st_dev == os.stat("/dev").st_dev:
             return ()
     except OSError:
         return ()
     found = []
-    for top, folders, files in os.walk(folder):
+    for top, folders, files in os.walk(folder, onerror=lambda error: found.append(error.filename)):
         for name in folders + files:
             place = os.path.join(top, name)
             try:
@@ -634,7 +644,10 @@ def exposed(folder):
                 continue
             if (stat.S_ISDIR(mode) or stat.S_ISREG(mode)) and os.access(place, os.W_OK):
                 found.append(place)
-        folders[:] = [name for name in folders if os.path.join(top, name) not in found and not os.path.ismount(os.path.join(top, name))]
+        for name in folders:
+            if os.path.ismount(os.path.join(top, name)):
+                found.append(os.path.join(top, name))
+        folders[:] = [name for name in folders if os.path.join(top, name) not in found]
     return tuple(found)
 
 
@@ -643,6 +656,8 @@ def granted(folder, bad):
     entries but that, a level down at a time. A link is left to sandbox_reads, which goes where it leads."""
     if not any(inside(place, folder) for place in bad):
         return [folder]
+    if folder in bad:
+        return []
     parts = []
     for name in sorted(os.listdir(folder)):
         place = os.path.join(folder, name)
@@ -762,7 +777,7 @@ def run(data, copies, scoring, name, given):
     for change in wanted(found, given):
         key = the_key(data, change)
         meta = os.path.join(folder, change + ".json")
-        if os.path.exists(meta) and state_of(read(meta, "run"), key) in ("report", "none", "void"):
+        if os.path.exists(meta) and state_of(read(meta, "run"), key, spec["kind"]) in ("report", "none", "void"):
             continue
         work = os.path.join(copies, change)
         note = read(os.path.join(work, ".bench.json"), f"copy of {change} (run setup first)")
@@ -830,7 +845,8 @@ def run(data, copies, scoring, name, given):
             return 130
         if sandbox and sandbox["temp"]:
             shutil.rmtree(sandbox["temp"], ignore_errors=True)
-            TEMPS.discard(sandbox["temp"])
+            if not os.path.exists(sandbox["temp"]):
+                TEMPS.discard(sandbox["temp"])      # else tried again when bench ends
         drop_score(data, change, name)          # a score of an earlier review isn't this review's (kept until one ran)
         if spec["kind"] in ("codex", "codex-review"):
             # Codex prints its whole session; its last message alone is the report, and without one there is none.
@@ -924,11 +940,11 @@ def answer_signs(key, text):
     return signs
 
 
-def check_answers(data, name, change, key, meta_path):
+def check_answers(data, name, change, key, meta_path, kind=None):
     """Check a report once for signs of an answer, and void it if it shows any. A report checked already, or
     one whose void the owner overruled (an "answer_check" in place of "void"), isn't checked again."""
     meta = read(meta_path, "run")
-    if "answer_check" in meta or meta.get("void") or state_of(meta, key) != "report":
+    if "answer_check" in meta or meta.get("void") or state_of(meta, key, kind) != "report":
         return None
     if any(quiet_git(key["repo"], "cat-file", "-e", commit + "^{commit}") is None for commit in (key["head"], key["base"])):
         # Without the change's repository, what the copy shows can't be told from what came after: unchecked.
@@ -966,10 +982,10 @@ def blind(data, scoring, names):
         there, scored = [], the_scores(data, change)
         for name in sorted(set(names)):
             meta, report = os.path.join(data, "runs", name, change + ".json"), os.path.join(data, "runs", name, change + ".md")
-            voided = check_answers(data, name, change, key, meta) if os.path.exists(meta) else None
+            voided = check_answers(data, name, change, key, meta, known[name]["kind"]) if os.path.exists(meta) else None
             if voided:
                 print(f"voided: {name}'s report of {change}: {voided}")
-            state = state_of(read(meta, "run"), key) if os.path.exists(meta) else "unrun"
+            state = state_of(read(meta, "run"), key, known[name]["kind"]) if os.path.exists(meta) else "unrun"
             if state == "none":
                 left["none"] += 1
             elif state == "void":
@@ -1047,7 +1063,7 @@ def unblind(data, scoring):
     folder = os.path.join(scoring, "blind")
     mapping = read(os.path.join(folder, "map.json"), "blind map (run blind first)")
     of = read(os.path.join(folder, "reviews.json"), "list of the reviews blind copied (run blind again)")
-    problems, ready, stale = [], {}, []
+    problems, ready, stale, configured = [], {}, [], models(data)
     with scores_locked(data):       # a run that reviews a change again drops its score under the same lock
         for change, letters in mapping.items():
             key = the_key(data, change)
@@ -1060,7 +1076,7 @@ def unblind(data, scoring):
                 name = letters[letter]
                 meta = os.path.join(data, "runs", name, change + ".json")
                 now = read(meta, "run") if os.path.exists(meta) else {}
-                if state_of(now, key) != "report" or review_id(now) != of.get(f"{change}/{name}"):
+                if state_of(now, key, kind_of(configured, name)) != "report" or review_id(now) != of.get(f"{change}/{name}"):
                     stale.append(f"{change} {letter}")
                     continue
                 found = score_problems(change, letter, reports[letter], key)
@@ -1086,7 +1102,7 @@ def unblind(data, scoring):
 
 
 def load_summary(data):
-    found = the_set(data)
+    found, configured = the_set(data), models(data)
     stats, hits = collections.defaultdict(collections.Counter), collections.defaultdict(dict)
     scores_by_model = collections.defaultdict(dict)
     defect_list = []
@@ -1102,7 +1118,7 @@ def load_summary(data):
             if not os.path.exists(meta):
                 continue
             meta, s = read(meta, "run"), stats[name]
-            state = state_of(meta, key)
+            state = state_of(meta, key, kind_of(configured, name))
             if state in ("failed", "stale"):
                 s[state] += 1               # not a review of this change as it is: neither tried nor scored
                 continue
