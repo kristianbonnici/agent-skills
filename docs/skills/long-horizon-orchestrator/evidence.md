@@ -316,7 +316,7 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
 
 - **`skill-evolution` ran before `run-costs` and `run-charts`:** in a 9-task run where every task passed and merged, `skill-evolution` returned zero proposals at finish step 6 while step 8 later revealed that reviews took ~40% of total run cost, review+fix took ~2× longer than implementation, two-thirds of tasks ran 1–4 zero-blocker follow-up rounds, and all 9 tasks defaulted to `Deep`.
 
-→ *long-horizon-orchestrator 5.27.0 paired with skill-evolution 1.4.0 (owner, 2026-12-05, `L-Q4C8`): finish step 6 takes the final usage snapshot, updates the provider profile, fetches remote samples/costs, and runs `run-costs` and `run-charts` (`costs.json` and `facts.json`) before step 7 runs `skill-evolution`'s post-run efficiency audit; step 8 then checks authorized external posts and writes the final report.*
+→ *long-horizon-orchestrator 5.27.0 paired with skill-evolution 1.4.0 (owner, 2026-12-05, `L-Q4C8`): finish step 6 takes the final usage snapshot, fetches remote samples/costs, stops the sampler, and runs `run-costs --to <now>` and `run-charts` (`costs.json` and `facts.json`) before step 7 runs `skill-evolution`'s post-run efficiency audit and updates/pushes the provider profile; step 8 then checks authorized external posts and writes the final report, and step 10 sets `"finished"` in `watch.json`.*
 
 ## Outside sources
 
