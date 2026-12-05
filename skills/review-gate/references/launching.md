@@ -2,7 +2,7 @@
 
 Launch every reviewer of a round at once, read-only, with the brief from [reviewer-brief.md](reviewer-brief.md) as its whole message. Then follow each reviewer's checkpoints until every one has reported or been stopped:
 
-- **Its deadline (sized to the diff):** measure the diff that this round reviews (`git diff --stat <base>...<head>` in round 1, or `git diff --stat <prev>...<head>` in later rounds and rebase looks; take the higher tier when either changed lines or files exceeds a tier's bound):
+- **Its deadline (sized to the diff):** measure the diff that this round reviews (`git diff --stat <base>...<head>` in round 1 and in every whole-diff fresh look — including one run after numbered rounds — or `git diff --stat <prev>...<head>` in round 2+ incremental re-reviews and rebase looks; take the higher tier when either changed lines or files exceeds a tier's bound):
 
   | Diff size | Paid (`Sol`, `Opus`, `Sonnet`) & `Kimi K3.1 Pro (Go)` | `Neon` (`xhigh`, R1 / whole-diff look / visual / 2nd opinion) | `Neon` (`high`, R2+ / rebase) | Other free reviewers, `Hydrogen` & `Haiku` (brief cap) |
   |---|---|---|---|---|

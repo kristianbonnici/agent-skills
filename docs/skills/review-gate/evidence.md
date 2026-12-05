@@ -819,6 +819,13 @@ Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers
 
 → *review-gate 8.16.0 (owner, 2026-12-05, `L-PND3`, `L-WUDL`, and `L-JFTZ`).*
 
+## Architectural fix rule and Neon tag-reply evidence (2026-12-05)
+
+- **Best-practice architectural fixes:** the owner widened the 2026-12-01 "fix the cause, not the case" rule so fixes must follow best-practice design rather than accumulating ad hoc special cases beside earlier ones. When one cause keeps producing new cases, the author makes the architectural decision (one classifier, one owner, one rule per class), and reviewers flag a fix that adds one more special case to a family as a `follow-up` at least unless it is named a stopgap (`SKILL.md` §4, `references/reviewer-brief.md`).
+- **Standalone 10-minute tag-question replies on `Gemini 4 Neon` at `high`:** `L-JFTZ`'s initial phrasing covered round 2+ incremental re-reviews and rebase looks, and standalone tag-question replies were assigned `high` during the 8.16.0 review. Settling that open decision against the benchmark and run data above: `Neon` at `xhigh` averages 15.2 minutes on full diffs (and took 10.3–16.9 minutes per incremental re-review in the 9-task run), which exceeds the fixed 10-minute tag-reply deadline, whereas `Neon` at `high` runs ~1.55× faster (9.8 minutes average on full diffs) with 0% false share and fits a narrow single-finding agree/hold check without needing broad full-diff discovery.
+
+→ *review-gate 8.17.0 (2026-12-05).*
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change:
