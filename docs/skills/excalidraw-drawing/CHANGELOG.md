@@ -1,5 +1,9 @@
 # excalidraw-drawing changelog
 
+## 3.8.0 (2026-12-05)
+
+- `SKILL.md` adds two paired visual-craft rules under `1. Decide which, then plan it` (`Either`): draw tools, states and mechanisms as recognizable miniature artifacts (app windows with real content, diff strips, padlocks, gauges, notebooks, curved flows, selective `hachure` fills) with short labels only where needed instead of falling back to plain labelled boxes, ovals or bullet-list cards when a visual scene can carry the meaning; and keep decorative or concrete detail from hijacking the point by drawing general mechanisms generically, keeping concrete examples visually subordinate or separate, and leaving secondary links simple instead of adding off-focus workflow clutter. From revising a talk deck and a standalone architecture diagram where initial drawings leaned on plain labelled boxes and bullet cards, and where illustrative rework briefly placed concrete examples inside general steps or added off-focus workflow boxes.
+
 ## 3.7.0 (2026-11-23)
 
 - `drawing.mjs render` now defaults to `--scale 2` (matching `build.mjs` and `deck.mjs`), `references/spec.md` notes to render `iowan-inked` titles at `--scale 2` because `--scale 1` makes the inked edge filter look blurry, and `references/editing.md` updates its preview note for embedded images added in 3.6.0. From previewing a slide deck with `iowan-inked` titles at `--scale 1`, where the inked edge looked visibly softer than `--scale 2` builds.
