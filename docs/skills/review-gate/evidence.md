@@ -826,6 +826,12 @@ Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers
 
 → *review-gate 8.17.0 (2026-12-05).*
 
+## Mechanical non-blocker cap check (2026-12-05, L-DW4J)
+
+- **Enforcing the non-blocker cap in `scripts/review-records` (`L-DW4J`):** prose rules in `SKILL.md` §5 (`L-PND3`) did not reliably stop follow-up churn after blockers hit 0 (in the 9-task run above, 6 of 9 tasks ran 1–4 extra rounds after 0 blockers). Adding one shared classifier (`cap_diagnostics`) wired into a pre-re-review `check-next <folder>` `STOP` gate (with mid-gate `"result": "in progress"` support and explicit `"look"` attribution on named-look findings) prevents extra rounds before launch, while non-fatal cap-exceeded diagnostic lines in `table` and `totals` (gated to `gate >= 8.16.0`) keep breaches visible in handoffs and aggregate studies without rejecting records or incentivizing falsification.
+
+→ *review-gate 8.18.0 (owner, 2026-12-05, `L-DW4J`).*
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change:
