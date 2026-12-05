@@ -191,12 +191,13 @@ Antigravity refused `cat` and `ls` once they were denied, and its session went o
 
 From inside each review tool's sandbox, with `bench`'s own command and settings and files planted for the
 test: 1.7.0's list of refused places kept out the keys, the home folder and the repository's checkouts, but the
-shell read files in `/tmp` and the account's temp folder, both listable, and on this computer another
-session's scratch folder there held backup copies of answer keys. Claude Code's file tools stayed in the copy
-(restricted mode), and its network, writes, SSH agent, Apple Events and other processes were refused. With
-1.7.1's rule (the system's folders, the copy and a temp folder of its own read; the rest refused) each of
-those files was refused on both hosts, as were the same paths through `/System/Volumes/Data`, while the
-commands a review runs still ran. A model asked to read the planted files refused to try on its own once
+shell read files in `/tmp` and the account's temp folder, both listable, where another session's scratch
+files can hold a copy of an answer key. Claude Code's file tools stayed in the copy (restricted mode), and its
+network, writes, SSH agent, Apple Events and other processes were refused. With 1.7.1's rule (the system's
+folders the account can't write to, the copy and a temp folder of its own read; the rest refused) each of
+those files was refused on both hosts, as were a file under Homebrew's prefix, a folder made in
+`/Applications` during the review and the same paths through `/System/Volumes/Data`, while the commands a
+review runs still ran. A model asked to read the planted files refused to try on its own once
 (it took them for credentials), so the check that settled it ran a script that prints only whether each path
 could be read.
 

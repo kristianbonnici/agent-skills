@@ -17,6 +17,8 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
 
 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 python3 -I - "$repo_root/skills/reviewer-benchmark/scripts/bench" "$work" <<'EOF'
 import json, os, re, shutil, signal, subprocess, sys, tempfile, time
+def bench_sandbox_rule():
+    return re.search(r'^SANDBOX_RULE = "([^"]+)"', open(sys.argv[1]).read(), re.M).group(1)
 script, work = sys.argv[1], os.path.realpath(sys.argv[2])
 state, cache, app, tools = (os.path.join(work, n) for n in ("agent-skills-state", "cache", "app", "tools"))
 data = os.path.join(state, "reviewer-benchmark")
@@ -278,6 +280,7 @@ for tool in ("opencode", "claude", "codex", "agy"):
         + "printf '%s' \"$OPENCODE_DISABLE_PROJECT_CONFIG\" > \"$TOOL_LOG.noproject." + tool + "\"\n"
         + "printf '%s %s' \"$GIT_CONFIG_GLOBAL\" \"$GIT_CONFIG_NOSYSTEM\" > \"$TOOL_LOG.gitconfig." + tool + "\"\n"
         + "printf '%s|%s' \"$CLAUDE_CODE_TMPDIR\" \"$(ls -A \"$CLAUDE_CODE_TMPDIR\" 2>&1)\" > \"$TOOL_LOG.tmpdir." + tool + "\"\n"
+        + "printf '%s' \"$DEVELOPER_DIR\" > \"$TOOL_LOG.developer." + tool + "\"\n"
         + "{ echo \"TOOL " + tool + "\"; for a in \"$@\"; do echo \"ARG $a\"; done; cat > \"$TOOL_LOG.in." + tool + "\"; echo \"STDIN $(wc -c < \"$TOOL_LOG.in." + tool + "\" | tr -d ' ')\"; } >> \"$TOOL_LOG.$1$2\"\n"
         + ("[ -f \"$TOOL_LOG.no-last\" ] || while [ $# -gt 0 ]; do [ \"$1\" = --output-last-message ] && printf '%s' 'the last message' > \"$2\"; shift; done\n" if tool == "codex" else "")
         + "echo a report from " + tool + "\n")
@@ -366,7 +369,19 @@ readable = sandbox["filesystem"]["allowRead"]
 assert copy in readable and copy not in denied and sandbox["filesystem"]["denyWrite"] == [copy], sandbox
 # It reads the system's folders and refuses everything else: not a list of private places, which would leave
 # the shared temp folders readable, with other sessions' scratch files (a key copied for an edit among them).
-assert "/usr" in readable and "/bin" in readable and not any(p.startswith(os.path.realpath(os.path.expanduser("~")) + os.sep) for p in readable if p != copy), readable
+assert "/usr/bin" in readable and "/bin" in readable and not any(p.startswith(os.path.realpath(os.path.expanduser("~")) + os.sep) for p in readable if p != copy), readable
+# Nothing it reads, the copy and its temp folder apart, can the account write to, or a folder above it: any of its
+# sessions could have left an answer there (Homebrew's prefix, /usr/local, /Applications are left out).
+def account_can_write(place):
+    while not os.access(place, os.W_OK):
+        if place == os.path.dirname(place):
+            return False
+        place = os.path.dirname(place)
+    return True
+assert not [p for p in readable if account_can_write(p) and p != copy and not p.startswith(os.path.realpath(tempfile.gettempdir()))], readable
+assert "/opt/homebrew" not in readable and "/usr/local" not in readable and "/usr" not in readable, readable
+# Apple's git is pinned to the developer tools the sandbox reads.
+assert open(env["TOOL_LOG"] + ".developer.claude").read() in readable, "DEVELOPER_DIR"
 assert os.path.realpath("/tmp") in denied and os.path.realpath("/Users") in denied, denied
 assert any((os.path.realpath(tempfile.gettempdir()) + os.sep).startswith(p + os.sep) for p in denied), "the account's temp folder"
 # Claude Code's shell gets a temp folder of its own, empty, readable, and gone after the review: not the one
@@ -374,6 +389,15 @@ assert any((os.path.realpath(tempfile.gettempdir()) + os.sep).startswith(p + os.
 temp, listed = open(env["TOOL_LOG"] + ".tmpdir.claude").read().split("|")
 assert temp and listed == "" and os.path.realpath(temp) in readable and not os.path.exists(temp), (temp, listed, readable)
 assert load(data, "runs", "cr", "one.json")["effort"] == "xhigh"
+# The review records the sandbox it ran in, and one saved under another sandbox (or none) is run again.
+runs_cr = os.path.join(data, "runs", "cr", "one.json")
+assert load(data, "runs", "cr", "one.json")["sandbox"] == bench_sandbox_rule(), load(data, "runs", "cr", "one.json")
+claude_log = next(os.path.join(work, n) for n in os.listdir(work) if n.startswith("tool-log.-p--safe-mode"))
+calls = open(claude_log).read().count("TOOL ")
+assert bench("run", "cr", "one").returncode == 0 and open(claude_log).read().count("TOOL ") == calls, "not run again"
+record = load(data, "runs", "cr", "one.json"); del record["sandbox"]; put(runs_cr, json.dumps(record))
+assert bench("run", "cr", "one").returncode == 0 and open(claude_log).read().count("TOOL ") == calls + 1, "run again"
+assert load(data, "runs", "cr", "one.json")["sandbox"] == bench_sandbox_rule()
 # A change whose repository git can't read stops the run before the tool starts, and its old score stays.
 put(os.path.join(data, "keys", "two.json"), json.dumps(dict(key, id="two", defects=key["defects"][:1], repo=os.path.join(work, "no-such-repository"))))
 put(os.path.join(data, "scores", "two.json"), json.dumps({"id": "two", "reports": {"cr": {"review": "an earlier review"}}}))
@@ -807,46 +831,75 @@ assert bench_mod.toml_string("/v/🧪 x") == '"/v/🧪 x"'
 assert bench_mod.toml_string('a"b\\c\td\x7f') == '"a\\"b\\\\c\\u0009d\\u007f"', bench_mod.toml_string('a"b\\c\td\x7f')
 # A review tool's sandbox reads the system's folders, the copy and its temp folder, and refuses the rest: each
 # folder in the root but the ones on the way to a system folder, where it refuses their other entries instead
-# (Codex's sandbox refuses a folder's details with it, so a tool under it couldn't find its own path). On a
-# made-up root, with links as macOS has them.
+# (Codex's sandbox refuses a folder's details with it, so a tool under it couldn't find its own path). A system
+# folder the account can write to, or with a folder above it the account can write to, isn't read: any of its
+# sessions could have left an answer there (Homebrew's prefix). On a made-up root, with links as macOS has them.
 fake = os.path.realpath(os.path.join(work, "root"))
-for d in ("bin", "opt/homebrew/bin", "opt/other", "private/etc", "private/tmp/claude-1/scratch", "private/var/select",
-          "private/var/folders/T", "Users/me/copy", "Users/Shared", "Library/Developer/CommandLineTools", "Library/Logs"):
+for d in ("bin/home", "opt/homebrew/var", "opt/other", "private/etc", "private/tmp/claude-1/scratch", "private/var/select",
+          "private/var/folders/T", "Users/me/copy", "Users/Shared", "Library/Developer/CommandLineTools", "Library/Logs",
+          "Applications/Xcode.app/Contents/Developer"):
     os.makedirs(os.path.join(fake, d))
-os.makedirs(os.path.join(fake, "bin", "home"))
 for name, to in (("tmp", "private/tmp"), ("etc", "private/etc"), ("var", "private/var"), ("usr-link", "bin"), ("home", "bin/home")):
     os.symlink(to, os.path.join(fake, name))
 put(os.path.join(fake, "loose-file"), "")
 R = lambda *p: os.path.join(fake, *p)
-system = [R("bin"), R("opt/homebrew"), R("private/etc"), R("private/var/select"), R("Library/Developer/CommandLineTools"), R("absent")]
-readable, refused = bench_mod.sandbox_reads([R("Users/me")], R("Users/me/copy"), R("private/var/folders/T"), root=fake, system=system)
-assert set(refused) == {R("Users"), R("Users/me"), R("opt/other"), R("private/tmp"), R("private/var/folders"), R("Library/Logs"), R("loose-file")}, refused
-assert readable == sorted(system[:-1]) + [R("Users/me/copy"), R("private/var/folders/T")], readable
-assert not {fake, R("opt"), R("private"), R("private/var"), R("Library"), R("Library/Developer")} & set(refused), "no parent of a system folder"
-assert not any(bench_mod.inside(p, q) for p in refused for q in readable if q.startswith(fake + os.sep + "bin")), "nothing refused inside a readable folder"
-# A refused place inside a system folder would be read: the run stops rather than rely on a narrower rule.
-for denied_place in (R("opt/homebrew/a-checkout"), R("bin")):
-    try:
-        bench_mod.sandbox_reads([denied_place], R("Users/me/copy"), None, root=fake, system=system)
-        raise AssertionError("a refused place inside a readable one")
-    except bench_mod.Refused as refusal:
-        assert "inside" in str(refusal), refusal
-# A folder on the way that can be gone through but not listed can't have its entries refused one by one: the
-# run stops. (One that can't be gone through either leaves its system folder unreadable, and is refused whole.)
-os.chmod(R("opt"), 0o111)
+locked = [R(), R("bin"), R("opt"), R("private"), R("private/etc"), R("private/var"), R("private/var/select"), R("Library"),
+          R("Library/Developer"), R("Library/Developer/CommandLineTools")]       # as root owns them; the rest stays the account's
+def lock(on):
+    for d in (locked if on else reversed(locked)):
+        os.chmod(d, 0o555 if on else 0o755)
+system = [R("bin"), R("opt/homebrew"), R("private/etc"), R("private/var/select"), R("Library/Developer/CommandLineTools"),
+          R("Applications/Xcode.app"), R("absent")]
+lock(True)
 try:
-    bench_mod.sandbox_reads([], R("Users/me/copy"), None, root=fake, system=system)
-    raise AssertionError("an unlistable folder on the way to a system folder")
-except bench_mod.Refused as refusal:
-    assert "can't list" in str(refusal), refusal
-finally:
-    os.chmod(R("opt"), 0o755)
-os.chmod(R("opt"), 0)
-try:
+    readable, refused = bench_mod.sandbox_reads([R("Users/me")], R("Users/me/copy"), R("private/var/folders/T"), root=fake, system=system)
+    assert set(refused) == {R("Users"), R("Users/me"), R("opt"), R("Applications"), R("private/tmp"), R("private/var/folders"),
+                            R("Library/Logs"), R("loose-file")}, refused
+    assert readable == sorted([R("bin"), R("private/etc"), R("private/var/select"), R("Library/Developer/CommandLineTools")]) + [
+        R("Users/me/copy"), R("private/var/folders/T")], readable
+    assert not {fake, R("private"), R("private/var"), R("Library"), R("Library/Developer")} & set(refused), "no parent of a system folder"
+    assert not any(bench_mod.inside(p, q) for p in refused for q in readable), "nothing refused inside a readable folder"
+    assert bench_mod.writable(R("opt/homebrew/var"), fake) and not bench_mod.writable(R("private/etc"), fake)
+    # A folder above it the account can write to is enough to leave a system folder out.
+    os.chmod(R("Library"), 0o755)
     readable, refused = bench_mod.sandbox_reads([], R("Users/me/copy"), None, root=fake, system=system)
-    assert R("opt") in refused and R("opt/homebrew") not in readable, (readable, refused)
+    assert R("Library/Developer/CommandLineTools") not in readable and R("Library") in refused, (readable, refused)
+    os.chmod(R("Library"), 0o555)
+    # A refused place inside a system folder would be read: the run stops rather than rely on a narrower rule.
+    for denied_place in (R("private/etc/a-checkout"), R("bin")):
+        try:
+            bench_mod.sandbox_reads([denied_place], R("Users/me/copy"), None, root=fake, system=system)
+            raise AssertionError("a refused place inside a readable one")
+        except bench_mod.Refused as refusal:
+            assert "inside" in str(refusal), refusal
+    # A folder on the way that can be gone through but not listed can't have its entries refused one by one: the
+    # run stops. One that can't be gone through either leaves its system folders unreadable, and is refused whole.
+    os.chmod(R("private"), 0o111)
+    try:
+        bench_mod.sandbox_reads([], R("Users/me/copy"), None, root=fake, system=system)
+        raise AssertionError("an unlistable folder on the way to a system folder")
+    except bench_mod.Refused as refusal:
+        assert "can't list" in str(refusal), refusal
+    os.chmod(R("private"), 0)
+    readable, refused = bench_mod.sandbox_reads([], R("Users/me/copy"), None, root=fake, system=system)
+    assert R("private") in refused and R("private/etc") not in readable, (readable, refused)
+    os.chmod(R("private"), 0o555)
 finally:
-    os.chmod(R("opt"), 0o755)
+    lock(False)
+# Apple's git is pinned to the developer tools the sandbox reads: the command line tools when the account can't
+# write to them, else what xcode-select names in the reviewer's environment (DEVELOPER_DIR included), an app
+# whole; none when the account can write to it (/Applications, where admins can) or xcode-select names nothing.
+stub = os.path.join(work, "xcode-select-stub")
+os.makedirs(stub)
+put(os.path.join(stub, "xcode-select"), "#!/bin/sh\necho \"${DEVELOPER_DIR:-/no/such/folder}\"\n")
+os.chmod(os.path.join(stub, "xcode-select"), 0o755)
+assert bench_mod.developer_tools({"PATH": stub}, tools="/usr/share") == ("/usr/share", "/usr/share")
+assert bench_mod.developer_tools({"PATH": stub}, tools=R("absent")) == (None, None)
+assert bench_mod.developer_tools({"PATH": stub, "DEVELOPER_DIR": "/usr/lib"}, tools=R("absent")) == ("/usr/lib", "/usr/lib")
+finder = "/System/Library/CoreServices/Finder.app/Contents"
+assert bench_mod.developer_tools({"PATH": stub, "DEVELOPER_DIR": finder}, tools=R("absent")) == (finder, finder[:-len("/Contents")])
+assert bench_mod.developer_tools({"PATH": stub, "DEVELOPER_DIR": R("Applications/Xcode.app/Contents/Developer")}, tools=R("absent")) == (None, None)
+assert bench_mod.developer_tools({"PATH": stub}, tools=R("Library/Developer/CommandLineTools")) == (None, None), "the account can write to it"
 # A review tool's sandbox refuses every checkout of the change's repository, whichever of them the key names,
 # its shared git folder, and the home folder by the account as well as by $HOME.
 linked = os.path.join(work, "elsewhere", "linked\rwith a carriage return")   # read as bytes, not as text
