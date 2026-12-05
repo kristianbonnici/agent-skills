@@ -602,39 +602,57 @@ def developer_tools(env, tools=COMMAND_LINE_TOOLS, root=os.sep):
     names in the reviewer's environment (the Xcode app that holds it whole, whose tools use its other
     frameworks), if it has git that runs and the account can't write to it, nor to the folders it is in. (None, None) without one: /Applications,
     where Xcode is, admins can write to, and an install cut short may have left a folder without its tools."""
-    def has_git(folder):        # git that runs, and that the account can't write to nor to a folder above it
+    def has_git(folder, whole):     # git that runs, in what the sandbox reads, the account can't write to
         git = os.path.join(folder, "usr", "bin", "git")
-        return os.path.isfile(git) and os.access(git, os.X_OK) and not writable(git, root)
+        return (os.path.isfile(git) and os.access(git, os.X_OK) and not writable(git, root)
+                and inside(os.path.realpath(git), os.path.realpath(whole)))
 
-    if has_git(tools):
+    if has_git(tools, tools):
         return os.path.realpath(tools), os.path.realpath(tools)
     try:
         done = subprocess.run(["xcode-select", "-p"], capture_output=True, text=True, env=env, timeout=60)
     except (OSError, subprocess.SubprocessError):
         return None, None
-    found = done.stdout.strip() if done.returncode == 0 else ""
-    if not found or not has_git(found):
-        return None, None
-    found = os.path.realpath(found)
+    found = os.path.realpath(done.stdout.strip()) if done.returncode == 0 and done.stdout.strip() else ""
     app = found.rfind(".app" + os.sep)          # the app that holds it, not one it is in
     whole = found[:app + 4] if app >= 0 else found
-    return (None, None) if writable(whole, root) else (found, whole)
+    if not found or not has_git(found, whole) or writable(whole, root):
+        return None, None
+    return found, whole
 
 
-def exposed(folder):
+def writable_mounts():
+    """The folders another volume is mounted on, but those mounted read-only, from mount(8)."""
+    try:
+        done = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Refused(f"a review tool's sandbox can't tell what volumes are mounted: {error}")
+    if done.returncode:
+        raise Refused(f"a review tool's sandbox can't tell what volumes are mounted: {done.stderr.strip()[:200]}")
+    found = []
+    for line in done.stdout.splitlines():
+        mounted = re.match(r"^.+? on (/.*) \(([^()]*)\)$", line)
+        if mounted and "read-only" not in mounted.group(2).split(", "):
+            found.append(os.path.realpath(mounted.group(1)))
+    return found
+
+
+def exposed(folder, mounts=()):
     """The folders and files in folder the account can write to: any of its sessions may have left an answer in
     one. None on a volume mounted read-only (the sealed system volume, a cryptex) or on the device file system
     (/dev), where no file can be made and /dev/fd lists the looking process's own. Devices (/dev/null) and
     links aren't counted: a device holds no file, and a link's target is under the rule for its own path. A
     folder found is not looked into: it is left out whole. Nor is one that can't be looked into (it can't be
     listed, or another volume is mounted on it): what is in it is unknown, so it is left out too. Looked for
-    again for each review: a folder may have changed since the last."""
+    again for each review: a folder may have changed since the last. A volume mounted in it that isn't
+    read-only (mounts) is left out even when the folder is on a read-only one. One that can't be looked at at
+    all is left out whole."""
+    found = [place for place in mounts if place != folder and inside(place, folder)]
     try:
         if os.statvfs(folder).f_flag & os.ST_RDONLY or os.stat(folder).st_dev == os.stat("/dev").st_dev:
-            return ()
+            return tuple(found)
     except OSError:
-        return ()
-    found = []
+        return (folder,)
     for top, folders, files in os.walk(folder, onerror=lambda error: found.append(error.filename)):
         for name in folders + files:
             place = os.path.join(top, name)
@@ -666,7 +684,7 @@ def granted(folder, bad):
     return parts
 
 
-def sandbox_reads(denied, work, temp=None, root=os.sep, system=None):
+def sandbox_reads(denied, work, temp=None, root=os.sep, system=None, mounts=None):
     """What a review tool's sandbox reads: (readable, refused). Readable: the system's folders, where its
     commands and their libraries are, the copy, and the review's own temp folder. Refused: everything else,
     the denied places included. Not a list of places known to be private: the shared temp folders hold
@@ -687,7 +705,8 @@ def sandbox_reads(denied, work, temp=None, root=os.sep, system=None):
         if within:      # one would be read inside the other: a more specific rule doesn't win in every host
             raise Refused(f"{place} and {within} overlap, and a review tool's sandbox has to refuse the one and "
                           f"read the other: move one")
-    bad = sorted({place for folder in system for place in exposed(folder)})
+    mounts = writable_mounts() if mounts is None else mounts
+    bad = sorted({place for folder in system for place in exposed(folder, mounts)})
     system = [part for folder in system for part in granted(folder, bad)]
     own = sorted({os.path.abspath(work), os.path.realpath(work)}) + ([os.path.realpath(temp)] if temp else [])
     refused = set(denied)
@@ -801,10 +820,14 @@ def run(data, copies, scoring, name, given):
                     raise Refused(f"the temp folder ({tempfile.gettempdir()}) is inside {inner}, which a review tool "
                                   f"mustn't read: set TMPDIR to a folder outside it")
             readable, refused = sandbox_reads(denied, work, temp, system=(*SYSTEM_READS, tools))
+            git = os.path.realpath(os.path.join(developer, "usr", "bin", "git"))
+            if not any(inside(git, place) for place in readable):
+                raise Refused(f"{git}, the git Apple's tools run in a review tool's sandbox, isn't among what it reads")
             # The tool itself keeps its PATH (Codex's starts with node, from Homebrew); inside the sandbox a
             # command is found past the folders it can't read, and Apple's git uses the tools it can.
             sandbox = {"readable": readable, "refused": refused, "temp": temp, "developer": developer}
         report, last = os.path.join(folder, change + ".md"), os.path.join(logs, change + ".last")
+        part = report + ".part"         # the old report stays until this one is done: a stopped review keeps it
         text = brief(key, work, note, spec)
         argv, by_stdin, more_env = command(spec, text, work, last, note, sandbox)
         run_env = dict(reviewer_env(data, key, work), **more_env)
@@ -824,7 +847,7 @@ def run(data, copies, scoring, name, given):
         started = time.time()
         try:
             # The brief is read from a file, never written down a pipe that a reviewer may stop reading.
-            with open(report, "wb") as out, open(os.path.join(logs, change + ".err"), "wb") as err, open(
+            with open(part, "wb") as out, open(os.path.join(logs, change + ".err"), "wb") as err, open(
                     sent if by_stdin else os.devnull, "rb") as given_in:
                 process = subprocess.Popen(argv, cwd=work, stdout=out, stderr=err, stdin=given_in, start_new_session=True,
                                            env=run_env)
@@ -834,11 +857,11 @@ def run(data, copies, scoring, name, given):
                     code, timed_out = stop(process), True
                 except BaseException:
                     stop(process)
-                    os.remove(report)
+                    os.remove(part)
                     raise
         except OSError as error:
-            if os.path.exists(report):
-                os.remove(report)
+            if os.path.exists(part):
+                os.remove(part)
             raise Refused(f"{name}'s review of {change} couldn't start: {error}")
         except KeyboardInterrupt:
             print(f"bench: stopped during {name}'s review of {change}; nothing of it is kept", file=sys.stderr)
@@ -851,10 +874,11 @@ def run(data, copies, scoring, name, given):
         if spec["kind"] in ("codex", "codex-review"):
             # Codex prints its whole session; its last message alone is the report, and without one there is none.
             if os.path.exists(last):
-                shutil.copyfile(last, report)
+                shutil.copyfile(last, part)
                 os.remove(last)
             else:
-                open(report, "wb").close()
+                open(part, "wb").close()
+        os.replace(part, report)
         size = os.path.getsize(report)
         result = {"model": name, "change": change, "seconds": round(time.time() - started), "returncode": code,
                   "timed_out": timed_out, "bytes": size, "set": found["version"], "commits": [key["base"], key["head"]],
