@@ -32,7 +32,7 @@ Read all of the source. Then write:
 
 Wait for the user's go-ahead on the plan when the source is long or the angle is unclear; otherwise go straight on.
 
-For each panel, pick one picture from [references/patterns.md](references/patterns.md) (a chain of steps, before and after, many into one, a loop back, a bar chart, a timeline...) or [references/diagrams.md](references/diagrams.md), by the claim it makes, not by which looks busiest. A panel whose point is a list can be three labelled boxes. Text inside drawings is a few words, never a sentence.
+For each panel, pick one picture from [references/patterns.md](references/patterns.md) (a chain of steps, before and after, many into one, a loop back, a bar chart, a timeline...) or [references/diagrams.md](references/diagrams.md), by the claim it makes, not by which looks busiest. A pattern snippet gives the layout; redraw any box standing for a tool, state or mechanism as that thing. A panel whose point is a list can be three small drawings of the items — plain labelled boxes only when the items have no recognizable form. Text inside drawings is a few words, never a sentence.
 
 ### A diagram
 
@@ -48,9 +48,9 @@ Pick the kind from the table at the top of [references/diagrams.md](references/d
 
 **Stay true to the source.** Every number, name and claim must be in the source. Attribute opinions ("the author argues..."). When you add your own illustration of a point, say so on the page ("a made-up example of how that could happen"). Leave out what you can't draw honestly rather than inventing a figure for it.
 
-**Draw what things actually are, mostly visually.** Represent tools, states and mechanisms as recognizable miniature artifacts — app windows with real content, diff strips, padlocks, gauges, notebooks, curved flows, and selective `hachure` fills — with short labels only where needed. Don't fall back to plain labelled boxes, ovals or bullet-list cards when a visual scene can carry the meaning.
+**Draw what things actually are, mostly visually.** Represent tools, states and mechanisms as recognizable miniature artifacts — app windows, diff strips, padlocks, gauges, notebooks, curved flows, and selective `hachure` fills — with short labels only where needed; take any text, counts or readings inside them from the source or the user (otherwise use placeholder `lines`, unmarked shapes, or a labelled made-up example). Don't fall back to plain labelled boxes, ovals or bullet-list cards when a visual scene can carry the meaning; keep labelled boxes where structure is the point (a flowchart, tree, table, sequence or boundary diagram) or when the user's request or example asks for them.
 
-**Keep detail in service of the point.** Never let decorative or concrete detail hijack what the picture is explaining. When a picture shows a general mechanism, draw its main shapes generically and keep any concrete example visually subordinate or separate; keep secondary links simple instead of adding workflow-specific clutter that isn't the picture's focus.
+**Keep detail in service of the point.** Never let decorative or concrete detail hijack what the picture is explaining. When a picture shows a general mechanism, draw each main shape as the kind of thing it is and keep any concrete names, contents or examples visually subordinate or separate; keep secondary links simple instead of adding workflow-specific clutter that isn't the picture's focus.
 
 Color carries meaning, the same way everywhere: green for good or the default path, orange for risk or what changed, red for failure, blue for the thing being acted on, purple for an agent or model, yellow for the single most important callout, cyan for data and storage. Gray is neutral. See [references/spec.md](references/spec.md) for the names. A dark picture is `"theme": "dark"`.
 
