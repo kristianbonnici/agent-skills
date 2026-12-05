@@ -1,55 +1,424 @@
 #!/usr/bin/env bash
 # Every skill has a version in its SKILL.md front matter (metadata.version, MAJOR.MINOR.PATCH), and
 # its changelog in docs/skills/<skill>/CHANGELOG.md starts with an entry for that version
-# (docs/VERSIONING.md).
+# (docs/VERSIONING.md). Also emits a soft size-budget warning (still exiting 0) when a SKILL.md
+# exceeds 20,480 bytes (20 KB) or 3,000 words, with its byte delta against HEAD or HEAD~1.
+#
+# Usage: skill-versions-test [--root DIR]
+# With --root DIR, checks only DIR. With no arguments, runs fixture unit tests first and then
+# checks this repository.
 set -euo pipefail
 
+script_path="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
-python3 -I - "$repo_root" <<'EOF'
-import re, sys
+
+target_root=""
+mode="default"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --root)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "Usage: $(basename "$0") [--root DIR]" >&2
+        exit 2
+      fi
+      target_root="$2"
+      mode="root"
+      shift 2
+      ;;
+    -h|--help)
+      echo "Usage: $(basename "$0") [--root DIR]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      echo "Usage: $(basename "$0") [--root DIR]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+python3 -I - "$mode" "$script_path" "${target_root:-$repo_root}" <<'EOF'
+import os
+import re
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
-root = Path(sys.argv[1])
-problems = []
-skills = sorted(root.glob("skills/*/SKILL.md"))
-if not skills:
-    problems.append("no skills found")
-for path in skills:
-    name = path.parent.name
-    text = path.read_text()
-    head = re.match(r"---\n(.*?)\n---\n", text, re.S)
-    if not head:
-        problems.append(f"{name}: no front matter")
-        continue
-    # metadata.version: a key directly under metadata, at its children's own indentation (a deeper
-    # "version" belongs to another key)
-    lines, version = head.group(1).splitlines(), None
-    if "metadata:" in lines:
-        children = []
-        for line in lines[lines.index("metadata:") + 1:]:
-            if line.strip() and not line[0].isspace():
-                break
-            if line.strip():
-                children.append(line)
-        depth = min((len(c) - len(c.lstrip()) for c in children), default=0)
-        for c in children:
-            found = re.fullmatch(r"version:[ \t]*['\"]?([^'\"\s]+)['\"]?[ \t]*", c[depth:]) if len(c) - len(c.lstrip()) == depth else None
-            if found:
-                version = found.group(1)
-    if not version:
-        problems.append(f"{name}: no metadata.version in its front matter")
-        continue
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-        problems.append(f"{name}: version {version!r} isn't MAJOR.MINOR.PATCH")
-    log = root / "docs" / "skills" / name / "CHANGELOG.md"
-    if not log.is_file():
-        problems.append(f"{name}: no {log.relative_to(root)}")
-        continue
-    newest = re.search(r"^## (\S+)", log.read_text(), re.M)
-    if not newest or newest.group(1) != version:
-        problems.append(f"{name}: the changelog's newest entry is {newest.group(1) if newest else 'missing'}, the skill says {version}")
-if problems:
-    print("\n".join(problems), file=sys.stderr)
-    sys.exit(1)
-print(f"skill versions: ok ({len(skills)} skills)")
+MAX_BYTES = 20_480
+MAX_WORDS = 3_000
+GIT_ENV_STRIP = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+)
+
+
+def clean_git_env():
+    return {k: v for k, v in os.environ.items() if k not in GIT_ENV_STRIP}
+
+
+def run_git(root, *args):
+    try:
+        return subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True,
+            env=clean_git_env(),
+        )
+    except OSError:
+        return None
+
+
+def inspect_git_repo(root):
+    top = run_git(root, "rev-parse", "--show-toplevel")
+    if top is None:
+        return "no_git", False
+    if top.returncode != 0:
+        return "not_git", False
+    try:
+        top_path = Path(top.stdout.decode("utf-8", errors="surrogateescape").strip()).resolve()
+        root_path = root.resolve()
+    except OSError:
+        return "not_git", False
+    if top_path != root_path:
+        return "not_git", False
+    head = run_git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    if head is None or head.returncode != 0:
+        return "no_head", False
+    parent = run_git(root, "rev-parse", "--verify", "--quiet", "HEAD~1^{commit}")
+    has_parent = parent is not None and parent.returncode == 0
+    return "ok", has_parent
+
+
+def git_blob_at(root, rev, rel_posix):
+    ls = run_git(root, "ls-tree", "-z", rev, "--", rel_posix)
+    if ls is None or ls.returncode != 0:
+        return "unavailable", None
+    if not ls.stdout:
+        return "absent", b""
+    entry = ls.stdout.split(b"\0", 1)[0]
+    header = entry.split(b"\t", 1)[0].decode("ascii", errors="replace").split()
+    if len(header) != 3 or header[1] != "blob" or header[0] not in ("100644", "100755"):
+        return "unavailable", None
+    blob = run_git(root, "cat-file", "blob", header[2])
+    if blob is None or blob.returncode != 0:
+        return "unavailable", None
+    return "blob", blob.stdout
+
+
+def format_delta(delta):
+    return f"{delta:+,} B"
+
+
+def byte_delta_note(root, repo_state, has_parent, rel_posix, raw_bytes):
+    if repo_state == "no_git":
+        return "n/a (git unavailable)"
+    if repo_state == "not_git":
+        return "n/a (not a git repo)"
+    if repo_state == "no_head":
+        return "n/a (no HEAD)"
+    head_state, head_data = git_blob_at(root, "HEAD", rel_posix)
+    if head_state == "unavailable":
+        return "n/a"
+    if head_state == "absent":
+        return f"{format_delta(len(raw_bytes))} vs HEAD"
+    if raw_bytes != head_data:
+        return f"{format_delta(len(raw_bytes) - len(head_data))} vs HEAD"
+    if not has_parent:
+        return "n/a (no HEAD~1)"
+    parent_state, parent_data = git_blob_at(root, "HEAD~1", rel_posix)
+    if parent_state == "unavailable":
+        return "n/a"
+    if parent_state == "absent":
+        return f"{format_delta(len(raw_bytes))} vs HEAD~1"
+    return f"{format_delta(len(raw_bytes) - len(parent_data))} vs HEAD~1"
+
+
+def size_warning(root, repo_state, has_parent, path, name, raw_bytes, text):
+    size_bytes = len(raw_bytes)
+    word_count = len(text.split())
+    exceeded = []
+    if size_bytes > MAX_BYTES:
+        exceeded.append("20 KB")
+    if word_count > MAX_WORDS:
+        exceeded.append("3,000 words")
+    if not exceeded:
+        return None
+    rel_posix = path.relative_to(root).as_posix()
+    delta = byte_delta_note(root, repo_state, has_parent, rel_posix, raw_bytes)
+    kb = size_bytes / 1024.0
+    limits = " and ".join(exceeded)
+    return (
+        f"WARN {name}: SKILL.md is {size_bytes:,} B ({kb:.1f} KB), "
+        f"{word_count:,} words (exceeds {limits}; delta: {delta})"
+    )
+
+
+def check_repo(root):
+    if not root.is_dir():
+        print(f"{root}: not a directory", file=sys.stderr)
+        return 1
+    problems = []
+    warnings = []
+    skills = sorted(root.glob("skills/*/SKILL.md"))
+    if not skills:
+        problems.append("no skills found")
+    repo_state, has_parent = inspect_git_repo(root) if skills else ("not_git", False)
+    for path in skills:
+        name = path.parent.name
+        raw_bytes = path.read_bytes()
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            problems.append(f"{name}: SKILL.md is not valid UTF-8")
+            continue
+        warn = size_warning(root, repo_state, has_parent, path, name, raw_bytes, text)
+        if warn:
+            warnings.append(warn)
+        head = re.match(r"---\n(.*?)\n---\n", text, re.S)
+        if not head:
+            problems.append(f"{name}: no front matter")
+            continue
+        # metadata.version: a key directly under metadata, at its children's own indentation (a deeper
+        # "version" belongs to another key)
+        lines, version = head.group(1).splitlines(), None
+        if "metadata:" in lines:
+            children = []
+            for line in lines[lines.index("metadata:") + 1:]:
+                if line.strip() and not line[0].isspace():
+                    break
+                if line.strip():
+                    children.append(line)
+            depth = min((len(c) - len(c.lstrip()) for c in children), default=0)
+            for c in children:
+                found = (
+                    re.fullmatch(r"version:[ \t]*['\"]?([^'\"\s]+)['\"]?[ \t]*", c[depth:])
+                    if len(c) - len(c.lstrip()) == depth
+                    else None
+                )
+                if found:
+                    version = found.group(1)
+        if not version:
+            problems.append(f"{name}: no metadata.version in its front matter")
+            continue
+        if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            problems.append(f"{name}: version {version!r} isn't MAJOR.MINOR.PATCH")
+        log = root / "docs" / "skills" / name / "CHANGELOG.md"
+        if not log.is_file():
+            problems.append(f"{name}: no {log.relative_to(root)}")
+            continue
+        newest = re.search(r"^## (\S+)", log.read_text(encoding="utf-8"), re.M)
+        if not newest or newest.group(1) != version:
+            problems.append(
+                f"{name}: the changelog's newest entry is "
+                f"{newest.group(1) if newest else 'missing'}, the skill says {version}"
+            )
+    for warn in warnings:
+        print(warn)
+    if problems:
+        print("\n".join(problems), file=sys.stderr)
+        return 1
+    print(f"skill versions: ok ({len(skills)} skills)")
+    return 0
+
+
+def write_skill(root, name, version, body, changelog_version=None):
+    skill_dir = root / "skills" / name
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    header = f"---\nname: {name}\nmetadata:\n  version: {version}\n---\n"
+    skill_path = skill_dir / "SKILL.md"
+    skill_path.write_bytes((header + body).encode("utf-8"))
+    if changelog_version is not False:
+        log_dir = root / "docs" / "skills" / name
+        log_dir.mkdir(parents=True, exist_ok=True)
+        ver = version if changelog_version is None else changelog_version
+        (log_dir / "CHANGELOG.md").write_text(
+            f"# {name} changelog\n\n## {ver} (2026-12-05)\n\n- Change.\n",
+            encoding="utf-8",
+        )
+    return skill_path
+
+
+def run_self_tests(script_path):
+    fixture_git_env = dict(
+        clean_git_env(),
+        GIT_CONFIG_GLOBAL="/dev/null",
+        GIT_CONFIG_NOSYSTEM="1",
+    )
+
+    def invoke(*args, extra_env=None):
+        env = dict(fixture_git_env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [script_path, *args],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def git(repo, *args):
+        done = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True,
+            text=True,
+            env=fixture_git_env,
+        )
+        assert done.returncode == 0, (args, done.stdout, done.stderr)
+        return done.stdout
+
+    def init_git(repo):
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "config", "user.email", "test@example.com")
+        git(repo, "config", "user.name", "Test")
+        git(repo, "config", "commit.gpgsign", "false")
+
+    with tempfile.TemporaryDirectory(prefix="skill-versions-test.") as tmp:
+        work = Path(tmp)
+
+        # 1. Under both thresholds (including exact 20,480 B and exact 3,000-word boundaries): no WARN.
+        under = work / "under"
+        write_skill(under, "tiny", "1.0.0", "Short skill body.\n")
+        # Exact 20,480 bytes, few words.
+        header_len = len("---\nname: exact-bytes\nmetadata:\n  version: 1.0.0\n---\n".encode("utf-8"))
+        exact_bytes_body = "x" * (MAX_BYTES - header_len - 1) + "\n"
+        p_bytes = write_skill(under, "exact-bytes", "1.0.0", exact_bytes_body)
+        assert len(p_bytes.read_bytes()) == MAX_BYTES
+        # Exact 3,000 words, well under 20,480 bytes.
+        header_words = len("---\nname: exact-words\nmetadata:\n  version: 1.0.0\n---\n".split())
+        exact_words_body = " ".join(["a"] * (MAX_WORDS - header_words)) + "\n"
+        p_words = write_skill(under, "exact-words", "1.0.0", exact_words_body)
+        assert len(p_words.read_text(encoding="utf-8").split()) == MAX_WORDS
+        assert len(p_words.read_bytes()) < MAX_BYTES
+
+        res = invoke("--root", str(under))
+        assert res.returncode == 0, (res.stdout, res.stderr)
+        assert "WARN" not in res.stdout and "WARN" not in res.stderr, (res.stdout, res.stderr)
+        assert "skill versions: ok (3 skills)" in res.stdout, res.stdout
+
+        # 2. Over byte budget only, over word budget only, over both, and multi-byte UTF-8 (non-git).
+        over = work / "over-nongit"
+        h_b = len("---\nname: bytes-only\nmetadata:\n  version: 1.0.0\n---\n".encode("utf-8"))
+        write_skill(over, "bytes-only", "1.0.0", "x" * (MAX_BYTES - h_b) + "\n")  # 20,481 B
+        h_w = len("---\nname: words-only\nmetadata:\n  version: 1.0.0\n---\n".split())
+        write_skill(over, "words-only", "1.0.0", " ".join(["a"] * (MAX_WORDS - h_w + 1)) + "\n")  # 3,001 words
+        write_skill(over, "both-over", "1.0.0", " ".join(["longword"] * 3_050) + "\n")
+        # Multi-byte UTF-8: 7,000 em-dashes = 7,000 chars (< 20,480) but 21,000+ bytes (> 20,480).
+        write_skill(over, "utf8-over", "1.0.0", ("—" * 7_000) + "\n")
+
+        res = invoke("--root", str(over))
+        assert res.returncode == 0, (res.stdout, res.stderr)
+        assert "skill versions: ok (4 skills)" in res.stdout, res.stdout
+        lines = {l.split(":")[0]: l for l in res.stdout.splitlines() if l.startswith("WARN ")}
+        assert "WARN bytes-only" in lines and "20,481 B (20.0 KB)" in lines["WARN bytes-only"], lines
+        assert "exceeds 20 KB; delta: n/a (not a git repo)" in lines["WARN bytes-only"], lines
+        assert "WARN words-only" in lines and "3,001 words" in lines["WARN words-only"], lines
+        assert "exceeds 3,000 words; delta: n/a (not a git repo)" in lines["WARN words-only"], lines
+        assert "WARN both-over" in lines and "exceeds 20 KB and 3,000 words; delta: n/a (not a git repo)" in lines["WARN both-over"], lines
+        assert "WARN utf8-over" in lines and "exceeds 20 KB; delta: n/a (not a git repo)" in lines["WARN utf8-over"], lines
+
+        # 3. Git lifecycle: unborn HEAD, single-commit no HEAD~1, working-tree deltas vs HEAD,
+        # committed deltas vs HEAD~1, untouched +0 B vs HEAD~1, nested non-git subdir isolation,
+        # and outer GIT_DIR isolation.
+        repo = work / "git-repo"
+        repo.mkdir()
+        init_git(repo)
+        p_big = write_skill(repo, "big-skill", "1.0.0", "x" * 21_000 + "\n")
+
+        # 3a. Unborn HEAD (0 commits).
+        res = invoke("--root", str(repo))
+        assert res.returncode == 0, (res.stdout, res.stderr)
+        assert "WARN big-skill:" in res.stdout and "delta: n/a (no HEAD)" in res.stdout, res.stdout
+
+        # 3b. Single commit (no HEAD~1), clean working tree.
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "initial")
+        res = invoke("--root", str(repo))
+        assert res.returncode == 0, (res.stdout, res.stderr)
+        assert "WARN big-skill:" in res.stdout and "delta: n/a (no HEAD~1)" in res.stdout, res.stdout
+
+        # 3c. Working-tree growth vs HEAD (+500 B).
+        p_big.write_bytes(p_big.read_bytes() + b"y" * 500)
+        res = invoke("--root", str(repo))
+        assert res.returncode == 0, (res.stdout, res.stderr)
+        assert "delta: +500 B vs HEAD)" in res.stdout, res.stdout
+
+        # 3d. Working-tree shrink vs HEAD (-200 B).
+        base_bytes = p_big.read_bytes()[:-500]
+        p_big.write_bytes(base_bytes[:-200])
+        res = invoke("--root", str(repo))
+        assert res.returncode == 0, (res.stdout, res.stderr)
+        assert "delta: -200 B vs HEAD)" in res.stdout, res.stdout
+
+        # 3e. Working-tree same-size content edit vs HEAD (+0 B vs HEAD).
+        edited_same_len = base_bytes[:-2] + b"z\n"
+        assert len(edited_same_len) == len(base_bytes) and edited_same_len != base_bytes
+        p_big.write_bytes(edited_same_len)
+        res = invoke("--root", str(repo))
+        assert res.returncode == 0, (res.stdout, res.stderr)
+        assert "delta: +0 B vs HEAD)" in res.stdout, res.stdout
+
+        # 3f. Untracked new large skill vs HEAD (+size B vs HEAD).
+        p_new = write_skill(repo, "new-big", "1.0.0", "n" * 21_000 + "\n")
+        new_size = len(p_new.read_bytes())
+        res = invoke("--root", str(repo))
+        assert res.returncode == 0, (res.stdout, res.stderr)
+        assert "WARN new-big:" in res.stdout and f"delta: +{new_size:,} B vs HEAD)" in res.stdout, res.stdout
+
+        # 3g. Committed growth vs HEAD~1 (+320 B) and newly committed skill (+new_size B vs HEAD~1).
+        p_big.write_bytes(base_bytes + b"g" * 320)
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "grow big-skill and add new-big")
+        res = invoke("--root", str(repo))
+        assert res.returncode == 0, (res.stdout, res.stderr)
+        assert "WARN big-skill:" in res.stdout and "delta: +320 B vs HEAD~1)" in res.stdout, res.stdout
+        assert "WARN new-big:" in res.stdout and f"delta: +{new_size:,} B vs HEAD~1)" in res.stdout, res.stdout
+
+        # 3h. Committed shrink vs HEAD~1 (-120 B) and untouched skill (+0 B vs HEAD~1).
+        p_big.write_bytes(p_big.read_bytes()[:-120])
+        git(repo, "add", ".")
+        git(repo, "commit", "-q", "-m", "trim big-skill")
+        res = invoke("--root", str(repo))
+        assert res.returncode == 0, (res.stdout, res.stderr)
+        assert "WARN big-skill:" in res.stdout and "delta: -120 B vs HEAD~1)" in res.stdout, res.stdout
+        assert "WARN new-big:" in res.stdout and "delta: +0 B vs HEAD~1)" in res.stdout, res.stdout
+
+        # 3i. Non-git subdir inside a git repo must not inherit the enclosing repo's HEAD.
+        nested = repo / "nested-fixture"
+        write_skill(nested, "nested-big", "1.0.0", "k" * 21_000 + "\n")
+        res = invoke("--root", str(nested))
+        assert res.returncode == 0, (res.stdout, res.stderr)
+        assert "WARN nested-big:" in res.stdout and "delta: n/a (not a git repo)" in res.stdout, res.stdout
+
+        # 3j. Outer GIT_DIR in the environment must not bleed into --root checks.
+        res = invoke("--root", str(over), extra_env={"GIT_DIR": str(repo / ".git")})
+        assert res.returncode == 0, (res.stdout, res.stderr)
+        assert "delta: n/a (not a git repo)" in res.stdout, res.stdout
+
+        # 4. Existing version/changelog failures still exit 1 (even on oversized skills).
+        bad = work / "bad-version"
+        write_skill(bad, "mismatch", "1.2.0", "m" * 21_000 + "\n", changelog_version="1.1.0")
+        res = invoke("--root", str(bad))
+        assert res.returncode == 1, (res.stdout, res.stderr)
+        assert "changelog's newest entry is 1.1.0, the skill says 1.2.0" in res.stderr, res.stderr
+        assert "WARN mismatch:" in res.stdout, res.stdout
+
+        missing_log = work / "missing-log"
+        write_skill(missing_log, "nolog", "1.0.0", "body\n", changelog_version=False)
+        res = invoke("--root", str(missing_log))
+        assert res.returncode == 1 and "no docs/skills/nolog/CHANGELOG.md" in res.stderr, (res.stdout, res.stderr)
+
+        # 5. CLI usage errors exit 2.
+        assert invoke("--unknown").returncode == 2
+        assert invoke("--root").returncode == 2
+
+
+mode, script_path, root_arg = sys.argv[1], sys.argv[2], sys.argv[3]
+if mode == "default":
+    run_self_tests(script_path)
+sys.exit(check_repo(Path(root_arg)))
 EOF

@@ -2,7 +2,7 @@
 name: skill-evolution
 description: Evolve agent skills from what runs teach them, with the owner deciding every change. Turn what went wrong with a skill into proposed changes the owner accepts or declines. Collect incidents (from a long-horizon-orchestrator run's ledger and finished metrics, what the user or you just saw, or outside evidence skill-evidence found), check each against the skill's current text and the record of earlier proposals, and propose every concrete rule change worth making, ranked by the cost it prevents, with its evidence and version bump. Never changes a skill without the owner's yes; an accepted proposal is applied with a version bump and the review gate. Use at the finish of an orchestrator run, whenever the user says a skill misbehaved or to "note this for the skill", when the owner moves to a newer model generation or asks whether the skills still fit one, and when they ask to see, apply or decline proposed skill changes.
 metadata:
-  version: 1.4.1
+  version: 1.5.0
 ---
 
 # Skill Evolution
@@ -46,7 +46,7 @@ For each incident:
 1. **Find the rule.** The skill, file and section that govern what happened. Read the current text, not your memory of it: the skill may have changed since.
 2. **Would a change have prevented it?** For outside evidence, which costs nothing yet: would the changed rule stand on better evidence than the current one? For a rule written for an older model: would the skill do as well without it on the new one, and on every other model that still runs it (skills are shared across hosts)? Say what the rule guarded against and which models you couldn't judge, and when unsure, soften it rather than remove it. If the text already covers it and was ignored, propose only a change that makes it hard to ignore: a script check instead of prose, the rule moved to where the agent reads it at that moment, a shorter rule. If nothing in a skill would have helped, record it as `seen` and stop.
 3. **Check the lessons** (`lessons show`). A proposal already `declined` comes back only with new evidence (a new incident of the same kind), and says it was declined before and why. One already `applied` that recurred is a lesson about that change: propose a fix to it. A `seen` entry of the same kind makes this a repeat: count it as evidence.
-4. **Write the change small.** The rule as it would read, one or two sentences, and where it goes. Prefer tightening or replacing a rule to adding one, and a script check to prose when the check is mechanical. Every line added to a skill costs every future run some context.
+4. **Write the change small.** The rule as it would read, one or two sentences, and where it goes. Prefer tightening or replacing a rule to adding one, and a script check to prose when the check is mechanical. For an already-large skill above the `SKILL.md` size budget (`>20 KB` or `>3,000 words`, warned by `tests/skill-versions-test`), propose replacing or tightening existing rules, moving rare fallback branches to `references/`, or a script check over appending more prose to `SKILL.md`. Every line added to a skill costs every future run some context.
 
 ## 4. Record and propose
 

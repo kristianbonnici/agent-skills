@@ -1,5 +1,9 @@
 # skill-evolution changelog
 
+## 1.5.0 (2026-12-05)
+
+- **Soft `SKILL.md` size-budget warning and lean-edit rule for large skills (`L-ZXPE`):** `tests/skill-versions-test` now emits a soft warning (still exiting `0`) whenever any `skills/*/SKILL.md` exceeds `20,480` bytes (`20 KB`) or `3,000` words, showing byte size, KB, word count, exceeded threshold(s), and byte delta against `HEAD` (when modified in the working tree) or `HEAD~1` (when committed, degrading gracefully when git history is unavailable). Section 3.4 ("Write the change small") now explicitly requires that proposals editing an already-large skill above the size budget prefer replacing or tightening existing rules, moving rare fallback branches to `references/`, or using a script check over appending more prose to `SKILL.md`. Why: across incremental proposals, long-lived skills grew well past 20 KB and 3,000 words without a visible size signal, increasing prompt context cost on every run.
+
 ## 1.4.1 (2026-12-05)
 
 - **Tighten run-wide cost-share completeness guards and read collected remote review records (1.4.0 review follow-ups; paired with `long-horizon-orchestrator 5.28.0`):** in Section 2 ("Post-run efficiency audit"), before applying the ~35%+ run-wide review cost-share threshold, now also require `totals.malformed == 0`, `totals.orchestrator_counted` true, and `totals.total > 0` alongside empty `totals.incomplete` and `totals.computers_missing` (falling back to complete task-level pairs and the other checks when any accounting gap exists), and inspect remote `review*/review.json` copies or compact per-round summaries collected at remote finish under `<run directory>/computers/<computer>/` or in the ledger before falling back to aggregated handoff Review tables with a coverage-gap note.
