@@ -119,7 +119,10 @@ place in that instant is left as it is for the next run, which fails until then.
 the file is missing; a bootstrap stopped then puts it back. `./scripts/manifest instructions` prints
 this computer's rows, each section as its path; it refuses a row with a section that has no file, a
 host the computer leaves out, a target written with a `..` step, or one file named twice for a
-computer.
+computer. For Antigravity instruction files directly under `~/.gemini/config/` or `~/.gemini/`,
+bootstrap also symlinks them into each existing T3 Code Antigravity provider folder
+(`~/.t3/userdata/providers/antigravity/*[/config]/`), doctor checks those links, and uninstall and
+orphan cleanup remove only links pointing to the built file.
 
 ### Keeping computers in step
 
