@@ -5,12 +5,13 @@ SKILL.md (section 6) says when to use it, and references/record.md what a record
 
 Usage:
   review-records table [--forbid-instance <id>]... <record folder>
+  review-records check-next <record folder>
   review-records totals [--since <YYYY-MM-DD>] [--json]
 
 table: reads <record folder>/review.json and prints the Review section's first lines: the start of
-the verdict line, the table, the "Tagged lower", "Replies", "Skipped", "Incident" and "Duration"
-lines when there is something to say, and a "Record" line with the folder's path. It first checks
-the record:
+the verdict line, the table, the "Tagged lower", "Replies", "Skipped", "Incident", "Duration" and
+"Non-blocker cap exceeded" lines when there is something to say, and a "Record" line with the
+folder's path. It first checks the record:
   - every field and tag it knows, and each finding's reviewer among the reviewers;
   - each report file in the folder, and not empty;
   - a reason wherever the author's tag is lower than the reviewer's;
@@ -23,7 +24,15 @@ the record:
     any --forbid-instance <id> flag, requiring "provider_instance" on reviewers and on every
     "skipped" entry without "launched": false from review-gate 8.15.0 whenever excluded instances
     are enforced, and requiring each "incidents[]" entry to name an instance in "excluded_instances".
-A record that fails prints what it lacks, one line each, and no table.
+A record that fails prints what it lacks, one line each, and no table. When a valid record contains
+extra numbered rounds after blockers hit 0 or any follow-up fixed in-gate outside round 1 alongside
+a round-1 blocker, table still exits 0 and prints a "Non-blocker cap exceeded" diagnostic line.
+
+check-next: reads <record folder>/review.json before launching round 2+ and checks whether another
+numbered re-review round may start. Prints "OK: ..." (exit 0) when the latest numbered round (or a
+post-round visual look) has at least one blocker, the 5-round limit isn't reached, and no
+non-blocker cap breach is present; prints "STOP: ..." (exit 1) otherwise. Exits 64 on a missing,
+unreadable, or invalid record.
 
 totals: reads every record under ${XDG_STATE_HOME:-~/.local/state}/agent-skills:
   - long-horizon-orchestrator/<run>/<task>/review/review.json (and review-2/, review-3/ ...);
@@ -49,7 +58,7 @@ prints the same totals as JSON.
 
 It only reads. Links are never followed.
 
-Exit 0: done; 64: a mistake in the command, or (table) a record that fails its check.
+Exit 0: done (or check-next: OK to proceed); 1: check-next STOP (do not launch another numbered round); 64: a mistake in the command, or a record that fails its check.
 """
 
 import datetime
@@ -79,6 +88,7 @@ RECORD_FOLDER = re.compile(r"^review(-[1-9]\d*)?$")
 POS_INT_KEY = re.compile(r"\A[1-9][0-9]{0,5}\Z")
 MAX_BYTES = 10 * 1024 * 1024
 MAX_MINUTES = 10000
+MAX_ROUNDS = 5
 
 
 def is_int(value):
@@ -349,6 +359,209 @@ def round_count(record):
     return len(numbers)
 
 
+def finding_look_labels(finding, rev_rounds, rev_numbered, numbered_set):
+    """Named-look label(s) if `finding` came from a named look, or () if from a numbered round."""
+    round_num = finding["round"]
+    if round_num in rev_numbered:
+        return ()
+    looks = [r for r in rev_rounds if isinstance(r, str) and r != "reply"]
+    if not looks:
+        return ("named look",) if round_num not in numbered_set else ()
+    int_rounds = [r for r in rev_rounds if is_int(r)]
+    matched = None
+    if all(a < b for a, b in zip(int_rounds, int_rounds[1:])):
+        interval, prev_int = [], 0
+        for item in rev_rounds:
+            if is_int(item):
+                if prev_int < round_num < item:
+                    matched = list(interval)
+                    break
+                prev_int = item
+                interval = []
+            elif isinstance(item, str) and item != "reply":
+                interval.append(item)
+        if matched is None and round_num > prev_int:
+            matched = list(interval)
+    candidates = matched if matched else looks
+    non_second = [label for label in candidates if label != "second opinion"]
+    if non_second:
+        candidates = non_second
+    return tuple(dict.fromkeys(candidates))
+
+
+def cap_diagnostics(record):
+    """Classify non-blocker cap breaches and whether another numbered round may start.
+
+    Shared by check-next, table, and totals so every view applies the exact same rules:
+      - follow-ups may be fixed in-gate (carry "commit") only in numbered round 1 alongside at least
+        one numbered round-1 blocker — never when round 1 has 0 blockers, never in round 2+, and
+        never in a named look;
+      - a numbered round after a prior numbered round with 0 blockers (and no intervening visual-look
+        blocker) is an extra zero-blocker round;
+      - check-next stops when there are no completed rounds yet, when the latest pass has 0 blockers
+        (or a post-round rebase look raised a blocker), when the 5-round limit is reached, or when
+        any cap breach is present.
+    """
+    rev_rounds = {r["name"]: r["rounds"] for r in record["reviewers"]}
+    rev_numbered = {name: {x for x in rounds if is_int(x)} for name, rounds in rev_rounds.items()}
+    numbered_rounds = sorted({r for rs in rev_numbered.values() for r in rs})
+    numbered_set = set(numbered_rounds)
+
+    numbered_blockers = {}
+    visual_look_blockers = {}
+    rebase_look_blockers = {}
+    fixed_fu_entries = {}
+
+    for finding in record["findings"]:
+        r = finding["round"]
+        fid = finding["id"]
+        rev = finding["reviewer"]
+        looks = finding_look_labels(finding, rev_rounds.get(rev, ()), rev_numbered.get(rev, set()), numbered_set)
+        is_look = bool(looks)
+
+        if finding["tag"] == "blocker":
+            if not is_look:
+                numbered_blockers.setdefault(r, set()).add(fid)
+            else:
+                if "visual look" in looks:
+                    visual_look_blockers.setdefault(r, set()).add(fid)
+                if "rebase look" in looks and "visual look" not in looks:
+                    rebase_look_blockers.setdefault(r, set()).add(fid)
+        elif finding["tag"] == "follow-up" and finding.get("commit") is not None:
+            slot = fixed_fu_entries.setdefault((r, fid), {"numbered": False, "looks": []})
+            if is_look:
+                for label in looks:
+                    if label not in slot["looks"]:
+                        slot["looks"].append(label)
+            else:
+                slot["numbered"] = True
+
+    round1_has_blocker = 1 in numbered_set and bool(numbered_blockers.get(1))
+
+    fixed_follow_ups = []
+    for (r, fid), info in sorted(fixed_fu_entries.items()):
+        if info["looks"] and not info["numbered"]:
+            fixed_follow_ups.append({"id": fid, "round": r, "where": "/".join(info["looks"])})
+        elif r == 1:
+            if info["looks"]:
+                fixed_follow_ups.append({"id": fid, "round": r, "where": "/".join(info["looks"])})
+            elif not round1_has_blocker:
+                fixed_follow_ups.append({"id": fid, "round": r, "where": "round 1 with 0 round-1 blockers"})
+        else:
+            fixed_follow_ups.append({"id": fid, "round": r, "where": f"round {r}"})
+
+    extra_rounds = []
+    for prev, curr in zip(numbered_rounds, numbered_rounds[1:]):
+        prev_blockers = bool(numbered_blockers.get(prev))
+        intervening_visual = any(
+            bool(visual_look_blockers.get(lr))
+            for lr in visual_look_blockers
+            if prev < lr < curr
+        )
+        if not prev_blockers and not intervening_visual:
+            extra_rounds.append((curr, prev))
+
+    breached = bool(extra_rounds or fixed_follow_ups)
+
+    stop_reasons = []
+    latest_round = numbered_rounds[-1] if numbered_rounds else None
+    latest_blockers = 0
+    latest_is_visual_look = False
+    latest_look_round = None
+
+    if latest_round is None:
+        stop_reasons.append("no completed numbered round yet (0 rounds)")
+    else:
+        post_visual = [lr for lr in sorted(visual_look_blockers) if lr > latest_round and visual_look_blockers[lr]]
+        post_rebase = [lr for lr in sorted(rebase_look_blockers) if lr > latest_round and rebase_look_blockers[lr]]
+        if post_rebase and (not post_visual or post_rebase[-1] >= post_visual[-1]):
+            lr = post_rebase[-1]
+            n = len(rebase_look_blockers[lr])
+            word = "blocker" if n == 1 else "blockers"
+            stop_reasons.append(
+                f"rebase look (round {lr}) found {n} {word}; stop instead of launching another numbered round"
+            )
+        elif post_visual:
+            latest_is_visual_look = True
+            latest_look_round = post_visual[-1]
+            latest_blockers = len(visual_look_blockers[latest_look_round])
+        else:
+            latest_blockers = len(numbered_blockers.get(latest_round, ()))
+            if latest_blockers == 0:
+                stop_reasons.append(
+                    f"latest numbered round (round {latest_round}) has 0 blockers; code-review fix cycle is over"
+                )
+        if len(numbered_rounds) >= MAX_ROUNDS and latest_blockers > 0:
+            stop_reasons.append(
+                f"reached the {MAX_ROUNDS}-round limit ({len(numbered_rounds)} numbered rounds); "
+                "stop instead of launching another numbered round"
+            )
+
+    for curr, prev in extra_rounds:
+        stop_reasons.append(f"extra numbered round {curr} ran after 0 blockers in round {prev}")
+    for item in fixed_follow_ups:
+        stop_reasons.append(
+            f"follow-up #{item['id']} fixed in-gate in {one_line(item['where'])} "
+            "(follow-ups may only be fixed in round 1 alongside a round-1 blocker)"
+        )
+
+    return {
+        "numbered_rounds": numbered_rounds,
+        "latest_round": latest_round,
+        "latest_blockers": latest_blockers,
+        "latest_is_visual_look": latest_is_visual_look,
+        "latest_look_round": latest_look_round,
+        "extra_rounds": extra_rounds,
+        "fixed_follow_ups": fixed_follow_ups,
+        "breached": breached,
+        "stop_reasons": stop_reasons,
+    }
+
+
+def format_cap_breach(diag):
+    """Human-readable summary of cap breaches for table's diagnostic line."""
+    parts = []
+    extra = diag["extra_rounds"]
+    if extra:
+        word = "round" if len(extra) == 1 else "rounds"
+        detail = ", ".join(f"round {curr} after round {prev}" for curr, prev in extra)
+        parts.append(f"{len(extra)} extra {word} after 0 blockers ({detail})")
+    fixed = diag["fixed_follow_ups"]
+    if fixed:
+        word = "follow-up" if len(fixed) == 1 else "follow-ups"
+        detail = ", ".join(f"#{item['id']} in {one_line(item['where'])}" for item in fixed)
+        parts.append(f"{len(fixed)} {word} fixed outside cap ({detail})")
+    return "; ".join(parts)
+
+
+def check_next(folder):
+    record = read_json(os.path.join(folder, "review.json"))
+    problems = [record] if isinstance(record, str) else shape_problems(record)
+    if problems:
+        print(f"{folder}: the record fails its check:", file=sys.stderr)
+        for problem in problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return 64
+    diag = cap_diagnostics(record)
+    reasons = diag["stop_reasons"]
+    if reasons:
+        if len(reasons) == 1:
+            print(f"STOP: {reasons[0]}.")
+        else:
+            print("STOP: do not launch another numbered round:")
+            for reason in reasons:
+                print(f"  - {reason}")
+        return 1
+    n = diag["latest_blockers"]
+    word = "blocker" if n == 1 else "blockers"
+    if diag["latest_is_visual_look"]:
+        where = f"visual look (round {diag['latest_look_round']})"
+    else:
+        where = f"round {diag['latest_round']}"
+    print(f"OK: {where} has {n} {word} and no non-blocker cap breach; proceed to re-review if fixes changed logic.")
+    return 0
+
+
 def counts(record, canonical=False):
     """Each reviewer's findings by the author's tag, and the defects only that reviewer raised. A
     reviewer launched only to answer about a tag reviewed nothing and has no row. With canonical=True,
@@ -456,6 +669,10 @@ def table(folder, forbidden_instances=None):
         suffix = f" ({fmt_minutes(sum(round_minutes.values()))} total)" if len(parts) > 1 else ""
         print()
         print(f"*Duration: {', '.join(parts)}{suffix}.*")
+    diag = cap_diagnostics(record)
+    if diag["breached"]:
+        print()
+        print(f"*Non-blocker cap exceeded: {format_cap_breach(diag)}.*")
     print()
     print(f"*Record: {one_line(os.path.abspath(folder))}.*")
     return 0
@@ -552,11 +769,15 @@ def gate_from_record(folder):
         if "minutes" in reviewer:
             label = reviewer_key(reviewer["name"])
             reviewer_minutes[label] = reviewer_minutes.get(label, 0.0) + float(reviewer["minutes"])
+    cap = cap_diagnostics(record)
     return {"source": "record", "date": record["date"], "level": record["level"],
             "result": record["result"], "rounds": round_count(record), "rows": rows,
             "tagged": len(tagged), "differed": len(differed), "changes": changes, "lowered_checked": how,
             "replies": replies(record), "round_minutes_total": round_minutes_total,
-            "reviewer_minutes": reviewer_minutes}
+            "reviewer_minutes": reviewer_minutes,
+            "cap_breached": cap["breached"],
+            "cap_extra_rounds": len(cap["extra_rounds"]),
+            "cap_fixed_follow_ups": len(cap["fixed_follow_ups"])}
 
 
 def number(cell_text):
@@ -639,7 +860,7 @@ def record_named(lines, end):
     """The "Record" line that follows the table ending at `end`, before anything else starts: the
     last three names of its path, the folder it ends in last ("" where the path is shorter).
     (None, None, None) when there is no such line."""
-    for line in lines[end:end + 15]:
+    for line in lines[end:end + 20]:
         if TABLE_START.match(line) or line.startswith("#") or VERDICT.match(line):
             break
         found = RECORD_LINE.match(line)
@@ -676,7 +897,8 @@ def table_gate(lines, start, end, header, columns, changed, verdict):
             "level": verdict.group(1).lower() if verdict else "unknown", "result": "unknown",
             "rounds": rounds if stated is None else stated, "rows": rows,
             "tagged": 0, "differed": 0, "changes": {}, "lowered_checked": {}, "replies": {},
-            "round_minutes_total": None, "reviewer_minutes": {}}
+            "round_minutes_total": None, "reviewer_minutes": {},
+            "cap_breached": False, "cap_extra_rounds": 0, "cap_fixed_follow_ups": 0}
 
 
 def add(counter, key, amount=1):
@@ -710,6 +932,7 @@ def totals(since, as_json):
               "levels": {}, "results": {}, "rounds": {}, "reviewers": {},
               "tagged_by_reviewer": 0, "differed": 0, "changed_tags": {}, "lowered_checked": {}, "replies": {},
               "durations": {"gates": 0, "total_round_minutes": 0.0, "reviewers": {}},
+              "non_blocker_cap": {"gates": 0, "extra_rounds": 0, "fixed_follow_ups": 0},
               "unread": unread}
     raw_round_minutes = 0.0
     raw_reviewer_minutes = {}
@@ -730,6 +953,10 @@ def totals(since, as_json):
         if gate["round_minutes_total"] is not None:
             result["durations"]["gates"] += 1
             raw_round_minutes += gate["round_minutes_total"]
+        if gate["cap_breached"]:
+            result["non_blocker_cap"]["gates"] += 1
+            result["non_blocker_cap"]["extra_rounds"] += gate["cap_extra_rounds"]
+            result["non_blocker_cap"]["fixed_follow_ups"] += gate["cap_fixed_follow_ups"]
         for rname, mins in gate["reviewer_minutes"].items():
             entry = raw_reviewer_minutes.setdefault(rname, {"reviews": 0, "total_minutes": 0.0})
             entry["reviews"] += 1
@@ -771,6 +998,17 @@ def totals(since, as_json):
             avg = raw_round_minutes / result["durations"]["gates"]
             print(f"Duration (review.json with round_minutes): {result['durations']['gates']} gates, "
                   f"avg {fmt_minutes(avg)} ({fmt_minutes(result['durations']['total_round_minutes'])} total).")
+        cap = result["non_blocker_cap"]
+        if cap["gates"]:
+            cap_parts = []
+            if cap["extra_rounds"]:
+                word = "round" if cap["extra_rounds"] == 1 else "rounds"
+                cap_parts.append(f"{cap['extra_rounds']} extra {word} after 0 blockers")
+            if cap["fixed_follow_ups"]:
+                word = "follow-up" if cap["fixed_follow_ups"] == 1 else "follow-ups"
+                cap_parts.append(f"{cap['fixed_follow_ups']} {word} fixed outside cap")
+            gate_word = "gate" if cap["gates"] == 1 else "gates"
+            print(f"Non-blocker cap exceeded (review.json only): {cap['gates']} {gate_word} ({'; '.join(cap_parts)}).")
         print()
         titles = ("Reviewer", "Reviews", "Blockers", "Follow-ups", "Must-fix", "Nits", "Pre-existing",
                   "Rejected", "Unique")
@@ -836,6 +1074,15 @@ def main(argv):
                 break
         if ok and folder is not None:
             return table(folder, forbidden_instances=forbidden)
+    if argv and argv[0] == "check-next":
+        rest = argv[1:]
+        folder = None
+        if len(rest) == 1 and rest[0] and not rest[0].startswith("--"):
+            folder = rest[0]
+        elif len(rest) == 2 and rest[0] == "--" and rest[1]:
+            folder = rest[1]
+        if folder is not None:
+            return check_next(folder)
     if argv and argv[0] == "totals":
         rest, since, as_json = argv[1:], None, False
         while rest:

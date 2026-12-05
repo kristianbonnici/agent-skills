@@ -59,6 +59,8 @@ assert "*Tagged lower than the reviewer's blocker or follow-up: <n> (<n> rejecte
 assert "*Skipped: <model>: <why" in skill_text
 assert "*Incident: <model> (<provider_instance>): <why" in skill_text
 assert "*Duration: round 1 <m>m, round 2 <m>m (<total>m total).*" in skill_text
+assert "*Non-blocker cap exceeded:" in skill_text
+assert "scripts/review-records check-next <folder>" in skill_text
 assert "*Record: <the record folder's path>.*" in skill_text
 assert "*Replies on the blockers tagged lower: <n> agreed, <n> held, <n> no answer.*" in skill_text
 assert "*Replies on the blockers tagged lower: 1 agreed, 1 held, 0 no answer.*" in shown, shown
@@ -359,7 +361,7 @@ for place in [p for p in places(example) if p]:
         try:
             problems = module.shape_problems(record)
             if not problems:
-                module.counts(record), module.lowered_defects(record), module.round_count(record)
+                module.counts(record), module.lowered_defects(record), module.round_count(record), module.cap_diagnostics(record)
         except Exception as error:
             raise AssertionError((place, odd, repr(error)))
         assert isinstance(problems, list), (place, odd)
@@ -372,6 +374,8 @@ for args in ((), ("table",), ("table", ""), ("table", good, "extra"), ("table", 
              ("table", "--forbid-instance=", good), ("table", "--forbid-instance", "--", good),
              ("table", "--forbid-instance", "--forbid-instance=claudeAgent_api", good),
              ("table", "--forbid-instance", "-foo", good), ("table", "--unknown", good), ("table", "--"),
+             ("check-next",), ("check-next", ""), ("check-next", good, "extra"),
+             ("check-next", "--unknown", good), ("check-next", "--"), ("check-next", "--", ""),
              ("totals", "--since", "yesterday"), ("totals", "--all"), ("sum",)):
     done = run(*args)
     assert done.returncode == 64 and done.stderr.startswith("Usage:") and done.stdout == "", (args, done.stderr)
@@ -916,6 +920,7 @@ def snapshot():
     return files
 before = snapshot()
 run("totals"); run("totals", "--json"); run("table", os.path.join(runs, "run-1", "A", "review"))
+run("check-next", os.path.join(runs, "run-1", "A", "review"))
 assert before == snapshot()
 # Dedicated 8.6.0 state check: table keeps subscription attribution ("Antigravity Claude ...",
 # "Gemini 4 Neon, xhigh") while totals groups Antigravity Claude under Claude Opus/Sonnet 5.5,
@@ -1020,6 +1025,269 @@ conflict_failover["findings"] = [
 cf_dir = save(os.path.join(work, "bad", "bucket-reply-conflict"), conflict_failover)
 cf_res = subprocess.run([sys.executable, "-I", script, "table", cf_dir], capture_output=True, text=True, env=env860, timeout=60)
 assert cf_res.returncode == 64 and "has another reply from the same reviewer in round 1" in cf_res.stderr, (cf_res.returncode, cf_res.stderr)
+
+# 8.18.0 mechanical non-blocker cap check (L-DW4J): check-next, table, and totals share cap_diagnostics().
+def base_cap(reviewers, findings, result="passed"):
+    rec = copy.deepcopy(clean)
+    rec["gate"], rec["date"], rec["result"] = "8.18.0", "2026-12-05", result
+    rec["reviewers"], rec["findings"] = reviewers, findings
+    return rec
+
+sol_r1 = {"name": "Codex GPT-6.2 Sol, medium", "rounds": [1], "reports": ["round-1-sol.md"]}
+sonnet_r1 = {"name": "Claude Sonnet 5.5, high", "rounds": [1], "reports": ["round-1-sonnet.md"]}
+
+# 1. R1 with 0 blockers (and with a no-logic nit fixed): check-next -> STOP, table clean.
+r1_zero = base_cap([sol_r1], [
+    {"id": 1, "round": 1, "reviewer": sol_r1["name"], "reviewer_tag": "nit", "tag": "nit",
+     "checked": "read", "commit": "a1b2c3d", "title": "Fix typo in message"},
+])
+r1_zero_dir = save(os.path.join(work, "cap", "r1-zero"), r1_zero)
+cn = run("check-next", r1_zero_dir)
+assert cn.returncode == 1 and cn.stdout.startswith("STOP:") and "round 1) has 0 blockers" in cn.stdout and cn.stderr == "", (cn.returncode, cn.stdout, cn.stderr)
+tb = run("table", r1_zero_dir)
+assert tb.returncode == 0 and "*Non-blocker cap exceeded:" not in tb.stdout, (tb.returncode, tb.stdout, tb.stderr)
+
+# 2. R1 with blocker + cheap follow-up fixed (even raised by another reviewer in R1): check-next -> OK, table clean.
+r1_ok = base_cap([sol_r1, sonnet_r1], [
+    {"id": 1, "round": 1, "reviewer": sol_r1["name"], "reviewer_tag": "blocker", "tag": "blocker",
+     "checked": "test", "commit": "a1b2c3d", "title": "Fix crash on empty input"},
+    {"id": 2, "round": 1, "reviewer": sonnet_r1["name"], "reviewer_tag": "follow-up", "tag": "follow-up",
+     "checked": "read", "commit": "b2c3d4e", "title": "Guard rare overflow edge case"},
+])
+r1_ok_dir = save(os.path.join(work, "cap", "r1-blocker-fu"), r1_ok)
+cn = run("check-next", r1_ok_dir)
+assert cn.returncode == 0 and cn.stdout.startswith("OK: round 1 has 1 blocker") and cn.stderr == "", (cn.returncode, cn.stdout, cn.stderr)
+tb = run("table", r1_ok_dir)
+assert tb.returncode == 0 and "*Non-blocker cap exceeded:" not in tb.stdout, (tb.returncode, tb.stdout, tb.stderr)
+
+# 3. R1 with 0 blockers + follow-up fixed (raised by two reviewers -> counted once): STOP + table diagnostic.
+r1_fu_breach = base_cap([sol_r1, sonnet_r1], [
+    {"id": 2, "round": 1, "reviewer": sol_r1["name"], "reviewer_tag": "follow-up", "tag": "follow-up",
+     "checked": "read", "commit": "b2c3d4e", "title": "Rare corner case"},
+    {"id": 2, "round": 1, "reviewer": sonnet_r1["name"], "reviewer_tag": "follow-up", "tag": "follow-up",
+     "checked": "read", "commit": "b2c3d4e", "title": "Rare corner case"},
+])
+r1_fu_dir = save(os.path.join(work, "cap", "r1-zero-fu"), r1_fu_breach)
+cn = run("check-next", r1_fu_dir)
+assert cn.returncode == 1 and cn.stdout.startswith("STOP:") and "0 blockers" in cn.stdout and "follow-up #2 fixed in-gate in round 1 with 0 round-1 blockers" in cn.stdout, (cn.returncode, cn.stdout)
+tb = run("table", r1_fu_dir)
+assert tb.returncode == 0 and "*Non-blocker cap exceeded: 1 follow-up fixed outside cap (#2 in round 1 with 0 round-1 blockers).*" in tb.stdout, (tb.returncode, tb.stdout)
+
+# 4. R2 with blocker + follow-up fixed: check-next -> STOP + table diagnostic.
+sol_r12 = {"name": "Codex GPT-6.2 Sol, medium", "rounds": [1, 2], "reports": ["round-1-sol.md", "round-2-sol.md"]}
+r2_fu_breach = base_cap([sol_r12], [
+    {"id": 1, "round": 1, "reviewer": sol_r12["name"], "reviewer_tag": "blocker", "tag": "blocker",
+     "checked": "test", "commit": "a1b2c3d", "title": "R1 blocker"},
+    {"id": 2, "round": 2, "reviewer": sol_r12["name"], "reviewer_tag": "blocker", "tag": "blocker",
+     "checked": "test", "commit": "b2c3d4e", "title": "R2 blocker"},
+    {"id": 3, "round": 2, "reviewer": sol_r12["name"], "reviewer_tag": "follow-up", "tag": "follow-up",
+     "checked": "read", "commit": "c3d4e5f", "title": "R2 follow-up"},
+])
+r2_fu_dir = save(os.path.join(work, "cap", "r2-blocker-fu"), r2_fu_breach)
+cn = run("check-next", r2_fu_dir)
+assert cn.returncode == 1 and cn.stdout.startswith("STOP:") and "follow-up #3 fixed in-gate in round 2" in cn.stdout, (cn.returncode, cn.stdout)
+tb = run("table", r2_fu_dir)
+assert tb.returncode == 0 and "*Non-blocker cap exceeded: 1 follow-up fixed outside cap (#3 in round 2).*" in tb.stdout, (tb.returncode, tb.stdout)
+
+# 5. R2 with 0 blockers (clean 2-round convergence): check-next -> STOP, table clean.
+r2_clean = base_cap([sol_r12], [
+    {"id": 1, "round": 1, "reviewer": sol_r12["name"], "reviewer_tag": "blocker", "tag": "blocker",
+     "checked": "test", "commit": "a1b2c3d", "title": "R1 blocker"},
+    {"id": 2, "round": 2, "reviewer": sol_r12["name"], "reviewer_tag": "follow-up", "tag": "follow-up",
+     "checked": "read", "title": "R2 follow-up left open"},
+])
+r2_clean_dir = save(os.path.join(work, "cap", "r2-clean"), r2_clean)
+cn = run("check-next", r2_clean_dir)
+assert cn.returncode == 1 and cn.stdout.startswith("STOP:") and "round 2) has 0 blockers" in cn.stdout, (cn.returncode, cn.stdout)
+tb = run("table", r2_clean_dir)
+assert tb.returncode == 0 and "*Non-blocker cap exceeded:" not in tb.stdout, (tb.returncode, tb.stdout)
+
+# 6. Named looks (visual look and rebase look) with follow-up fixed: STOP + table diagnostic;
+#    also visual-look-only reviewer mistakenly tagging round=1, and ordered multi-look attribution.
+for look_name in ("visual look", "rebase look"):
+    look_rev = {"name": "Claude Sonnet 5.5, high", "rounds": [1, look_name],
+                "reports": ["round-1-sonnet.md", "look-1-sonnet.md"]}
+    rec_look = base_cap([look_rev], [
+        {"id": 1, "round": 1, "reviewer": look_rev["name"], "reviewer_tag": "blocker", "tag": "blocker",
+         "checked": "test", "commit": "a1b2c3d", "title": "R1 blocker"},
+        {"id": 2, "round": 2, "reviewer": look_rev["name"], "reviewer_tag": "follow-up", "tag": "follow-up",
+         "checked": "run", "commit": "b2c3d4e", "title": f"Follow-up in {look_name}"},
+    ])
+    ldir = save(os.path.join(work, "cap", look_name.replace(" ", "-")), rec_look)
+    cn = run("check-next", ldir)
+    assert cn.returncode == 1 and cn.stdout.startswith("STOP:") and f"follow-up #2 fixed in-gate in {look_name}" in cn.stdout, (look_name, cn.returncode, cn.stdout)
+    tb = run("table", ldir)
+    assert tb.returncode == 0 and f"*Non-blocker cap exceeded: 1 follow-up fixed outside cap (#2 in {look_name}).*" in tb.stdout, (look_name, tb.returncode, tb.stdout)
+
+# Reviewer that only ran visual look (no numbered round) raising a fixed follow-up with round=1 still caught.
+v_only_rev = {"name": "Claude Sonnet 5.5, high", "rounds": ["visual look"], "reports": ["look-1-sonnet.md"]}
+v_only_rec = base_cap([sol_r1, v_only_rev], [
+    {"id": 1, "round": 1, "reviewer": sol_r1["name"], "reviewer_tag": "blocker", "tag": "blocker",
+     "checked": "test", "commit": "a1b2c3d", "title": "R1 blocker"},
+    {"id": 2, "round": 1, "reviewer": v_only_rev["name"], "reviewer_tag": "follow-up", "tag": "follow-up",
+     "checked": "run", "commit": "b2c3d4e", "title": "Visual look follow-up"},
+])
+v_only_dir = save(os.path.join(work, "cap", "visual-only-r1"), v_only_rec)
+cn = run("check-next", v_only_dir)
+assert cn.returncode == 1 and "follow-up #2 fixed in-gate in visual look" in cn.stdout, (cn.returncode, cn.stdout)
+tb = run("table", v_only_dir)
+assert tb.returncode == 0 and "*Non-blocker cap exceeded: 1 follow-up fixed outside cap (#2 in visual look).*" in tb.stdout, tb.stdout
+
+# Visual look blocker after R1=0 authorizes re-review (check-next -> OK), and subsequent R3=0 is NOT an extra round.
+v_blk_rev = {"name": "Claude Sonnet 5.5, high", "rounds": [1, "visual look"],
+             "reports": ["round-1-sonnet.md", "look-1-sonnet.md"]}
+v_blk_rec = base_cap([v_blk_rev], [
+    {"id": 1, "round": 2, "reviewer": v_blk_rev["name"], "reviewer_tag": "blocker", "tag": "blocker",
+     "checked": "run", "commit": "b2c3d4e", "title": "Clipped button in visual look"},
+])
+v_blk_dir = save(os.path.join(work, "cap", "visual-blocker-after-r1-zero"), v_blk_rec)
+cn = run("check-next", v_blk_dir)
+assert cn.returncode == 0 and cn.stdout.startswith("OK: visual look (round 2) has 1 blocker"), (cn.returncode, cn.stdout)
+v_blk_r3 = copy.deepcopy(v_blk_rec)
+v_blk_r3["reviewers"][0]["rounds"] = [1, "visual look", 3]
+v_blk_r3["reviewers"][0]["reports"].append("round-3-sonnet.md")
+v_blk_r3_dir = save(os.path.join(work, "cap", "visual-blocker-r3-clean"), v_blk_r3)
+cn = run("check-next", v_blk_r3_dir)
+assert cn.returncode == 1 and "round 3) has 0 blockers" in cn.stdout, (cn.returncode, cn.stdout)
+tb = run("table", v_blk_r3_dir)
+assert tb.returncode == 0 and "*Non-blocker cap exceeded:" not in tb.stdout, tb.stdout
+
+# Rebase look blocker stops instead of launching another numbered round (including after an earlier visual look).
+rb_blk_rev = {"name": "Claude Sonnet 5.5, high", "rounds": [1, "visual look", 3, "rebase look"],
+              "reports": ["round-1-sonnet.md", "look-1-sonnet.md", "round-3-sonnet.md", "look-2-sonnet.md"]}
+rb_blk_rec = base_cap([rb_blk_rev], [
+    {"id": 1, "round": 2, "reviewer": rb_blk_rev["name"], "reviewer_tag": "blocker", "tag": "blocker",
+     "checked": "run", "commit": "b2c3d4e", "title": "Visual look blocker"},
+    {"id": 2, "round": 4, "reviewer": rb_blk_rev["name"], "reviewer_tag": "blocker", "tag": "blocker",
+     "checked": "test", "title": "Rebase conflict dropped guard"},
+], result="stopped")
+rb_blk_dir = save(os.path.join(work, "cap", "rebase-blocker"), rb_blk_rec)
+cn = run("check-next", rb_blk_dir)
+assert cn.returncode == 1 and "rebase look (round 4) found 1 blocker" in cn.stdout, (cn.returncode, cn.stdout)
+tb = run("table", rb_blk_dir)
+assert tb.returncode == 0 and "*Non-blocker cap exceeded:" not in tb.stdout, tb.stdout
+
+# 7. Multi-round records with extra zero-blocker rounds (R1=0->R2=0+FU, R1=1->R2=0->R3=0, R1=0->R2=1).
+extra_combined = base_cap([sol_r12], [
+    {"id": 1, "round": 1, "reviewer": sol_r12["name"], "reviewer_tag": "follow-up", "tag": "follow-up",
+     "checked": "read", "commit": "a1b2c3d", "title": "Follow-up fixed after 0 blockers"},
+])
+extra_combined_dir = save(os.path.join(work, "cap", "extra-combined"), extra_combined)
+cn = run("check-next", extra_combined_dir)
+assert cn.returncode == 1 and "extra numbered round 2 ran after 0 blockers in round 1" in cn.stdout and "follow-up #1" in cn.stdout, cn.stdout
+tb = run("table", extra_combined_dir)
+assert tb.returncode == 0 and "*Non-blocker cap exceeded: 1 extra round after 0 blockers (round 2 after round 1); 1 follow-up fixed outside cap (#1 in round 1 with 0 round-1 blockers).*" in tb.stdout, tb.stdout
+
+sol_r123 = {"name": "Codex GPT-6.2 Sol, medium", "rounds": [1, 2, 3],
+            "reports": ["round-1-sol.md", "round-2-sol.md", "round-3-sol.md"]}
+extra_r3 = base_cap([sol_r123], [
+    {"id": 1, "round": 1, "reviewer": sol_r123["name"], "reviewer_tag": "blocker", "tag": "blocker",
+     "checked": "test", "commit": "a1b2c3d", "title": "R1 blocker"},
+])
+extra_r3_dir = save(os.path.join(work, "cap", "extra-r3"), extra_r3)
+cn = run("check-next", extra_r3_dir)
+assert cn.returncode == 1 and "extra numbered round 3 ran after 0 blockers in round 2" in cn.stdout, cn.stdout
+tb = run("table", extra_r3_dir)
+assert tb.returncode == 0 and "*Non-blocker cap exceeded: 1 extra round after 0 blockers (round 3 after round 2).*" in tb.stdout, tb.stdout
+
+# R1=0 -> R2=1 (follow-up churn introduced a blocker in extra round 2): still flagged as extra round breach.
+extra_churn = base_cap([sol_r12], [
+    {"id": 1, "round": 2, "reviewer": sol_r12["name"], "reviewer_tag": "blocker", "tag": "blocker",
+     "checked": "test", "commit": "b2c3d4e", "title": "Regression in extra round"},
+])
+extra_churn_dir = save(os.path.join(work, "cap", "extra-churn"), extra_churn)
+cn = run("check-next", extra_churn_dir)
+assert cn.returncode == 1 and "extra numbered round 2 ran after 0 blockers in round 1" in cn.stdout, cn.stdout
+tb = run("table", extra_churn_dir)
+assert tb.returncode == 0 and "*Non-blocker cap exceeded: 1 extra round after 0 blockers (round 2 after round 1).*" in tb.stdout, tb.stdout
+
+# 8. Clean 3-round convergence (R1=2 blockers -> R2=1 blocker -> R3=0 blockers): no breach anywhere.
+conv_r2 = base_cap([sol_r12], [
+    {"id": 1, "round": 1, "reviewer": sol_r12["name"], "reviewer_tag": "blocker", "tag": "blocker",
+     "checked": "test", "commit": "a1b2c3d", "title": "Blocker 1"},
+    {"id": 2, "round": 1, "reviewer": sol_r12["name"], "reviewer_tag": "blocker", "tag": "blocker",
+     "checked": "test", "commit": "a1b2c3d", "title": "Blocker 2"},
+    {"id": 3, "round": 2, "reviewer": sol_r12["name"], "reviewer_tag": "blocker", "tag": "blocker",
+     "checked": "test", "commit": "b2c3d4e", "title": "Blocker 3"},
+])
+conv_r2_dir = save(os.path.join(work, "cap", "conv-r2"), conv_r2)
+cn = run("check-next", conv_r2_dir)
+assert cn.returncode == 0 and cn.stdout.startswith("OK: round 2 has 1 blocker"), (cn.returncode, cn.stdout)
+conv_r3 = copy.deepcopy(conv_r2)
+conv_r3["reviewers"][0]["rounds"] = [1, 2, 3]
+conv_r3["reviewers"][0]["reports"].append("round-3-sol.md")
+conv_r3_dir = save(os.path.join(work, "cap", "conv-r3"), conv_r3)
+cn = run("check-next", conv_r3_dir)
+assert cn.returncode == 1 and "round 3) has 0 blockers" in cn.stdout, cn.stdout
+tb = run("table", conv_r3_dir)
+assert tb.returncode == 0 and "*Non-blocker cap exceeded:" not in tb.stdout, tb.stdout
+
+# 9. 5-round limit reached with a blocker in round 5: check-next -> STOP, NOT a non-blocker cap breach in table.
+sol_r15 = {"name": "Codex GPT-6.2 Sol, medium", "rounds": [1, 2, 3, 4, 5],
+           "reports": [f"round-{i}-sol.md" for i in range(1, 6)]}
+five_rounds = base_cap([sol_r15], [
+    {"id": i, "round": i, "reviewer": sol_r15["name"], "reviewer_tag": "blocker", "tag": "blocker",
+     "checked": "test", "commit": f"{i:07x}", "title": f"Blocker {i}"}
+    for i in range(1, 6)
+], result="stopped")
+five_dir = save(os.path.join(work, "cap", "five-rounds"), five_rounds)
+cn = run("check-next", five_dir)
+assert cn.returncode == 1 and "reached the 5-round limit" in cn.stdout, (cn.returncode, cn.stdout)
+tb = run("table", five_dir)
+assert tb.returncode == 0 and "*Non-blocker cap exceeded:" not in tb.stdout, tb.stdout
+
+# 10. check-next edge cases: 0 rounds (no reviewer), reply-only, malformed/missing records, dash folder and --.
+cn_none = run("check-next", os.path.join(work, "none"))
+assert cn_none.returncode == 1 and "no completed numbered round yet (0 rounds)" in cn_none.stdout, (cn_none.returncode, cn_none.stdout)
+reply_only = base_cap([{"name": "Codex GPT-6.2 Sol, medium", "rounds": ["reply"], "reports": ["reply-1-sol.md"]}], [])
+cn_reply = run("check-next", save(os.path.join(work, "cap", "reply-only"), reply_only))
+assert cn_reply.returncode == 1 and "no completed numbered round yet (0 rounds)" in cn_reply.stdout, (cn_reply.returncode, cn_reply.stdout)
+for bad_dir, expected_err in (
+    (os.path.join(work, "nowhere"), "no review.json"),
+    (os.path.join(work, "bad", "not-json"), "isn't valid JSON"),
+    (os.path.join(work, "bad", "no-author"), '"author" is missing or empty'),
+):
+    cn_bad = run("check-next", bad_dir)
+    assert cn_bad.returncode == 64 and cn_bad.stdout == "" and expected_err in cn_bad.stderr, (bad_dir, cn_bad.returncode, cn_bad.stdout, cn_bad.stderr)
+cn_dash = subprocess.run([sys.executable, "-I", script, "check-next", "-review"],
+                         capture_output=True, text=True, env=env, cwd=work, timeout=60)
+assert cn_dash.returncode == 1 and "round 1) has 0 blockers" in cn_dash.stdout, (cn_dash.returncode, cn_dash.stdout, cn_dash.stderr)
+cn_sep = run("check-next", "--", r1_ok_dir)
+assert cn_sep.returncode == 0 and cn_sep.stdout.startswith("OK:"), (cn_sep.returncode, cn_sep.stdout, cn_sep.stderr)
+
+# 11. Dedicated 8.18.0 totals state check: clean state omits cap line; breached state surfaces aggregate line + JSON,
+#     and a handoff with every optional diagnostic line (including Non-blocker cap exceeded) still links to its record.
+state818_clean = os.path.join(work, "state-818-clean")
+env818_clean = dict(os.environ, XDG_STATE_HOME=state818_clean)
+save(os.path.join(state818_clean, "agent-skills", "review-gate", "20261205-0100-app"), conv_r3)
+t818_clean_plain = subprocess.run([sys.executable, "-I", script, "totals"], capture_output=True, text=True, env=env818_clean, timeout=60)
+assert t818_clean_plain.returncode == 0 and "Non-blocker cap exceeded" not in t818_clean_plain.stdout, t818_clean_plain.stdout
+t818_clean_json = subprocess.run([sys.executable, "-I", script, "totals", "--json"], capture_output=True, text=True, env=env818_clean, timeout=60)
+assert json.loads(t818_clean_json.stdout)["non_blocker_cap"] == {"gates": 0, "extra_rounds": 0, "fixed_follow_ups": 0}
+
+state818 = os.path.join(work, "state-818")
+env818 = dict(os.environ, XDG_STATE_HOME=state818)
+save(os.path.join(state818, "agent-skills", "review-gate", "20261205-0100-app"), conv_r3)
+save(os.path.join(state818, "agent-skills", "review-gate", "20261205-0200-app"), extra_combined)
+save(os.path.join(state818, "agent-skills", "review-gate", "20261205-0300-app"), r2_fu_breach)
+# Also a task with ALL optional table lines in its handoff: totals must count it once (from review.json, not handoff).
+full_rec = copy.deepcopy(example)
+full_rec["excluded_instances"] = ["claudeAgent_api"]
+full_rec["incidents"] = [{"name": "Claude Opus 5.5", "provider_instance": "claudeAgent_api", "minutes": 0.1, "why": "excluded; cancelled"}]
+full_rec["reviewers"][0]["rounds"] = [1, 2, 3]
+full_rec["reviewers"][0]["reports"].append("round-3-terra.md")
+full_task = os.path.join(state818, "agent-skills", "long-horizon-orchestrator", "run-cap", "T1")
+full_dir = save(os.path.join(full_task, "review"), full_rec)
+full_table = subprocess.run([sys.executable, "-I", script, "table", full_dir], capture_output=True, text=True, env=env818, timeout=60)
+assert full_table.returncode == 0 and "*Non-blocker cap exceeded: 1 extra round after 0 blockers (round 3 after round 2).*" in full_table.stdout, full_table.stdout
+write(os.path.join(full_task, "handoff.md"), full_table.stdout)
+
+t818_plain = subprocess.run([sys.executable, "-I", script, "totals"], capture_output=True, text=True, env=env818, timeout=60)
+assert t818_plain.returncode == 0, t818_plain.stderr
+assert "Non-blocker cap exceeded (review.json only): 3 gates (2 extra rounds after 0 blockers; 2 follow-ups fixed outside cap)." in t818_plain.stdout, t818_plain.stdout
+t818_json = json.loads(subprocess.run([sys.executable, "-I", script, "totals", "--json"], capture_output=True, text=True, env=env818, timeout=60).stdout)
+assert t818_json["gates"] == 4 and t818_json["from"] == {"review.json": 4, "handoff tables": 0}, t818_json
+assert t818_json["non_blocker_cap"] == {"gates": 3, "extra_rounds": 2, "fixed_follow_ups": 2}, t818_json
 
 print("review-gate-test: ok")
 EOF

@@ -2,7 +2,7 @@
 name: review-gate
 description: Review a finished code change with independent reviewer agents before it merges. Pick a level (light, standard or deep) from what the diff touches, choose reviewers from other model families with fallbacks when a subscription is short, give them a neutral brief, verify and tag every finding, fix what is real, and re-review only fixes that changed logic, for as long as the review keeps converging (five rounds at most). Use before an agent merges its own change, whenever a brief says to run the review gate, and when the user asks for an independent review of a change by other models.
 metadata:
-  version: 8.17.0
+  version: 8.18.0
 ---
 
 # Review Gate
@@ -138,7 +138,7 @@ Up to five numbered rounds (counting distinct numbered rounds, ignoring any inte
 
 Then report that the review didn't converge, list the open blockers and follow-ups with the fix each needs, and say whether the approach itself looks wrong. In an orchestrated run that is status `ready`, and the orchestrator decides.
 
-**Non-blockers are capped in every gate.** Fix every blocker in any round. Fix cheap follow-ups only in round 1 alongside at least one round-1 blocker — never when round 1 already returned 0 blockers, and never from round 2 onward or in a named look. Once blockers hit 0 (or from round 2 onward or in a named look), stop fixing follow-ups in-gate: list every remaining follow-up cleanly with the fix it needs for post-merge (no-logic nits such as wording, typos, or comments stay cheap and need no re-review, and pre-existing fixes follow section 4). Reaching 0 blockers ends the code-review fix cycle; end the gate as `passed` once any remaining gate conditions — such as required visual verification (section 4) and tag-question replies — are satisfied. A change that fixes an earlier review's listed follow-ups gets its own level under the same rule, and anything it lists open is fixed later only when the owner asks.
+**Non-blockers are capped in every gate.** Fix every blocker in any round. Fix cheap follow-ups only in round 1 alongside at least one round-1 blocker — never when round 1 already returned 0 blockers, and never from round 2 onward or in a named look. Once blockers hit 0 (or from round 2 onward or in a named look), stop fixing follow-ups in-gate: list every remaining follow-up cleanly with the fix it needs for post-merge (no-logic nits such as wording, typos, or comments stay cheap and need no re-review, and pre-existing fixes follow section 4). Reaching 0 blockers ends the code-review fix cycle; before launching round 2+, update `review.json` with the settled round and run `scripts/review-records check-next <folder>`. If it prints `STOP` (exit 1), do not launch another numbered round: undo any flagged out-of-policy follow-up fix (list it open instead) and re-check if a blocker still needs re-review; on 0 blockers, end `passed` once remaining gate conditions — such as required visual verification (section 4) and tag-question replies — are met; on the 5-round limit or a rebase-look blocker, stop without merging (`result: "stopped"`). A change that fixes an earlier review's listed follow-ups runs under the same rule, and anything it lists open is fixed later only when the owner asks.
 
 ## 6. Record the result
 
@@ -166,6 +166,8 @@ Then run `scripts/review-records table [--forbid-instance <id> ...] <folder>` (f
 
 *Duration: round 1 <m>m, round 2 <m>m (<total>m total).*
 
+*Non-blocker cap exceeded: <extra rounds after 0 blockers and/or follow-ups fixed outside cap>.*
+
 *Record: <the record folder's path>.*
 ```
 
@@ -177,6 +179,7 @@ Then run `scripts/review-records table [--forbid-instance <id> ...] <folder>` (f
 - The skipped line names every model that was skipped or that a reviewer moved on from, separated by semicolons. It is left out when there are none.
 - The incident line names any excluded launch cancelled and recovered under `incidents`. It is left out when there are none.
 - The duration line prints each round's and look's wall-clock minutes from `round_minutes` (with `(<total>m total)` when two or more entries are recorded). It is left out when `round_minutes` is absent or empty.
+- The non-blocker cap line is printed by `table` (without failing validation) only when the gate ran extra numbered rounds after blockers hit 0 or fixed a follow-up outside round 1 alongside a round-1 blocker; `totals` summarizes breached gates the same way. It is left out when no breach occurred.
 - The record line says where the record is. Keep it: a later count takes a table without it for a gate that has no record.
 
 Then list each blocker with its commit, each follow-up with its commit or, if open, the fix it needs, the open nits and pre-existing findings, and the rejected findings with their reasons. When reviewers inspected pictures, include a short `Pictures:` line quoting what each reviewer saw (or noting if no other-family reviewer could open them). Under its own heading, "A reviewer held", list each blocker you rejected or tagged lower whose reviewer held: what it says goes wrong and when, and your reason for your tag.

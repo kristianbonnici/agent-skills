@@ -21,7 +21,7 @@ Add each finding as you settle it, and finish the file before you write the Revi
 
 ```json
 {
-  "gate": "8.17.0",
+  "gate": "8.18.0",
   "date": "2026-11-14",
   "repository": "notes-app",
   "base": "3f2a91c",
@@ -89,7 +89,13 @@ Each finding:
 
 ## The Review lines
 
-`scripts/review-records table [--forbid-instance <id> ...] <folder>` checks the record (including flagging any reviewer or `skipped` entry whose `provider_instance` matches `excluded_instances` or `--forbid-instance`, requiring `provider_instance` on `reviewers` and on every `skipped` entry without `"launched": false` for `gate >= 8.15.0` when exclusions are active, and requiring each `incidents` entry to name an instance in `excluded_instances`) and prints the lines the Review section starts with. For the record above:
+`scripts/review-records check-next <folder>` checks `<folder>/review.json` before launching round 2+ (using the same non-blocker cap classifier as `table` and `totals`):
+
+- **Exit 0 (`OK: ...`):** the latest numbered round (or a post-round `"visual look"`) has at least one blocker, the 5-round limit isn't reached, and no cap breach is present; proceed to re-review if fixes changed logic.
+- **Exit 1 (`STOP: ...`):** do not launch another numbered round — prints concrete reason(s) when there are 0 completed rounds, the latest numbered round has 0 blockers, a post-round `"rebase look"` raised a blocker, 5 numbered rounds already ran, an extra zero-blocker round is recorded, or any `follow-up` carries a `commit` outside round 1 alongside at least one round-1 blocker (round 1 with 0 blockers, round 2+, or a named look).
+- **Exit 64:** command mistake, or `review.json` is missing, unreadable, or fails schema validation (printed to stderr).
+
+`scripts/review-records table [--forbid-instance <id> ...] <folder>` checks the record (including flagging any reviewer or `skipped` entry whose `provider_instance` matches `excluded_instances` or `--forbid-instance`, requiring `provider_instance` on `reviewers` and on every `skipped` entry without `"launched": false` for `gate >= 8.15.0` when exclusions are active, and requiring each `incidents` entry to name an instance in `excluded_instances`) and prints the lines the Review section starts with. When a valid record contains extra numbered rounds after blockers hit 0 or any `follow-up` fixed outside round 1 alongside a round-1 blocker, `table` still exits 0 and prints a `*Non-blocker cap exceeded: ...*` diagnostic line before `*Record: ...*` (omitted when no breach occurred). For the record above:
 
 ```markdown
 **Review: Deep, 2 rounds.**
@@ -115,4 +121,4 @@ Keep the "Record" line right under the table: it says where the record is, and i
 
 A gate in which no reviewer reported prints `no round` and a table without rows. A record that fails its check prints what it lacks instead: fix the record and run it again. If the script can't run (no `python3`), write the same lines by hand, the "Record" line too.
 
-`scripts/review-records totals` adds up every record on this computer, for a study of the gate.
+`scripts/review-records totals` adds up every record on this computer, for a study of the gate. When any `review.json` record exceeds the non-blocker cap, `totals` exits 0 and prints a `Non-blocker cap exceeded (review.json only): ...` line (omitted when 0 gates breached), and `totals --json` includes `"non_blocker_cap": {"gates", "extra_rounds", "fixed_follow_ups"}`.
