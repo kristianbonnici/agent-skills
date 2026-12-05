@@ -17,7 +17,7 @@ flowchart TD
   level -->|"changes behavior in outside input, security,<br/>destructive data, processes, concurrency,<br/>release machinery, or an extra-high task"| deep["Deep<br/>Claude/free: Sol + Opus + Neon + free<br/>Codex: Opus + Sonnet + Neon + free<br/>Gemini: Sol + Opus + fresh Neon (open look) + free"]
   standard -.->|Codex or Claude short| sub["Fallback cross-family pair + free<br/>(no Neon for Gemini Standard;<br/>no independent reviewer left -&gt; stop)"]
   light & standard & sub & deep --> sort["Check every finding:<br/>blocker · follow-up · nit · pre-existing · rejected"]
-  sort -->|"deep: a blocker or follow-up only one raised,<br/>not shown by a test"| second["Other eligible paid reviewer:<br/>yes or no (never Neon on Gemini)"]
+  sort -->|"deep: a blocker or R1 in-gate follow-up<br/>only one raised, not shown by a test"| second["Other eligible paid reviewer:<br/>yes or no (never Neon on Gemini)"]
   second --> sort
   sort -->|"the author rejects a reviewer's blocker,<br/>or tags it lower"| reply["That reviewer:<br/>agree or hold?"]
   reply -->|"recorded; the author's tag stands"| sort
@@ -25,7 +25,7 @@ flowchart TD
   rebase["Rebase logic conflict<br/>or post-R1 visual captures"] --> rereview
   rereview -->|"no fewer blockers two rounds in a row,<br/>the approach in dispute, or a blocker in round 5"| stop([Stop: report not converging,<br/>don't merge])
   rereview --> sort
-  sort -->|"no blocker left;<br/>R1 follow-ups fixed or listed;<br/>R2+ non-blockers listed"| record([Save the record: the reports and review.json.<br/>Print the Review section's first lines from it,<br/>go to the merge gate])
+  sort -->|"no blocker left &amp; gate checks met;<br/>R1 follow-ups fixed or listed;<br/>R2+ follow-ups listed (no-logic nits ok)"| record([Save the record: the reports and review.json.<br/>Print the Review section's first lines from it,<br/>go to the merge gate])
 ```
 
 ## Who reviews
