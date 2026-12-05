@@ -219,6 +219,10 @@ Rules that are the owner's choice, with when they made it:
   "investigate and fix the underlying cause", not "ad hoc … quick and dirty fixes that only apply to one
   specific case", as "a very important principle … generalized to all kinds of things you do, and all
   agents do".
+- **2026-12-05:** the owner widened that principle so fixes must also follow best-practice architectural
+  design rather than adding another special case beside earlier ones when one cause keeps producing new
+  cases (making one classifier, one owner, or one rule per class, with reviewers flagging another special
+  case added to a family as a follow-up at least unless named a stopgap).
 
 ### Ultra $200 calibration observations and dual-primary routing (2026-11-22)
 
