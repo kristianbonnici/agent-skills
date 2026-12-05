@@ -1,5 +1,9 @@
 # skill-evolution changelog
 
+## 1.4.0 (2026-12-05)
+
+- **Post-run efficiency audit for completed orchestrator runs (`L-Q4C8`; paired with `long-horizon-orchestrator 5.27.0`):** Section 2 ("Collect incidents") now treats systematic overhead on passing runs as collectable incidents and inspects finished run metrics (`report/costs.json` when present, `times.log`, `facts.json` / `report/facts.json`, each task's `review/review.json`, and handoff check sections) alongside failures and non-convergence: review cost and time share (flagging ~35%+ review cost share, review cost exceeding task cost across multiple tasks, or review+fix time systematically dwarfing implementation), per-round blocker yield (extra logic-changing rounds after blockers hit `0`), review-level inflation (bounded or polish tasks defaulting to `Deep`), and repeated check friction across tasks (separating project-side flakes for the report/handoff from skill-side over-checking). Why: in a 9-task passing run, `skill-evolution` returned zero proposals even though reviews took ~40% of total run cost, review+fix took ~2× longer than implementation, two-thirds of tasks ran 1–4 zero-blocker follow-up rounds, and all 9 tasks defaulted to `Deep`.
+
 ## 1.3.0 (2026-11-21)
 
 - **Every change worth making is proposed, not only three** (owner, 2026-11-21): the top three by the cost

@@ -1,8 +1,8 @@
 ---
 name: skill-evolution
-description: Evolve agent skills from what runs teach them, with the owner deciding every change. Turn what went wrong with a skill into proposed changes the owner accepts or declines. Collect incidents (from a long-horizon-orchestrator run's ledger, what the user or you just saw, or outside evidence skill-evidence found), check each against the skill's current text and the record of earlier proposals, and propose every concrete rule change worth making, ranked by the cost it prevents, with its evidence and version bump. Never changes a skill without the owner's yes; an accepted proposal is applied with a version bump and the review gate. Use at the finish of an orchestrator run, whenever the user says a skill misbehaved or to "note this for the skill", when the owner moves to a newer model generation or asks whether the skills still fit one, and when they ask to see, apply or decline proposed skill changes.
+description: Evolve agent skills from what runs teach them, with the owner deciding every change. Turn what went wrong with a skill into proposed changes the owner accepts or declines. Collect incidents (from a long-horizon-orchestrator run's ledger and finished metrics, what the user or you just saw, or outside evidence skill-evidence found), check each against the skill's current text and the record of earlier proposals, and propose every concrete rule change worth making, ranked by the cost it prevents, with its evidence and version bump. Never changes a skill without the owner's yes; an accepted proposal is applied with a version bump and the review gate. Use at the finish of an orchestrator run, whenever the user says a skill misbehaved or to "note this for the skill", when the owner moves to a newer model generation or asks whether the skills still fit one, and when they ask to see, apply or decline proposed skill changes.
 metadata:
-  version: 1.3.0
+  version: 1.4.0
 ---
 
 # Skill Evolution
@@ -27,9 +27,17 @@ An incident is something a skill's rules caused, or didn't prevent, that cost th
 - work lost, or files the owner had to clean up;
 - an interruption: a prompt, a question, a dialog the owner had to answer;
 - a workaround outside the skill's rules, or a rule followed exactly that gave a wrong result;
-- a correction from the owner ("don't do that", "why didn't you…").
+- a correction from the owner ("don't do that", "why didn't you…");
+- systematic overhead on a passing run: review, fix-up, or check ceremony that repeatedly burns time or budget out of proportion to the work.
 
 Sources: the run's ledger ("Incidents", "Decisions log", "Side effects", nudges, relaunches, reviews that didn't converge) and the tasks' handoffs ("Couldn't check", reviews); or, outside a run, what the user just told you and what you saw. Outside evidence counts too: a source the `skill-evidence` skill verified that contradicts a rule or shows a better one, its incident line `<date> evidence: <source>: <what it found>`; judge it as the others, asking whether the changed rule would stand on better evidence. A newer model generation is a source too: when the owner moves to one, or asks whether the skills still fit it, read each skill for rules that patch an older model's weakness, such as a procedure spelled out for what models now do unprompted, a check repeated for reassurance, emphasis in capitals, or examples tuned to old mistakes. Each is an incident `<date> model: <model>: <the rule>`, its change removing or softening the rule. Rules that hold the owner's decisions, permissions, safety (guards against destructive or irreversible actions among them), or facts the model can't know don't age with the model: leave them. Record only the rules you would propose changing, not every rule you read. A task's own bug, a provider outage seen once, or a check that was flaky once is not an incident of a skill, unless the lessons show it before.
+
+**Post-run efficiency audit (orchestrator runs):** passing-but-bloated runs still hold incidents. When evaluating a completed orchestrator run, inspect its finished metrics (`report/costs.json` when present, `times.log`, `facts.json` / `report/facts.json`, each task's `review/review.json`, and handoff check sections) alongside failures and non-convergence:
+
+- **Review cost and time share:** compare reviewer spend against task spend and review+fix time against implementation time; flag when reviews take ~35%+ of run cost, exceed task cost on multiple tasks, or review+fix time systematically dwarfs building.
+- **Per-round blocker yield:** count rounds run after blockers hit `0`; flag when multiple tasks run extra logic-changing rounds with `0` blockers.
+- **Review-level inflation:** check whether bounded or polish tasks defaulted to `Deep` across the run.
+- **Repeated check friction:** check whether most tasks hit the same test/check flakes and standalone reruns; separate project-side flakes (surface in the report/handoff, not as a skill rule) from skill-side over-checking (propose a skill change).
 
 ## 3. Judge each one
 

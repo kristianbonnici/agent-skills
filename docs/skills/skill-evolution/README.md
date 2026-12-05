@@ -3,8 +3,7 @@
 Skills evolve from what actually happened to them, never on their own. This skill turns incidents (what cost the owner
 time, work or an interruption because a skill's rules caused it or didn't prevent it) into proposed
 changes, ranked by the cost they prevent, each with its evidence and version bump. The owner decides; nothing changes
-until they name a proposal. The long-horizon orchestrator runs it at every finish, from the incidents
-its ledger records during the run; anyone can also ask for it after a skill misbehaved.
+until they name a proposal. The long-horizon orchestrator runs it at every finish, from the run's ledger, handoffs and finished metrics; anyone can also ask for it after a skill misbehaved.
 
 Version and history: [CHANGELOG.md](CHANGELOG.md).
 
@@ -12,7 +11,7 @@ Version and history: [CHANGELOG.md](CHANGELOG.md).
 
 ```mermaid
 flowchart TD
-  src(["Incidents: a run's ledger and handoffs,<br/>what the user just saw, or a newer model"]) --> rule["Find the rule in the skill's<br/>current text"]
+  src(["Incidents: a run's ledger, handoffs and metrics,<br/>what the user just saw, or a newer model"]) --> rule["Find the rule in the skill's<br/>current text"]
   rule --> help{Would a change<br/>have prevented it?}
   help -->|no| seen["Record as seen<br/>(a repeat later is evidence)"]
   help -->|yes| past{Already in the lessons?}
