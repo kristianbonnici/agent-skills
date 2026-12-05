@@ -3,6 +3,7 @@
 ## 1.4.1 (2026-12-05)
 
 - **Tighten run-wide cost-share completeness guards and read collected remote review records (1.4.0 review follow-ups; paired with `long-horizon-orchestrator 5.28.0`):** in Section 2 ("Post-run efficiency audit"), before applying the ~35%+ run-wide review cost-share threshold, now also require `totals.malformed == 0`, `totals.orchestrator_counted` true, and `totals.total > 0` alongside empty `totals.incomplete` and `totals.computers_missing` (falling back to complete task-level pairs and the other checks when any accounting gap exists), and inspect remote `review*/review.json` copies or compact per-round summaries collected at remote finish under `<run directory>/computers/<computer>/` or in the ledger before falling back to aggregated handoff Review tables with a coverage-gap note.
+- **Review (Standard, 1 round, 0 blockers — paired with `review-gate 8.17.0` and `long-horizon-orchestrator 5.28.0`):** Claude Opus 5.5 (`high`), Claude Sonnet 5.5 (`high`), and Kimi K3.1 Pro (Go, `high`; Codex short). Open nit: standardize one path and schema for machine-thread remote review summaries (e.g., `computers/<name>/<task>/review-summary.json`).
 
 ## 1.4.0 (2026-12-05)
 
