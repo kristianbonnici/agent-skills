@@ -34,9 +34,10 @@ folder, with the review gate's brief. A model with "paid" gets no time line in i
 environment names neither the data folder nor the change's repository, and claude, opencode and agy are
 limited to reading the copy; codex and a command can still read the rest of the computer. claude-review and
 codex-review run a host's own review tool as it ships (Claude Code's /code-review at the model's "effort",
-codex exec review --commit), with no brief of ours. Each runs in its host's sandbox, which refuses to read the
-home folder, the data folder, the change's repository, the other copies and the scoring folder (the copy
-readable again), writes nothing and reaches no network; either may run the copy's code under it, and Codex
+codex exec review --commit), with no brief of ours. Each runs in its host's sandbox, which reads the system's
+folders, the copy and (Claude Code) a temp folder of its own, and refuses the rest: the home folder, the data
+folder, the change's repository, the other copies, the scoring folder and the shared temp folders. It writes
+nothing and reaches no network; either may run the copy's code under it, and Codex
 runs without the owner's configuration and memories. The report is
 saved as it came, with how long it took, how it ended and an id of its own. A review that passes its
 minutes is stopped and recorded as timed out, and the run goes on. One whose tool ends in an error (a limit,
@@ -80,6 +81,7 @@ Exit 0: done; 64: a mistake in the command or in a file it was given; 69: a tool
 installed.
 """
 
+import atexit
 import collections
 import contextlib
 import fcntl
@@ -95,6 +97,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -122,6 +125,10 @@ KINDS = ("opencode", "claude", "codex", "agy", "command", "claude-review", "code
 # Code's /code-review at the model's "effort" (also its review level); codex-review is codex exec review.
 HARNESSES = ("claude-review", "codex-review")
 REVIEW_LEVELS = ("low", "medium", "high", "xhigh", "max")      # /code-review's levels; ultra is in the cloud
+# What a review tool's shell reads besides its copy: the system's folders (sandbox_reads), and /var/select's
+# link to the developer tools, which /usr/bin's git follows.
+SYSTEM_READS = ("/bin", "/sbin", "/usr", "/System", "/dev", "/private/etc", "/private/var/select", "/opt/homebrew",
+                "/Library/Developer/CommandLineTools")
 MODELS = {
     "deepseek-max": {"kind": "opencode", "model": "opencode-go/deepseek-v4.1-flash#max"},
     "deepseek": {"kind": "opencode", "model": "opencode-go/deepseek-v4.1-flash#high"},
@@ -400,22 +407,25 @@ def brief(key, work, note, spec):
         + (timed + "\n" if timed else "") + "\n" + ISSUE)
 
 
-def command(spec, text, work, last, note, denied):
+def command(spec, text, work, last, note, sandbox):
     """The command for a review, whether the brief goes in on its standard input, and what it adds to the
-    reviewer's environment. denied: the folders a review tool's sandbox refuses to read (sandbox_denied)."""
+    reviewer's environment. sandbox, for a review tool: what its sandbox reads and refuses (sandbox_reads),
+    and "temp", the temp folder of its own that Claude Code is given."""
     kind, model = spec["kind"], spec.get("model", "")
     if kind == "claude-review":
         # /code-review reads the diff with one compound shell command (cd, $(...), ;, redirections) that no
         # allow rule matches, and gives up when it is refused. So its shell runs in Claude Code's sandbox
         # instead, where every command is allowed without asking, the copy's code included: it reads none of
-        # the denied folders but the copy, writes nothing to the copy, and reaches no network. A command the
+        # the system's folders, the copy and its temp folder, writes nothing to the copy, and reaches no network. A command the
         # sandbox can't run isn't run unsandboxed, and a sandbox that can't start ends the session
         # (failIfUnavailable) rather than running the shell unconfined. The file tools stay in the copy by
         # restricted mode; Agent lets its higher levels start their subagents, which run under the same rules.
+        # Its shell keeps its own files in Claude Code's temp folder, which every session of the account shares
+        # (/tmp/claude-<uid>, their scratch files in it): given one of its own, nothing else there is read.
         copy = sorted({os.path.abspath(work), os.path.realpath(work)})
         settings = {"sandbox": {"enabled": True, "failIfUnavailable": True, "autoAllowBashIfSandboxed": True,
                                 "allowUnsandboxedCommands": False,
-                                "filesystem": {"denyRead": denied, "allowRead": copy, "denyWrite": copy},
+                                "filesystem": {"denyRead": sandbox["refused"], "allowRead": sandbox["readable"], "denyWrite": copy},
                                 "network": {"allowedDomains": []}}}
         # From a file in the logs, a folder the sandbox refuses: on the command line, the denied paths would name
         # the keys' folder to a reviewer that lists its processes.
@@ -424,16 +434,17 @@ def command(spec, text, work, last, note, denied):
         return ["claude", "-p", "--safe-mode", "--restricted", "--tools", "Read,Grep,Glob,Bash,Agent", "--model", model,
                 "--effort", spec.get("effort", "high"), "--permission-mode", "dontAsk", "--permission-prompts", "none",
                 "--setting-sources", "", "--settings", settings_file, "--allowedTools", "Read,Grep,Glob,Agent"], True, {
-                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}    # git needs no file the sandbox refuses
+                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",    # git needs no file the sandbox refuses
+                    "CLAUDE_CODE_TMPDIR": sandbox["temp"]}
     if kind == "codex-review":
         # Codex's own review, without the owner's configuration: it would load their memories (summaries of
         # past sessions, the first reviews of these changes among them), MCP servers, rules and review_model,
         # which runs the review on another model than -m. No web search: a public change's fix is online. A
-        # permission profile of its own reads as the read-only sandbox does, less the denied folders (the copy
-        # readable again), and writes nothing; the copy's code may run under it. A path goes in a TOML inline
+        # permission profile of its own reads what sandbox_reads allows, refuses the rest (a more specific rule
+        # wins: the copy is read inside the refused home), and writes nothing; the copy's code may run under it. A path goes in a TOML inline
         # table: -c keeps a dotted key's quotes.
         effort = spec.get("effort", "high")
-        paths = {**{place: "deny" for place in denied}, **{place: "read" for place in {os.path.abspath(work), os.path.realpath(work)}}}
+        paths = {**{place: "deny" for place in sandbox["refused"]}, **{place: "read" for place in sandbox["readable"]}}
         table = "{" + ", ".join(f"{toml_string(place)} = {toml_string(rule)}" for place, rule in paths.items()) + "}"
         return ["codex", "exec", "review", "--commit", note["head"], "--ephemeral", "--ignore-user-config", "--ignore-rules",
                 "--disable", "memories", "--disable", "chronicle", "-m", model, "-c", f"review_model={toml_string(model)}",
@@ -544,6 +555,58 @@ def sandbox_denied(data, key, work, scoring):
     return sorted(p for p in places if p and p != os.sep)
 
 
+def inside(place, folder):
+    return place == folder or place.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def developer_tools():
+    """The developer tools that /usr/bin's git and python3 hand over to (xcode-select's choice): an Xcode app
+    whole, whose tools use its other frameworks, or the command line tools. None without either."""
+    found = os.path.realpath("/var/select/developer_dir")
+    if not os.path.isdir(found):
+        return None
+    app = found.find(".app" + os.sep)
+    return found[:app + 4] if app >= 0 else found
+
+
+def sandbox_reads(denied, work, temp=None, root=os.sep, system=None):
+    """What a review tool's sandbox reads: (readable, refused). Readable: the system's folders, where its
+    commands and their libraries are, the copy, and the review's own temp folder. Refused: everything else,
+    the denied places included. Not a list of places known to be private: the shared temp folders hold
+    other sessions' files, an answer key copied for an edit among them, and no list names every such place.
+    Neither host's sandbox takes a rule for the root, so each folder in it is refused, but the one on the
+    path to a system folder: there its other entries are, one level down at a time, since Codex's refuses a
+    folder's own details with it, and a tool under it (Homebrew's python3) then can't find its path. A
+    folder made there during the review, which takes an administrator for most of them, isn't refused."""
+    if system is None:
+        system = (*SYSTEM_READS, developer_tools())
+    system = sorted({os.path.realpath(p) for p in system if p and os.path.exists(p)})
+    for place in denied:
+        within = next((folder for folder in system if inside(place, folder)), None)
+        if within:      # it would be read: a more specific rule doesn't win in every host
+            raise Refused(f"{place} is inside {within}, which a review tool's sandbox has to read: move it")
+    refused = set(denied)
+
+    def through(folder):
+        try:
+            names = os.listdir(folder)
+        except OSError as error:
+            raise Refused(f"a review tool's sandbox can't list {folder}, so it can't refuse what is in it: {error.strerror}")
+        for name in names:
+            place = os.path.realpath(os.path.join(folder, name))
+            if any(inside(place, readable) for readable in system):
+                continue                # readable already (/etc, or /home inside /System)
+            if any(inside(readable, place) for readable in system):
+                if place == os.path.join(os.path.realpath(folder), name):
+                    through(place)      # a link to it (/var to /private/var) is gone through where it leads
+                continue
+            refused.add(place)
+
+    through(os.path.realpath(root))
+    readable = system + sorted({os.path.abspath(work), os.path.realpath(work)}) + ([os.path.realpath(temp)] if temp else [])
+    return readable, sorted(refused)
+
+
 def reviewer_env(data, key, work):
     """The environment a reviewer starts with: bench's own, less anything that names a hidden place."""
     hidden = hidden_places(data, key)
@@ -616,10 +679,18 @@ def run(data, copies, scoring, name, given):
         note = read(os.path.join(work, ".bench.json"), f"copy of {change} (run setup first)")
         if note.get("of") != copy_of(key):
             raise Refused(f"{change}: its copy is of other commits than its key's: run setup")
-        denied = sandbox_denied(data, key, work, scoring) if spec["kind"] in HARNESSES else []   # may refuse
+        sandbox = None
+        if spec["kind"] in HARNESSES:   # may refuse
+            denied = sandbox_denied(data, key, work, scoring)
+            temp = None
+            if spec["kind"] == "claude-review":
+                temp = tempfile.mkdtemp(prefix="bench-review-")     # emptied after the review, or when bench ends
+                atexit.register(shutil.rmtree, temp, ignore_errors=True)
+            readable, refused = sandbox_reads(denied, work, temp)
+            sandbox = {"readable": readable, "refused": refused, "temp": temp}
         report, last = os.path.join(folder, change + ".md"), os.path.join(logs, change + ".last")
         text = brief(key, work, note, spec)
-        argv, by_stdin, more_env = command(spec, text, work, last, note, denied)
+        argv, by_stdin, more_env = command(spec, text, work, last, note, sandbox)
         run_env = dict(reviewer_env(data, key, work), **more_env)
         sent = os.path.join(logs, change + ".brief")
         with open(sent, "w", encoding="utf-8") as handle:
@@ -656,6 +727,8 @@ def run(data, copies, scoring, name, given):
         except KeyboardInterrupt:
             print(f"bench: stopped during {name}'s review of {change}; nothing of it is kept", file=sys.stderr)
             return 130
+        if sandbox and sandbox["temp"]:
+            shutil.rmtree(sandbox["temp"], ignore_errors=True)
         drop_score(data, change, name)          # a score of an earlier review isn't this review's (kept until one ran)
         if spec["kind"] in ("codex", "codex-review"):
             # Codex prints its whole session; its last message alone is the report, and without one there is none.

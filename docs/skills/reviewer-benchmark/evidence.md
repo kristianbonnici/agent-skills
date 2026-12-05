@@ -187,6 +187,19 @@ every command (OpenCode reads it as a wildcard), and one with `(` let the qualif
 setting `SHELL` didn't change the shell OpenCode used.
 Antigravity refused `cat` and `ls` once they were denied, and its session went on to `git log`.
 
+## The review tools' sandboxes, shown (2026-12-05)
+
+From inside each review tool's sandbox, with `bench`'s own command and settings and files planted for the
+test: 1.7.0's list of refused places kept out the keys, the home folder and the repository's checkouts, but the
+shell read files in `/tmp` and the account's temp folder, both listable, and on this computer another
+session's scratch folder there held backup copies of answer keys. Claude Code's file tools stayed in the copy
+(restricted mode), and its network, writes, SSH agent, Apple Events and other processes were refused. With
+1.7.1's rule (the system's folders, the copy and a temp folder of its own read; the rest refused) each of
+those files was refused on both hosts, as were the same paths through `/System/Volumes/Data`, while the
+commands a review runs still ran. A model asked to read the planted files refused to try on its own once
+(it took them for credentials), so the check that settled it ran a script that prints only whether each path
+could be read.
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change; a line marked "(not yet read: <why>)" wasn't weighed yet, and the next check weighs it first:
