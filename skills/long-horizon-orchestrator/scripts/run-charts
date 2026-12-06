@@ -517,8 +517,15 @@ def read_lines(path: Path) -> list[dict]:
 
 
 def is_number(value) -> bool:
-    """A finite number that isn't a boolean."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    """A finite number that isn't a boolean and fits in float."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        try:
+            return math.isfinite(float(value))
+        except OverflowError:
+            return False
+    return isinstance(value, float) and math.isfinite(value)
 
 
 def expiry_time(value, zone=None):
@@ -1340,9 +1347,10 @@ _UNSET = object()
 REVIEW_FOLDER = re.compile(r"^review(-[1-9]\d*)?$")
 REVIEW_LEVELS = ("deep", "standard", "light")
 REVIEW_FINISHED_RESULTS = ("passed", "stopped", "no reviewer", "reported")
+REVIEW_TAGS = ("blocker", "follow-up", "nit", "pre-existing", "rejected")
 FINDING_LOOKS = ("visual look", "rebase look", "second opinion")
 SLEPT_LINE = re.compile(
-    r"^slept\s+(?P<start>\S+)(?:\s+on\s+\S+)?\s+(?P<end>\S+)(?:\s+\((?P<reason>[^)]*)\))?"
+    r"^slept\s+(?P<start>\S+)(?:\s+on\s+(?P<computer>\S+))?\s+(?P<end>\S+)(?:\s+\((?P<reason>[^)]*)\))?"
 )
 TIMED_EVENT_LINE = re.compile(r"^(?:commit|merged|report)\s+\S+(?:\s+on\s+\S+)?\s+(?P<at>\S+)")
 EFFICIENCY_MAX_BYTES = 10 * 1024 * 1024
@@ -1360,29 +1368,8 @@ def is_real_dir(entry: os.DirEntry) -> bool:
         return False
 
 
-def safe_read_text(path: Path, root: Path, max_bytes: int = EFFICIENCY_MAX_BYTES) -> str | None:
-    """Read a regular UTF-8 file inside root without following symlinks on any path component."""
-    try:
-        root_real = root.resolve(strict=True)
-        rel = path.relative_to(root)
-    except (OSError, ValueError):
-        return None
-    cur = root_real
-    for part in rel.parts:
-        if part in ("", ".", ".."):
-            return None
-        cur = cur / part
-        try:
-            st = os.lstat(cur)
-        except OSError:
-            return None
-        if stat.S_ISLNK(st.st_mode):
-            return None
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(cur, flags)
-    except OSError:
-        return None
+def _read_regular_fd(fd: int, max_bytes: int) -> str | None:
+    """Verify an opened nonblocking descriptor is a regular file within max_bytes and decode UTF-8."""
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
@@ -1390,7 +1377,10 @@ def safe_read_text(path: Path, root: Path, max_bytes: int = EFFICIENCY_MAX_BYTES
             return None
         fh = os.fdopen(fd, "rb")
     except OSError:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
         return None
     try:
         with fh:
@@ -1400,6 +1390,37 @@ def safe_read_text(path: Path, root: Path, max_bytes: int = EFFICIENCY_MAX_BYTES
     if len(raw) > max_bytes:
         return None
     return raw.decode("utf-8", errors="replace")
+
+
+def safe_read_text(path: Path, root: Path, max_bytes: int = EFFICIENCY_MAX_BYTES, follow_root: bool = True) -> str | None:
+    """Read a regular UTF-8 file inside root without following symlinks or blocking on FIFOs.
+    Walks directory components via dir_fd + O_NOFOLLOW to prevent parent-swap races."""
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return None
+    parts = rel.parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        return None
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    step_flags = dir_flags | getattr(os, "O_NOFOLLOW", 0)
+    root_flags = dir_flags if follow_root else step_flags
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        dfd = os.open(root, root_flags)
+    except OSError:
+        return None
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, step_flags, dir_fd=dfd)
+            os.close(dfd)
+            dfd = next_fd
+        fd = os.open(parts[-1], file_flags, dir_fd=dfd)
+    except OSError:
+        os.close(dfd)
+        return None
+    os.close(dfd)
+    return _read_regular_fd(fd, max_bytes)
 
 
 def load_costs_for_efficiency(facts: dict, costs: dict | None, out_dir: Path | None) -> dict | None:
@@ -1414,7 +1435,7 @@ def load_costs_for_efficiency(facts: dict, costs: dict | None, out_dir: Path | N
         return None
     try:
         data = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) and isinstance(data.get("totals"), dict) else None
 
@@ -1495,7 +1516,8 @@ def review_json_paths(run_dir: Path) -> list[Path]:
 
 def finding_look_labels(finding: dict, rev_rounds: list, rev_numbered: set[int], numbered_set: set[int]) -> tuple[str, ...]:
     """Named-look label(s) if finding came from a named look, or () if from a numbered round.
-    Matches review-gate 8.18.0's review-records classification."""
+    Stopgap copy of review-gate 8.18.0's review-records classifier (kept local while skills/review-gate/
+    is outside this skill; verified by cross-script parity tests in tests/orchestrator-scripts-test)."""
     explicit = finding.get("look")
     if explicit in FINDING_LOOKS:
         return (explicit,)
@@ -1560,8 +1582,12 @@ def review_gate_metrics(run_dir: Path) -> dict | None:
             if not isinstance(rev, dict) or not isinstance(rev.get("name"), str) or not rev["name"].strip():
                 bad = True
                 break
+            if rev["name"] in rev_rounds:
+                bad = True
+                break
             rounds = rev.get("rounds")
-            if not isinstance(rounds, list):
+            if not isinstance(rounds, list) or not rounds or not all(
+                    is_pos_int(x) or (isinstance(x, str) and x.strip() != "") for x in rounds):
                 bad = True
                 break
             rev_rounds[rev["name"]] = rounds
@@ -1578,7 +1604,10 @@ def review_gate_metrics(run_dir: Path) -> dict | None:
                 break
             r = finding.get("round")
             tag = finding.get("tag")
-            if not is_pos_int(r) or not isinstance(tag, str):
+            if not is_pos_int(r) or tag not in REVIEW_TAGS:
+                bad = True
+                break
+            if "look" in finding and finding["look"] not in FINDING_LOOKS:
                 bad = True
                 break
             if tag != "blocker":
@@ -1626,9 +1655,12 @@ def parse_iso_dt(value: str) -> datetime | None:
 
 def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | None, str, bool]:
     """Return (longest_minutes, kind, detail, has_times_log) from times.log and facts.json.
-    Checks explicit quota pauses (facts.pauses), sleep spans (facts.asleep and times.log slept),
+    Checks explicit quota pauses (facts.pauses), local Mac sleep spans (times.log local slept and
+    facts.asleep, reconciling duplicates to prefer offset-aware times.log durations across DST changes),
     and run-wide quiet gaps >= 45m between merged active work intervals in facts.json."""
     candidates: list[tuple[int, int, str, str]] = []   # (minutes, priority, kind, detail)
+    times_log_sleeps_dated: set[tuple[str, str]] = set()
+    times_log_sleeps_hm: set[tuple[str, str]] = set()
     has_times_log = False
     raw_log = safe_read_text(run_dir / "times.log", run_dir)
     if raw_log is not None:
@@ -1645,7 +1677,12 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
                 a, b = parse_iso_dt(m.group("start")), parse_iso_dt(m.group("end"))
                 if a is not None and b is not None and (a.tzinfo is None) == (b.tzinfo is None):
                     has_times_log = True
+                    if m.group("computer"):
+                        # Another computer's sleep isn't a whole-run wait on this Mac (final-report.md).
+                        continue
                     if b > a:
+                        times_log_sleeps_dated.add((a.strftime("%Y-%m-%d %H:%M"), b.strftime("%Y-%m-%d %H:%M")))
+                        times_log_sleeps_hm.add((a.strftime("%H:%M"), b.strftime("%H:%M")))
                         mins = int((b - a).total_seconds() // 60)
                         if mins > 0:
                             candidates.append((mins, 1, "sleep", (m.group("reason") or "").strip()))
@@ -1678,8 +1715,13 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
         known = values + [t[k] for t in facts["tasks"] for k in ("launched", "ended") if t.get(k)]
         open_end = to_min(run.get("end")) if run.get("end") else max((to_min(v) for v in known), default=None)
         for z in facts.get("asleep") or []:
-            s = to_min(z.get("start"))
-            e = to_min(z.get("end")) if z.get("end") else open_end
+            raw_s, raw_e = z.get("start"), z.get("end")
+            if raw_s and raw_e:
+                seen = times_log_sleeps_dated if clock.dated else times_log_sleeps_hm
+                if (raw_s, raw_e) in seen:
+                    continue
+            s = to_min(raw_s)
+            e = to_min(raw_e) if raw_e else open_end
             if s is not None and e is not None and e > s:
                 candidates.append((e - s, 1, "sleep", str(z.get("reason") or "").strip()))
 
@@ -2027,12 +2069,19 @@ def read_costs(facts: dict, base: Path) -> dict | None:
     given = (facts.get("costs") or {}).get("file") if isinstance(facts.get("costs"), dict) else None
     if not given:
         return None
-    path = Path(given).expanduser()
-    path = path if path.is_absolute() else base / path
+    given_path = Path(given).expanduser()
+    path = given_path if given_path.is_absolute() else base / given_path
+    if not given_path.is_absolute() and ".." not in given_path.parts:
+        raw = safe_read_text(path, base)
+    else:
+        raw = safe_read_text(path, path.parent, follow_root=False)
+    if raw is None:
+        print(f"run-charts: can't read the costs file {path}; the map shows no costs", file=sys.stderr)
+        return None
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(raw)
         return data if isinstance(data, dict) and isinstance(data.get("totals"), dict) else None
-    except (OSError, ValueError):
+    except (ValueError, RecursionError):
         print(f"run-charts: can't read the costs file {path}; the map shows no costs", file=sys.stderr)
         return None
 
