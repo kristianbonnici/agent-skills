@@ -11,7 +11,7 @@
 | `runs/<model>/<change>.md` and `.json` | A model's report as it came, and how long it took and how it ended. `bench run` writes both: a `.json` written by hand lacks the id a review needs, and that review is run again. `bench blind` adds `answer_check` (`clean`) or `void` (why the report was voided) |
 | `scores/<change>.json` | Each model's score for that change |
 | `models.json` | The owner's own models |
-| `results.md` | The table of each run, with its date and the set's version |
+| `results.md` | The table of each run, with its date, the set's version and the scorer (and any that stood in) |
 
 What can be made again is in the cache, `${XDG_CACHE_HOME:-~/.cache}/agent-skills/`: the copies to review in `reviewer-benchmark/`, and the blind copies of reports and the reviewers' logs in `reviewer-benchmark-scoring/`, apart from the copies. Scores a scorer has filled are there too, and are safe only once `bench unblind` has saved them.
 
