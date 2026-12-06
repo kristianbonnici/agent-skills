@@ -413,7 +413,7 @@ Computer use works only while the Mac is awake and unlocked, and on windows the 
    ioreg -n Root -d1 -a | grep -A1 -E 'IOConsoleUsers|CGSSessionScreenIsLocked'
    ```
 
-   If it is locked, or the app's window can't be captured, don't retry. For a task with `Live UI check: required` (not waived in the contract), the task does **not** merge: it reports `ready` with `"live UI check pending"` and the exact scene, and the report lists it under "Not finished" for the owner. Advisory real-screen checks on non-required or waived tasks go under "Couldn't check" and merge on their other checks (unless that check is the task's main deliverable).
+   If it is locked, or the app's window can't be captured, don't retry. For a task with `Live UI check: required` (not waived in the contract), the task does **not** merge: it reports `ready` with `"live UI check pending"` and the exact scene, and the report lists it under "What needs you" ("Must handle") for the owner. Advisory real-screen checks on non-required or waived tasks go under "Couldn't check" and merge on their other checks (unless that check is the task's main deliverable).
 
 ## 5. Handing work to another provider
 

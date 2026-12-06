@@ -166,15 +166,17 @@ if sys.version_info < (3, 9):    # the oldest Python its checks run on: macOS's 
 
 import argparse
 import base64
+import errno
 import json
 import math
 import os
 import re
+import runpy
 import shutil
 import stat
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -1344,17 +1346,27 @@ def built_on(facts: dict, repo: str) -> dict[str, list[list]]:
 # --- efficiency: deterministic run-efficiency breakdown from costs.json, review.json and times.log ---
 
 _UNSET = object()
-REVIEW_FOLDER = re.compile(r"^review(-[1-9]\d*)?$")
+REVIEW_FOLDER = re.compile(r"^review(-[A-Za-z0-9][A-Za-z0-9._-]*)?$")
 REVIEW_LEVELS = ("deep", "standard", "light")
 REVIEW_FINISHED_RESULTS = ("passed", "stopped", "no reviewer", "reported")
 REVIEW_TAGS = ("blocker", "follow-up", "nit", "pre-existing", "rejected")
+REVIEWER_TAGS = ("blocker", "follow-up", "nit", "pre-existing", "none")
+REVIEW_CHECKED = ("test", "run", "read", "second opinion")
+REVIEW_REPLIES = ("agrees", "holds", "no answer")
+REVIEW_RANK = {"blocker": 3, "follow-up": 2, "nit": 1, "pre-existing": 1, "rejected": 0}
+REVIEW_COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
+REVIEW_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+REVIEW_VERSION = re.compile(r"^\s*v?(\d{1,4})\.(\d{1,4})(?:\.(\d{1,4}))?", re.I)
 FINDING_LOOKS = ("visual look", "rebase look", "second opinion")
 SLEPT_LINE = re.compile(
     r"^slept\s+(?P<start>\S+)(?:\s+on\s+(?P<computer>\S+))?\s+(?P<end>\S+)(?:\s+\((?P<reason>[^)]*)\))?"
 )
-TIMED_EVENT_LINE = re.compile(r"^(?:commit|merged|report)\s+\S+(?:\s+on\s+\S+)?\s+(?P<at>\S+)")
+TIMED_EVENT_LINE = re.compile(r"^(?:commit|merged|report)\s+\S+(?:\s+on\s+(?P<computer>\S+))?\s+(?P<at>\S+)")
 EFFICIENCY_MAX_BYTES = 10 * 1024 * 1024
 QUIET_GAP_MIN = 45
+QUIET_ISLAND_MIN = 15
+_REVIEW_RECORDS_PATH = Path(__file__).resolve().parent.parent.parent / "review-gate" / "scripts" / "review-records"
+_REVIEW_RECORDS_CACHE: dict | None | object = _UNSET
 
 
 def is_pos_int(value) -> bool:
@@ -1392,35 +1404,54 @@ def _read_regular_fd(fd: int, max_bytes: int) -> str | None:
     return raw.decode("utf-8", errors="replace")
 
 
-def safe_read_text(path: Path, root: Path, max_bytes: int = EFFICIENCY_MAX_BYTES, follow_root: bool = True) -> str | None:
+def read_explicit_file(path: Path, max_bytes: int = EFFICIENCY_MAX_BYTES) -> str | None:
+    """Read an explicit caller-provided file (e.g. facts['costs']['file']), following symlinks
+    so macOS /tmp/... paths work, while enforcing O_NONBLOCK, S_ISREG, max_bytes, and NUL-byte safety."""
+    file_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, file_flags)
+    except (OSError, ValueError):
+        return None
+    return _read_regular_fd(fd, max_bytes)
+
+
+def _safe_read_text_status(path: Path, root: Path, max_bytes: int = EFFICIENCY_MAX_BYTES,
+                           follow_root: bool = True) -> tuple[str | None, str]:
     """Read a regular UTF-8 file inside root without following symlinks or blocking on FIFOs.
-    Walks directory components via dir_fd + O_NOFOLLOW to prevent parent-swap races."""
+    Walks directory components via dir_fd + O_NOFOLLOW to prevent parent-swap races.
+    Returns (text, 'ok'), (None, 'missing'), or (None, 'unreadable')."""
     try:
         rel = path.relative_to(root)
     except ValueError:
-        return None
+        return None, "unreadable"
     parts = rel.parts
-    if not parts or any(p in ("", ".", "..") for p in parts):
-        return None
+    if not parts or any(p in ("", ".", "..") or "\x00" in p for p in parts):
+        return None, "unreadable"
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     step_flags = dir_flags | getattr(os, "O_NOFOLLOW", 0)
     root_flags = dir_flags if follow_root else step_flags
     file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         dfd = os.open(root, root_flags)
-    except OSError:
-        return None
+    except (OSError, ValueError) as err:
+        return None, "missing" if getattr(err, "errno", None) == errno.ENOENT else "unreadable"
     try:
         for part in parts[:-1]:
             next_fd = os.open(part, step_flags, dir_fd=dfd)
             os.close(dfd)
             dfd = next_fd
         fd = os.open(parts[-1], file_flags, dir_fd=dfd)
-    except OSError:
+    except (OSError, ValueError) as err:
         os.close(dfd)
-        return None
+        return None, "missing" if getattr(err, "errno", None) == errno.ENOENT else "unreadable"
     os.close(dfd)
-    return _read_regular_fd(fd, max_bytes)
+    text = _read_regular_fd(fd, max_bytes)
+    return (text, "ok") if text is not None else (None, "unreadable")
+
+
+def safe_read_text(path: Path, root: Path, max_bytes: int = EFFICIENCY_MAX_BYTES, follow_root: bool = True) -> str | None:
+    """Read a regular UTF-8 file inside root without following symlinks or blocking on FIFOs."""
+    return _safe_read_text_status(path, root, max_bytes=max_bytes, follow_root=follow_root)[0]
 
 
 def load_costs_for_efficiency(facts: dict, costs: dict | None, out_dir: Path | None) -> dict | None:
@@ -1470,24 +1501,35 @@ def review_share_from_costs(costs: dict | None) -> tuple[int | None, str, float 
     return int(math.floor(pct_val + 0.5)), "ok", round(rev_usd, 2), round(tot_usd, 2)
 
 
-def review_json_paths(run_dir: Path) -> list[Path]:
+def _scan_review_entries(run_dir: Path) -> tuple[list[Path], int]:
     """Locate local (<run_dir>/<task>/review*/review.json) and collected remote
-    (<run_dir>/computers/<computer>/<task>/review*/review.json) gate records without following symlinks."""
+    (<run_dir>/computers/<computer>/<task>/review*/review.json) gate records without following symlinks,
+    also counting symlinked review* folders skipped for safety."""
     found: list[Path] = []
+    skipped_folders = 0
 
     def scan_task_dir(task_dir: Path) -> None:
+        nonlocal skipped_folders
         try:
             entries = sorted(os.scandir(task_dir), key=lambda e: e.name)
         except OSError:
             return
         for entry in entries:
-            if REVIEW_FOLDER.match(entry.name) and is_real_dir(entry):
+            if not REVIEW_FOLDER.match(entry.name):
+                continue
+            if is_real_dir(entry):
                 found.append(task_dir / entry.name / "review.json")
+            else:
+                try:
+                    if entry.is_symlink():
+                        skipped_folders += 1
+                except OSError:
+                    pass
 
     try:
         top_entries = sorted(os.scandir(run_dir), key=lambda e: e.name)
     except OSError:
-        return found
+        return found, skipped_folders
     for entry in top_entries:
         if entry.name.startswith(".") or not is_real_dir(entry):
             continue
@@ -1511,13 +1553,38 @@ def review_json_paths(run_dir: Path) -> list[Path]:
                     scan_task_dir(comp_dir / rtask.name)
         else:
             scan_task_dir(run_dir / entry.name)
-    return found
+    return found, skipped_folders
 
 
-def finding_look_labels(finding: dict, rev_rounds: list, rev_numbered: set[int], numbered_set: set[int]) -> tuple[str, ...]:
-    """Named-look label(s) if finding came from a named look, or () if from a numbered round.
-    Stopgap copy of review-gate 8.18.0's review-records classifier (kept local while skills/review-gate/
-    is outside this skill; verified by cross-script parity tests in tests/orchestrator-scripts-test)."""
+def review_json_paths(run_dir: Path) -> list[Path]:
+    """Locate local (<run_dir>/<task>/review*/review.json) and collected remote
+    (<run_dir>/computers/<computer>/<task>/review*/review.json) gate records without following symlinks."""
+    return _scan_review_entries(run_dir)[0]
+
+
+def load_review_records(path: Path | None = None) -> dict | None:
+    """Dynamically load sibling skills/review-gate/scripts/review-records when installed beside
+    this skill so record validation and cap diagnostics stay single-sourced; returns None if absent."""
+    global _REVIEW_RECORDS_CACHE
+    if path is None and _REVIEW_RECORDS_CACHE is not _UNSET:
+        return _REVIEW_RECORDS_CACHE  # type: ignore[return-value]
+    target = path if path is not None else _REVIEW_RECORDS_PATH
+    loaded: dict | None = None
+    try:
+        if target.is_file():
+            ns = runpy.run_path(str(target), run_name="_lho_review_records")
+            if all(callable(ns.get(k)) for k in ("shape_problems", "finding_look_labels", "cap_diagnostics", "round_count")):
+                loaded = ns
+    except Exception:
+        loaded = None
+    if path is None:
+        _REVIEW_RECORDS_CACHE = loaded
+    return loaded
+
+
+def _local_finding_look_labels(finding: dict, rev_rounds: list, rev_numbered: set[int], numbered_set: set[int]) -> tuple[str, ...]:
+    """Standalone fallback copy of review-gate 8.19.0's finding_look_labels (used when sibling
+    review-gate skill is absent; parity-tested against skills/review-gate/scripts/review-records)."""
     explicit = finding.get("look")
     if explicit in FINDING_LOOKS:
         return (explicit,)
@@ -1549,100 +1616,193 @@ def finding_look_labels(finding: dict, rev_rounds: list, rev_numbered: set[int],
     return tuple(dict.fromkeys(candidates))
 
 
-def review_gate_metrics(run_dir: Path) -> dict | None:
+def finding_look_labels(finding: dict, rev_rounds: list, rev_numbered: set[int], numbered_set: set[int]) -> tuple[str, ...]:
+    """Named-look label(s) if finding came from a named look, or () if from a numbered round.
+    Delegates to sibling skills/review-gate/scripts/review-records when present, else local fallback."""
+    rr = load_review_records()
+    if rr is not None:
+        return rr["finding_look_labels"](finding, rev_rounds, rev_numbered, numbered_set)
+    return _local_finding_look_labels(finding, rev_rounds, rev_numbered, numbered_set)
+
+
+def _local_review_record_metrics(record: dict) -> tuple[str, int, int] | None:
+    """Validate a finished review.json record and return (level, numbered_rounds, extra_rounds),
+    or None if schema-invalid. Standalone fallback matching review-gate 8.19.0 shape_problems and
+    cap_diagnostics (rejecting unlisted finding['reviewer'] and explicit 'look' on numbered rounds)."""
+    def _txt(v) -> bool:
+        return isinstance(v, str) and v.strip() != ""
+
+    if not isinstance(record, dict):
+        return None
+    for key in ("gate", "repository", "base", "head", "author"):
+        if not _txt(record.get(key)):
+            return None
+    date_val = record.get("date")
+    if not (isinstance(date_val, str) and REVIEW_DATE.match(date_val)):
+        return None
+    lvl = record.get("level")
+    res = record.get("result")
+    if lvl not in REVIEW_LEVELS or res not in REVIEW_FINISHED_RESULTS:
+        return None
+    ver_m = REVIEW_VERSION.match(record["gate"])
+    gate_tuple = tuple(int(part or 0) for part in ver_m.groups()) if ver_m else None
+    asks = bool(gate_tuple) and gate_tuple >= (5, 0, 0)
+    reviewers = record.get("reviewers")
+    findings = record.get("findings")
+    if not isinstance(reviewers, list) or not isinstance(findings, list):
+        return None
+    if res != "no reviewer" and not reviewers:
+        return None
+    rev_rounds: dict[str, list] = {}
+    answered_only: set[str] = set()
+    for rev in reviewers:
+        if not isinstance(rev, dict) or not _txt(rev.get("name")):
+            return None
+        if rev["name"] in rev_rounds:
+            return None
+        rounds = rev.get("rounds")
+        if not isinstance(rounds, list) or not rounds or not all(is_pos_int(x) or _txt(x) for x in rounds):
+            return None
+        reports = rev.get("reports")
+        if not isinstance(reports, list) or not reports or not all(_txt(x) for x in reports):
+            return None
+        rev_rounds[rev["name"]] = rounds
+        if all(x == "reply" for x in rounds):
+            answered_only.add(rev["name"])
+    rev_numbered = {name: {x for x in rounds if is_pos_int(x)} for name, rounds in rev_rounds.items()}
+    numbered_rounds = sorted({r for rs in rev_numbered.values() for r in rs})
+    numbered_set = set(numbered_rounds)
+    numbered_blockers: dict[int, set] = {}
+    visual_look_blockers: dict[int, set] = {}
+    tag_of: dict[int, str] = {}
+    seen: set[tuple] = set()
+    latest: dict[int, tuple[int, bool]] = {}
+    for finding in findings:
+        if not isinstance(finding, dict):
+            return None
+        fid = finding.get("id")
+        r = finding.get("round")
+        rev_name = finding.get("reviewer")
+        rtag = finding.get("reviewer_tag")
+        tag = finding.get("tag")
+        checked = finding.get("checked")
+        if (not is_pos_int(fid) or not is_pos_int(r) or rev_name not in rev_rounds
+                or rev_name in answered_only or rtag not in REVIEWER_TAGS or tag not in REVIEW_TAGS
+                or checked not in REVIEW_CHECKED or not _txt(finding.get("title"))):
+            return None
+        commit = finding.get("commit")
+        if commit is not None and not (isinstance(commit, str) and REVIEW_COMMIT.match(commit)):
+            return None
+        if "look" in finding:
+            look = finding["look"]
+            if look not in FINDING_LOOKS or look not in rev_rounds[rev_name] or r in numbered_set:
+                return None
+        key = (fid, r, rev_name)
+        if key in seen:
+            return None
+        seen.add(key)
+        if tag_of.setdefault(fid, tag) != tag:
+            return None
+        if tag == "rejected" and commit is not None:
+            return None
+        is_lowered = rtag != "none" and REVIEW_RANK[tag] < REVIEW_RANK[rtag]
+        if (tag == "rejected" or is_lowered) and not _txt(finding.get("why")):
+            return None
+        asked = rtag == "blocker" and is_lowered
+        if "reply" in finding:
+            if finding["reply"] not in REVIEW_REPLIES or not asked:
+                return None
+        elif asks and asked:
+            return None
+        if "reply_from" in finding and finding["reply_from"] not in rev_rounds:
+            return None
+        prev_r, prev_fixed = latest.get(fid, (0, False))
+        if r > prev_r:
+            latest[fid] = (r, commit is not None)
+        elif r == prev_r:
+            latest[fid] = (r, prev_fixed or commit is not None)
+        if tag == "blocker":
+            looks = _local_finding_look_labels(finding, rev_rounds[rev_name], rev_numbered[rev_name], numbered_set)
+            if not looks:
+                numbered_blockers.setdefault(r, set()).add(fid)
+            elif looks == ("visual look",):
+                visual_look_blockers.setdefault(r, set()).add(fid)
+    if res == "passed":
+        if any(tag == "blocker" and not latest[fid][1] for fid, tag in tag_of.items()):
+            return None
+    extra = 0
+    for prev, curr in zip(numbered_rounds, numbered_rounds[1:]):
+        prev_blockers = bool(numbered_blockers.get(prev))
+        intervening_visual = any(
+            bool(visual_look_blockers.get(lr))
+            for lr in visual_look_blockers
+            if prev < lr < curr
+        )
+        if not prev_blockers and not intervening_visual:
+            extra += 1
+    return lvl, len(numbered_rounds), extra
+
+
+def review_gate_metrics(run_dir: Path, *, use_sibling: bool = True) -> dict | None:
     """Aggregate finished review.json records under run_dir: level split, avg numbered rounds/gate,
-    and zero-blocker extra rounds (consistent with review-gate 8.18.0 cap_diagnostics)."""
+    zero-blocker extra rounds (reusing sibling review-gate 8.19.0 review-records when available, with
+    a parity-tested local fallback), and count of skipped unreadable/malformed/schema-invalid records."""
     counts = {lvl: 0 for lvl in REVIEW_LEVELS}
     total_gates = 0
     total_rounds = 0
     total_extra = 0
-    for path in review_json_paths(run_dir):
-        raw = safe_read_text(path, run_dir)
+    paths, skipped_invalid = _scan_review_entries(run_dir)
+    rr = load_review_records() if use_sibling else None
+    for path in paths:
+        raw, status = _safe_read_text_status(path, run_dir)
+        if status == "missing":
+            continue
         if raw is None:
+            skipped_invalid += 1
             continue
         try:
             record = json.loads(raw)
         except (ValueError, RecursionError):
+            skipped_invalid += 1
             continue
         if not isinstance(record, dict):
+            skipped_invalid += 1
             continue
-        lvl = record.get("level")
-        res = record.get("result")
-        if lvl not in REVIEW_LEVELS or res not in REVIEW_FINISHED_RESULTS:
+        if record.get("result") == "in progress":
             continue
-        reviewers = record.get("reviewers")
-        findings = record.get("findings", [])
-        if not isinstance(reviewers, list) or not isinstance(findings, list):
-            continue
-        if res != "no reviewer" and not reviewers:
-            continue
-        rev_rounds: dict[str, list] = {}
-        bad = False
-        for rev in reviewers:
-            if not isinstance(rev, dict) or not isinstance(rev.get("name"), str) or not rev["name"].strip():
-                bad = True
-                break
-            if rev["name"] in rev_rounds:
-                bad = True
-                break
-            rounds = rev.get("rounds")
-            if not isinstance(rounds, list) or not rounds or not all(
-                    is_pos_int(x) or (isinstance(x, str) and x.strip() != "") for x in rounds):
-                bad = True
-                break
-            rev_rounds[rev["name"]] = rounds
-        if bad:
-            continue
-        rev_numbered = {name: {x for x in rounds if is_pos_int(x)} for name, rounds in rev_rounds.items()}
-        numbered_rounds = sorted({r for rs in rev_numbered.values() for r in rs})
-        numbered_set = set(numbered_rounds)
-        numbered_blockers: dict[int, set] = {}
-        visual_look_blockers: dict[int, set] = {}
-        for idx, finding in enumerate(findings):
-            if not isinstance(finding, dict):
-                bad = True
-                break
-            r = finding.get("round")
-            tag = finding.get("tag")
-            if not is_pos_int(r) or tag not in REVIEW_TAGS:
-                bad = True
-                break
-            if "look" in finding and finding["look"] not in FINDING_LOOKS:
-                bad = True
-                break
-            if tag != "blocker":
+        if rr is not None:
+            if rr["shape_problems"](record):
+                skipped_invalid += 1
                 continue
-            fid = finding.get("id")
-            fid_key = fid if is_pos_int(fid) else ("idx", idx)
-            rev_name = finding.get("reviewer") if isinstance(finding.get("reviewer"), str) else ""
-            looks = finding_look_labels(finding, rev_rounds.get(rev_name, []), rev_numbered.get(rev_name, set()), numbered_set)
-            if not looks:
-                numbered_blockers.setdefault(r, set()).add(fid_key)
-            elif looks == ("visual look",):
-                visual_look_blockers.setdefault(r, set()).add(fid_key)
-        if bad:
-            continue
-        extra = 0
-        for prev, curr in zip(numbered_rounds, numbered_rounds[1:]):
-            prev_blockers = bool(numbered_blockers.get(prev))
-            intervening_visual = any(
-                bool(visual_look_blockers.get(lr))
-                for lr in visual_look_blockers
-                if prev < lr < curr
-            )
-            if not prev_blockers and not intervening_visual:
-                extra += 1
+            lvl = record["level"]
+            n_rounds = rr["round_count"](record)
+            extra = len(rr["cap_diagnostics"](record)["extra_rounds"])
+        else:
+            parsed = _local_review_record_metrics(record)
+            if parsed is None:
+                skipped_invalid += 1
+                continue
+            lvl, n_rounds, extra = parsed
         counts[lvl] += 1
         total_gates += 1
-        total_rounds += len(numbered_rounds)
+        total_rounds += n_rounds
         total_extra += extra
-    if total_gates == 0:
+    if total_gates == 0 and skipped_invalid == 0:
         return None
+    if total_gates == 0:
+        return {
+            "gates": None,
+            "gates_total": 0,
+            "avg_rounds": None,
+            "extra_rounds": None,
+            "skipped_invalid": skipped_invalid,
+        }
     return {
         "gates": counts,
         "gates_total": total_gates,
         "avg_rounds": round(total_rounds / total_gates, 1),
         "extra_rounds": total_extra,
+        "skipped_invalid": skipped_invalid,
     }
 
 
@@ -1653,14 +1813,65 @@ def parse_iso_dt(value: str) -> datetime | None:
         return None
 
 
+def _wall_to_epoch_resolver(tz_marks: list[datetime]):
+    """Build a function resolving naive local wall-clock datetimes to epoch seconds on one
+    offset-aware timeline, using local TZ rules when they match times.log (or no marks exist),
+    else times.log's observed offsets (including spring-forward transition inference)."""
+    sorted_marks = sorted(tz_marks, key=lambda m: m.timestamp())
+    local_matches = all(m.astimezone().utcoffset() == m.utcoffset() for m in sorted_marks)
+
+    if not sorted_marks or local_matches:
+        def resolve_local(dt_naive: datetime) -> int:
+            return int(dt_naive.astimezone().timestamp())
+        return resolve_local
+
+    # Pairs of (naive_wall_dt, tzinfo, utcoffset) in chronological UTC order from times.log.
+    pts = [(m.replace(tzinfo=None), m.tzinfo, m.utcoffset()) for m in sorted_marks if m.tzinfo is not None and m.utcoffset() is not None]
+
+    def resolve_from_marks(dt_naive: datetime) -> int:
+        if not pts:
+            return int(dt_naive.astimezone().timestamp())
+        if dt_naive <= pts[0][0]:
+            return int(dt_naive.replace(tzinfo=pts[0][1]).timestamp())
+        if dt_naive >= pts[-1][0]:
+            return int(dt_naive.replace(tzinfo=pts[-1][1]).timestamp())
+        for (wa, tza, offa), (wb, tzb, offb) in zip(pts, pts[1:]):
+            if wa <= dt_naive < wb:
+                if offa == offb:
+                    return int(dt_naive.replace(tzinfo=tza).timestamp())
+                if offb > offa:
+                    # Spring-forward transition of `delta`: check if a unique whole-hour transition falls between wa and wb.
+                    delta = offb - offa
+                    cand = wa.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+                    hours = []
+                    while cand + delta <= wb:
+                        hours.append(cand)
+                        cand += timedelta(hours=1)
+                    if len(hours) == 1:
+                        tz_use = tzb if dt_naive >= hours[0] + delta else tza
+                        return int(dt_naive.replace(tzinfo=tz_use).timestamp())
+                return int(dt_naive.replace(tzinfo=tza).timestamp())
+        # Fallback for fall-back wall overlap: latest mark whose wall <= dt_naive, else first.
+        chosen = pts[0][1]
+        for w, tz, _ in pts:
+            if w <= dt_naive:
+                chosen = tz
+        return int(dt_naive.replace(tzinfo=chosen).timestamp())
+
+    return resolve_from_marks
+
+
 def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | None, str, bool]:
-    """Return (longest_minutes, kind, detail, has_times_log) from times.log and facts.json.
-    Checks explicit quota pauses (facts.pauses), local Mac sleep spans (times.log local slept and
-    facts.asleep, reconciling duplicates to prefer offset-aware times.log durations across DST changes),
-    and run-wide quiet gaps >= 45m between merged active work intervals in facts.json."""
+    """Return (longest_minutes, kind, detail, has_times_log) from times.log and facts.json on one
+    offset-aware timeline. Checks explicit quota pauses (facts.pauses), local Mac sleep spans
+    (times.log local slept and facts.asleep, deduplicated), and run-wide quiet gaps >= 45m merged
+    across <= 15m active islands to match run-map.html's QUIET."""
     candidates: list[tuple[int, int, str, str]] = []   # (minutes, priority, kind, detail)
     times_log_sleeps_dated: set[tuple[str, str]] = set()
     times_log_sleeps_hm: set[tuple[str, str]] = set()
+    times_log_sleep_epochs: set[tuple[int, int]] = set()
+    raw_log_sleeps: list[tuple[datetime, datetime, str]] = []
+    tz_marks: list[datetime] = []
     has_times_log = False
     raw_log = safe_read_text(run_dir / "times.log", run_dir)
     if raw_log is not None:
@@ -1671,8 +1882,11 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
             m = SLEPT_LINE.match(line)
             if m:
                 if m.group("end") == "-":
-                    if parse_iso_dt(m.group("start")) is not None:
+                    a = parse_iso_dt(m.group("start"))
+                    if a is not None:
                         has_times_log = True
+                        if not m.group("computer") and a.tzinfo is not None:
+                            tz_marks.append(a)
                     continue
                 a, b = parse_iso_dt(m.group("start")), parse_iso_dt(m.group("end"))
                 if a is not None and b is not None and (a.tzinfo is None) == (b.tzinfo is None):
@@ -1680,16 +1894,31 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
                     if m.group("computer"):
                         # Another computer's sleep isn't a whole-run wait on this Mac (final-report.md).
                         continue
+                    if a.tzinfo is not None:
+                        tz_marks.extend((a, b))
                     if b > a:
-                        times_log_sleeps_dated.add((a.strftime("%Y-%m-%d %H:%M"), b.strftime("%Y-%m-%d %H:%M")))
-                        times_log_sleeps_hm.add((a.strftime("%H:%M"), b.strftime("%H:%M")))
-                        mins = int((b - a).total_seconds() // 60)
-                        if mins > 0:
-                            candidates.append((mins, 1, "sleep", (m.group("reason") or "").strip()))
+                        raw_log_sleeps.append((a, b, (m.group("reason") or "").strip()))
                 continue
             m_ev = TIMED_EVENT_LINE.match(line)
-            if m_ev and parse_iso_dt(m_ev.group("at")) is not None:
-                has_times_log = True
+            if m_ev:
+                ev_dt = parse_iso_dt(m_ev.group("at"))
+                if ev_dt is not None:
+                    has_times_log = True
+                    if not m_ev.group("computer") and ev_dt.tzinfo is not None:
+                        tz_marks.append(ev_dt)
+
+    resolve_epoch = _wall_to_epoch_resolver(tz_marks)
+
+    for a, b, reason in raw_log_sleeps:
+        sa = int(a.timestamp()) if a.tzinfo is not None else resolve_epoch(a)
+        sb = int(b.timestamp()) if b.tzinfo is not None else resolve_epoch(b)
+        times_log_sleeps_dated.add((a.strftime("%Y-%m-%d %H:%M"), b.strftime("%Y-%m-%d %H:%M")))
+        times_log_sleeps_hm.add((a.strftime("%H:%M"), b.strftime("%H:%M")))
+        if sb > sa:
+            times_log_sleep_epochs.add((sa // 60, sb // 60))
+            mins = (sb - sa) // 60
+            if mins > 0:
+                candidates.append((mins, 1, "sleep", reason))
 
     run = facts.get("run") or {}
     turn_times = [v for item in [run, *facts["tasks"]] for turn in item.get("turns") or [] for v in turn]
@@ -1697,61 +1926,85 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
     has_facts_timing = bool(values)
     if has_facts_timing:
         clock = Clock(values)
-        first = min((datetime.strptime(v, clock.format) for v in values), default=None) if clock.dated else None
+        # For undated HH:MM facts, use times.log's single local date if all marks share one day, else fixed UTC day.
+        undated_day = None
+        if not clock.dated:
+            mark_days = {m.date() for m in tz_marks}
+            if len(mark_days) == 1:
+                undated_day = next(iter(mark_days))
 
-        def to_min(value: str | None) -> int | None:
+        def to_epoch(value: str | None) -> int | None:
             if not value:
                 return None
             if clock.dated:
-                return int((datetime.strptime(value, clock.format) - first.replace(hour=0, minute=0)).total_seconds() // 60)
+                return resolve_epoch(datetime.strptime(value, clock.format))
             h, mn = value.split(":")
-            return int(h) * 60 + int(mn)
+            if undated_day is not None:
+                return resolve_epoch(datetime(undated_day.year, undated_day.month, undated_day.day, int(h), int(mn)))
+            return int(datetime(2000, 1, 1, int(h), int(mn), tzinfo=timezone.utc).timestamp())
 
         for p in facts.get("pauses") or []:
-            mins = clock.minutes(p["start"], p["end"])
-            if mins > 0:
-                candidates.append((mins, 2, "quota pause", str(p.get("reason") or "").strip()))
+            sa, sb = to_epoch(p["start"]), to_epoch(p["end"])
+            if sa is not None and sb is not None and sb > sa:
+                mins = (sb - sa) // 60
+                if mins > 0:
+                    candidates.append((mins, 2, "quota pause", str(p.get("reason") or "").strip()))
 
         known = values + [t[k] for t in facts["tasks"] for k in ("launched", "ended") if t.get(k)]
-        open_end = to_min(run.get("end")) if run.get("end") else max((to_min(v) for v in known), default=None)
+        open_end = to_epoch(run.get("end")) if run.get("end") else max((e for v in known if (e := to_epoch(v)) is not None), default=None)
         for z in facts.get("asleep") or []:
             raw_s, raw_e = z.get("start"), z.get("end")
             if raw_s and raw_e:
                 seen = times_log_sleeps_dated if clock.dated else times_log_sleeps_hm
                 if (raw_s, raw_e) in seen:
                     continue
-            s = to_min(raw_s)
-            e = to_min(raw_e) if raw_e else open_end
-            if s is not None and e is not None and e > s:
-                candidates.append((e - s, 1, "sleep", str(z.get("reason") or "").strip()))
+            sa = to_epoch(raw_s)
+            sb = to_epoch(raw_e) if raw_e else open_end
+            if sa is not None and sb is not None and sb > sa:
+                if (sa // 60, sb // 60) in times_log_sleep_epochs:
+                    continue
+                mins = (sb - sa) // 60
+                if mins > 0:
+                    candidates.append((mins, 1, "sleep", str(z.get("reason") or "").strip()))
 
         intervals: list[tuple[int, int]] = []
         for turn in run.get("turns") or []:
-            a, b = to_min(turn[0]), to_min(turn[1])
+            a, b = to_epoch(turn[0]), to_epoch(turn[1])
             if a is not None and b is not None:
                 intervals.append((a, max(a, b)))
         for t in facts["tasks"]:
             t_turns = t.get("turns") or []
             if t_turns:
                 for turn in t_turns:
-                    a, b = to_min(turn[0]), to_min(turn[1])
+                    a, b = to_epoch(turn[0]), to_epoch(turn[1])
                     if a is not None and b is not None:
                         intervals.append((a, max(a, b)))
             elif t.get("launched") and t.get("ended") and t.get("status") != "parked":
-                a, b = to_min(t["launched"]), to_min(t["ended"])
+                a, b = to_epoch(t["launched"]), to_epoch(t["ended"])
                 if a is not None and b is not None:
                     intervals.append((a, max(a, b)))
         intervals.sort()
         merged: list[list[int]] = []
         for a, b in intervals:
-            if merged and a <= merged[-1][1] + 1:
+            if merged and a <= merged[-1][1] + 60:
                 merged[-1][1] = max(merged[-1][1], b)
             else:
                 merged.append([a, b])
+        raw_gaps: list[list[int]] = []
         for i in range(len(merged) - 1):
-            gap = merged[i + 1][0] - merged[i][1]
-            if gap >= QUIET_GAP_MIN:
-                candidates.append((gap, 0, "quiet gap", ""))
+            gap_mins = (merged[i + 1][0] - merged[i][1]) // 60
+            if gap_mins >= QUIET_GAP_MIN:
+                raw_gaps.append([merged[i][1], merged[i + 1][0]])
+        merged_gaps: list[list[int]] = []
+        for ga, gb in raw_gaps:
+            if merged_gaps and (ga - merged_gaps[-1][1]) <= QUIET_ISLAND_MIN * 60:
+                merged_gaps[-1][1] = gb
+            else:
+                merged_gaps.append([ga, gb])
+        for ga, gb in merged_gaps:
+            gap_mins = (gb - ga) // 60
+            if gap_mins >= QUIET_GAP_MIN:
+                candidates.append((gap_mins, 0, "quiet gap", ""))
 
     if not has_times_log and not has_facts_timing:
         return None, None, "", has_times_log
@@ -1761,6 +2014,18 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
     return best[0], best[2], best[3], has_times_log
 
 
+def _missing_computers(costs: dict | None) -> list[str]:
+    """Return sorted remote computer names from costs.totals.computers_missing when non-empty."""
+    if not isinstance(costs, dict) or not isinstance(costs.get("totals"), dict):
+        return []
+    cm = costs["totals"].get("computers_missing")
+    if isinstance(cm, dict):
+        return sorted(str(k) for k in cm.keys())
+    if isinstance(cm, list):
+        return sorted(str(item) for item in cm if item)
+    return []
+
+
 def efficiency_data(facts: dict, run_dir: Path, out_dir: Path | None, costs: dict | None) -> dict | None:
     """One shared deterministic efficiency dict for summary.txt, run-map.html, and run-map-t3.html.
     Returns None when none of costs.json, finished review*/review.json, or times.log is present."""
@@ -1768,17 +2033,31 @@ def efficiency_data(facts: dict, run_dir: Path, out_dir: Path | None, costs: dic
     share_pct, share_status, rev_usd, tot_usd = review_share_from_costs(eff_costs)
     gates_info = review_gate_metrics(run_dir)
     wait_mins, wait_kind, wait_detail, has_times_log = longest_wait_metrics(facts, run_dir)
-    if eff_costs is None and gates_info is None and not has_times_log:
+    has_valid_gates = bool(gates_info and gates_info["gates_total"] > 0)
+    if eff_costs is None and not has_valid_gates and not has_times_log:
         return None
+    skipped_invalid = gates_info["skipped_invalid"] if gates_info else 0
+    missing_comps = _missing_computers(eff_costs)
+    partial_reasons: list[str] = []
+    if skipped_invalid > 0:
+        word = "file" if skipped_invalid == 1 else "files"
+        partial_reasons.append(f"{skipped_invalid} unreadable or invalid review.json {word} skipped")
+    if missing_comps:
+        word = "computer" if len(missing_comps) == 1 else "computers"
+        partial_reasons.append(f"missing remote {word}: {', '.join(missing_comps)}")
+    gates_partial = bool(partial_reasons)
     return {
         "review_share_pct": share_pct,
         "review_share_status": share_status,
         "review_usd": rev_usd,
         "total_usd": tot_usd,
-        "gates": gates_info["gates"] if gates_info else None,
-        "gates_total": gates_info["gates_total"] if gates_info else 0,
-        "avg_rounds": gates_info["avg_rounds"] if gates_info else None,
-        "extra_rounds": gates_info["extra_rounds"] if gates_info else None,
+        "gates": gates_info["gates"] if has_valid_gates else None,
+        "gates_total": gates_info["gates_total"] if has_valid_gates else 0,
+        "gates_partial": gates_partial,
+        "gates_skipped": skipped_invalid,
+        "gates_partial_reasons": partial_reasons,
+        "avg_rounds": gates_info["avg_rounds"] if has_valid_gates else None,
+        "extra_rounds": gates_info["extra_rounds"] if has_valid_gates else None,
         "longest_wait_minutes": wait_mins,
         "longest_wait_text": span(wait_mins) if wait_mins is not None else None,
         "longest_wait_kind": wait_kind,
@@ -1796,14 +2075,15 @@ def efficiency_line(eff: dict | None) -> str:
         rev = "reviews n/a (incomplete costs)"
     else:
         rev = "reviews n/a"
+    partial_suffix = " (partial)" if eff.get("gates_partial") else ""
     if eff["gates"] is not None:
         g = eff["gates"]
-        gates = f"gates {g['deep']} Deep, {g['standard']} Standard, {g['light']} Light"
+        gates = f"gates {g['deep']} Deep, {g['standard']} Standard, {g['light']} Light{partial_suffix}"
         avg = f"avg {eff['avg_rounds']:.1f} rounds/gate"
         ex_n = eff["extra_rounds"]
         extra = f"{ex_n} zero-blocker extra {'round' if ex_n == 1 else 'rounds'}"
     else:
-        gates = "gates n/a"
+        gates = f"gates n/a{partial_suffix}"
         avg = "avg rounds/gate n/a"
         extra = "zero-blocker extra rounds n/a"
     wait = f"longest wait {eff['longest_wait_text']}" if eff["longest_wait_text"] is not None else "longest wait n/a"
@@ -2065,16 +2345,22 @@ def money_text(v) -> str:
 
 
 def read_costs(facts: dict, base: Path) -> dict | None:
-    """The run-costs JSON the facts name ("costs": {"file": ...}), or None."""
+    """The run-costs JSON the facts name ("costs": {"file": ...}), or None.
+    Follows symlinks on explicit caller-provided paths while enforcing O_NONBLOCK, S_ISREG,
+    byte-size cap, and NUL-byte safety."""
     given = (facts.get("costs") or {}).get("file") if isinstance(facts.get("costs"), dict) else None
     if not given:
         return None
-    given_path = Path(given).expanduser()
-    path = given_path if given_path.is_absolute() else base / given_path
-    if not given_path.is_absolute() and ".." not in given_path.parts:
-        raw = safe_read_text(path, base)
-    else:
-        raw = safe_read_text(path, path.parent, follow_root=False)
+    if not isinstance(given, str) or "\x00" in given:
+        print(f"run-charts: can't read the costs file {given!r}; the map shows no costs", file=sys.stderr)
+        return None
+    try:
+        given_path = Path(given).expanduser()
+        path = given_path if given_path.is_absolute() else base / given_path
+    except (OSError, ValueError):
+        print(f"run-charts: can't read the costs file {given!r}; the map shows no costs", file=sys.stderr)
+        return None
+    raw = read_explicit_file(path)
     if raw is None:
         print(f"run-charts: can't read the costs file {path}; the map shows no costs", file=sys.stderr)
         return None
