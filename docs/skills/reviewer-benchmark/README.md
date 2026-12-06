@@ -17,7 +17,7 @@ flowchart TD
   run --> blind["bench blind<br/>reports named by letter"]
   blind -->|"repeats the key or a fix,<br/>or names a later commit"| void(["Recorded: voided, with why"])
   blind --> first["First pass, per change:<br/>each report against the key<br/>1, a half or 0 for each known defect"]
-  first --> second["Second pass, the strongest model:<br/>every other blocker or follow-up<br/>against the code: real, minor or false"]
+  first --> second["Second pass, the set's scorer:<br/>every other blocker or follow-up<br/>against the code: real, minor or false"]
   second --> unblind["bench unblind<br/>scores saved under the models' names"]
   unblind -->|"findings that held up as real"| grow["Add them to the key,<br/>check today's code for each,<br/>raise the set's version"]
   grow --> totals

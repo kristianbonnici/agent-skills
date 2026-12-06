@@ -1,6 +1,6 @@
 # Scoring a change's reports
 
-One scorer per change, in two passes. Both read the same files:
+One scorer per change, in two passes, both by the set's scorer (`scorer` in `set.json`). Both read the same files:
 
 - the key: `<data folder>/keys/<change>.json`;
 - the reports: `<scoring folder>/blind/<change>/<letter>.md`, and nothing else of that folder: not `map.json`, not `logs`;
@@ -52,7 +52,7 @@ Answer in under 100 words: for each letter, the known defects found and how many
 
 ## The second pass: the other findings, against the code
 
-Give this to the strongest model you have, after the first pass.
+Give this to the set's scorer, after the first pass.
 
 ```text
 You are checking findings from anonymous code reviews against the code, to measure how often reviewers say things that are false. Be strict and even-handed. Read-only except for the one file you change.

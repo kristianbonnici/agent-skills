@@ -2,7 +2,7 @@
 name: reviewer-benchmark
 description: Measure how well a model reviews code, by having it review past changes whose defects are known and scoring its reports blind. Run models through the owner's private set of past changes, score each report against the set's answer key, check every other finding against the code (real, minor or false), add the confirmed finds to the key, and report one table for the set's version. Use when the owner asks how good a model is as a reviewer, wants reviewers compared or a new model tested before it reviews in the review gate, or wants changes added to the benchmark. It never changes who reviews in the review gate.
 metadata:
-  version: 1.7.1
+  version: 1.8.0
 ---
 
 # Reviewer Benchmark
@@ -17,7 +17,7 @@ The set, its keys, the reports and the scores are the owner's private data: `scr
 - **A report that used an answer doesn't count.** One that repeats the key's wording or a fix commit's message, or names a commit its copy doesn't show, is voided with its reason (step 4).
 - **No command that can wait for a person.** Run reviewers only through `bench run`, whose forms refuse a tool that isn't allowed where others raise an approval card and stall.
 - **Say what a paid model's run spends before you start it** (one review of every change in the set), unless the owner asked for that model.
-- **Scoring is blind.** Whoever scores sees letters, never the models' names, and isn't the model under test when another is available.
+- **Scoring is blind, and one model scores every report.** Whoever scores sees letters, never the models' names. Every report of the set, the model under test's included, is scored by the set's scorer, the model and level `set.json` names as `scorer` (with none named yet, the strongest model you have, written there before the first score): it can't tell which letter is whose, and a second scorer would add its own difference to the table. Another scorer stands in only on the owner's word, named in the results. To change the scorer for good, score every saved report again with the new one: scores by two scorers don't compare.
 - **A finding is real or false only once its code was opened.** A verdict from the report's wording is `unclear`.
 - **The result is evidence, not a decision.** Who reviews in the review gate changes only on the owner's word, through `skill-evolution`.
 
@@ -45,7 +45,7 @@ Run `scripts/bench run <model>` once for each model, in the background, the mode
 ## 4. Score the reports blind
 
 1. Run `scripts/bench blind <model> ...` once, for all the models to score. It first checks each report once for signs that it used an answer: ten words in a row of a defect's `title` or `case` in the key or of its fix commit's message that the copy's own files don't hold (for the first round's defects only, since a defect added in step 5 was written from a report), or the name of a commit of the change's repository that the copy doesn't show. Such a report is voided: it prints `voided:` with the reason, keeps it as `void` in the run's `.json`, and the report is neither shown nor counted. Read each void against its report and the key: one voided by mistake is kept by replacing `void` with `"answer_check": "kept: <why>"`. Reports saved before this check are checked the first time `blind` is run for their model, scored or not: `totals` names those not checked yet, so run `blind` once for each of those models. A report whose change's repository can't be read stays unchecked, and `blind` says so; it is still shown to the scorer and counts until a later `blind` checks it. Then it copies their reports that have no score yet to `blind/<change>/<letter>.md` in the scoring folder and leaves a `scores.json` to fill beside them. Filled scores exist only there until step 3: a second `blind` before it is refused. A report with a saved score isn't shown again: to score one again, delete its model's entry in `scores/<change>.json` first.
-2. For each change, have a scorer fill that file, with the two briefs in [references/scoring.md](references/scoring.md): first each report against the key, then every other finding the report calls a blocker or follow-up against the code. Give the second pass to the strongest model you have.
+2. For each change, have a scorer fill that file, with the two briefs in [references/scoring.md](references/scoring.md): first each report against the key, then every other finding the report calls a blocker or follow-up against the code. The set's scorer does both passes.
 3. Run `scripts/bench unblind`. It checks each `scores.json` against its key and saves the scores under the models' names; one that doesn't fit is refused with its reasons, and nothing is saved until it does. A report whose change was reviewed again since step 1 is left out and named, and the others are saved: run `blind` for that model again and score its new report.
 
 ## 5. Add what was confirmed to the key
@@ -54,7 +54,7 @@ A finding outside the key that held up as real is a defect the first reviews mis
 
 1. Merge the findings that describe the same defect.
 2. Add each as a defect to that change's key, with who raised it and `source` saying which run found it ([references/set.md](references/set.md#a-key)).
-3. Check every saved report of that change for the new defect and set its score under `known`, in `scores/<change>.json`. Where a report's finding became the defect, take that finding out of its `others`: left there it counts twice. This step isn't blind, since the scores are under the models' names by now: judge the report's words, as the first pass does. `bench totals` names a score that doesn't cover its key.
+3. Check every saved report of that change for the new defect and set its score under `known`, in `scores/<change>.json`. Where a report's finding became the defect, take that finding out of its `others`: left there it counts twice. This step isn't blind, since the scores are under the models' names by now: have the set's scorer judge the report's words, as the first pass does. `bench totals` names a score that doesn't cover its key.
 4. Look at the repository's code as it is today, and note for each new defect whether it is still there, fixed or gone. Give the owner the ones still there: they are real defects in their code.
 5. Raise the set's version ([references/set.md](references/set.md#versions)).
 
