@@ -2,7 +2,7 @@
 
 The skill states its rules without their reasons, to keep the model's context for the work. The reasons and aggregate evidence are here.
 
-Last checked: new work 2026-12-07; sources 2026-12-07.
+Last checked: new work 2026-12-07; sources 2026-11-14.
 
 ## Our own runs
 
@@ -18,8 +18,8 @@ Last checked: new work 2026-12-07; sources 2026-12-07.
 
 ## Outside sources
 
-- **Thariq Shihipar, [The New Rules of Context Engineering for Claude 5-Generation Models](https://claude.dev/blog/the-new-rules-of-context-engineering-for-claude-5-generation-models/) (July 2026):** Anthropic removed over 80% of Claude Code's system prompt for newer models with no measurable loss on coding evaluations. → *newer-model generation audit to soften or remove rules that only patched older models' weaknesses.*
-- **Lance Martin, [Reducing Cost and Improving Performance with the Claude Platform](https://claude.com/blog/reducing-cost-and-improving-performance-with-claude-platform) (September 2026):** in a migration test across six prompts planted with patterns that hobble frontier Claude models, removing them reduced cost by a further 9% on average. → *periodic pruning and lean edits.*
+- **Thariq Shihipar, [The New Rules of Context Engineering for Claude 5-Generation Models](https://claude.dev/blog/the-new-rules-of-context-engineering-for-claude-5-generation-models/) (July 2026; carried from README.md, not rechecked 2026-12-07):** Anthropic removed over 80% of Claude Code's system prompt for newer models with no measurable loss on coding evaluations. → *newer-model generation audit to soften or remove rules that only patched older models' weaknesses.*
+- **Lance Martin, [Reducing Cost and Improving Performance with the Claude Platform](https://claude.com/blog/reducing-cost-and-improving-performance-with-claude-platform) (September 2026; carried from README.md, not rechecked 2026-12-07):** in a migration test across six prompts planted with patterns that hobble frontier Claude models, removing them reduced cost by a further 9% on average. → *periodic pruning and lean edits.*
 
 ## Left out
 
