@@ -1053,6 +1053,119 @@ try:
     out_done = fin()
     assert not any(l.startswith(("keep-awake:", "sampler:", "watcher:")) for l in out_done), out_done
 
+    # cleanup <task> (L-95N4): uncleaned merged worktrees >= 30m after last turn/activity, hourly throttle,
+    # safe missing-timestamp handling, stopped by "cleaned" or missing worktree, skipped for < 30m or non-merged
+    cl_run = os.path.join(work, "cleanup-run")
+    os.makedirs(os.path.join(cl_run, "usage"))
+    cl_env = dict(env, RUN_WATCH_DISK_FREE_GB="150", RUN_WATCH_SWAP_GB="0")
+    cl_wts = {}
+    for name in ("M1", "M2", "M3", "R1", "RD1", "B1"):
+        p = os.path.join(work, "cl-wt-" + name)
+        os.makedirs(p)
+        cl_wts[name] = p
+    t_now_cl = time.time()
+    m1_log = claude_log(cl_wts["M1"], "sess-m1", [result("c1", t_now_cl - 2400)])
+    os.utime(m1_log, (t_now_cl - 2400, t_now_cl - 2400))   # 40 min ago (>= 30m)
+    m2_log = claude_log(cl_wts["M2"], "sess-m2", [result("c2", t_now_cl - 600)])
+    os.utime(m2_log, (t_now_cl - 600, t_now_cl - 600))     # 10 min ago (< 30m), even with older merged timestamp
+    r1_log = claude_log(cl_wts["R1"], "sess-r1", [result("c3", t_now_cl - 3600)])
+    os.utime(r1_log, (t_now_cl - 3600, t_now_cl - 3600))
+    cl_watch = {
+        "started": stamp(t_now_cl - 7200),
+        "repo": repo,
+        "integration_branch": "main",
+        "tasks": {
+            "M1": {"worktree": cl_wts["M1"], "harness": "claude-code", "session": "sess-m1", "launched": stamp(t_now_cl - 5400), "status": "merged"},
+            "M2": {"worktree": cl_wts["M2"], "harness": "claude-code", "session": "sess-m2", "launched": stamp(t_now_cl - 5400), "merged": stamp(t_now_cl - 2700), "status": "merged"},
+            "M3": {"worktree": cl_wts["M3"], "harness": "other", "launched": stamp(t_now_cl - 5400), "status": "merged"},
+            "R1": {"worktree": cl_wts["R1"], "harness": "claude-code", "session": "sess-r1", "launched": stamp(t_now_cl - 5400), "status": "running"},
+            "RD1": {"worktree": cl_wts["RD1"], "harness": "other", "merged": stamp(t_now_cl - 3600), "status": "ready"},
+            "B1": {"worktree": cl_wts["B1"], "harness": "other", "merged": stamp(t_now_cl - 3600), "status": "blocked"},
+        },
+    }
+    def cl_run_watch(extra_env=None):
+        run_e = dict(cl_env, **(extra_env or {}))
+        r = subprocess.run([sys.executable, "-I", script, cl_run], capture_output=True, text=True, env=run_e, timeout=60)
+        assert r.returncode == 0, r.stderr
+        return [l for l in r.stdout.splitlines() if l.strip()]
+    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
+    cl_out1 = cl_run_watch()
+    assert lines_for(cl_out1, "cleanup", "M1"), cl_out1
+    assert not lines_for(cl_out1, "cleanup", "M2"), f"M2 last turn 10m ago must not fire: {cl_out1}"
+    assert not lines_for(cl_out1, "cleanup", "M3"), f"M3 missing timestamps must not false-fire immediately: {cl_out1}"
+    for non_m in ("R1", "RD1", "B1"):
+        assert not lines_for(cl_out1, "cleanup", non_m), f"non-merged {non_m} must not fire: {cl_out1}"
+    # Hourly throttle: immediate re-run stays quiet
+    cl_out2 = cl_run_watch()
+    assert not lines_for(cl_out2, "cleanup", "M1"), f"M1 must be throttled within 1h: {cl_out2}"
+    # Verify 3500s stays throttled and 3601s repeats; also M3 fires once cleanup_seen is > 30m old
+    st_path = os.path.join(cl_run, "run-watch.state.json")
+    st_data = json.load(open(st_path))
+    assert "M3" in st_data.get("cleanup_seen", {}), st_data
+    st_data["cleanup_told"]["M1"] = time.time() - 3500
+    json.dump(st_data, open(st_path, "w"))
+    assert not lines_for(cl_run_watch(), "cleanup", "M1"), "3500s < 3600s must stay throttled"
+    st_data = json.load(open(st_path))
+    st_data["cleanup_told"]["M1"] = time.time() - 3601
+    st_data["cleanup_seen"]["M3"] = time.time() - 1805
+    json.dump(st_data, open(st_path, "w"))
+    cl_out3 = cl_run_watch()
+    assert lines_for(cl_out3, "cleanup", "M1"), f"M1 must repeat after 1h: {cl_out3}"
+    assert lines_for(cl_out3, "cleanup", "M3"), f"M3 must fire 30m after first seen merged: {cl_out3}"
+    # Setting "cleaned" stops M1 even while worktree exists; removing worktree stops M3
+    cl_watch["tasks"]["M1"]["cleaned"] = stamp(time.time())
+    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
+    shutil.rmtree(cl_wts["M3"])
+    st_data = json.load(open(st_path))
+    st_data["cleanup_told"]["M1"] = time.time() - 7200
+    st_data["cleanup_told"]["M3"] = time.time() - 7200
+    json.dump(st_data, open(st_path, "w"))
+    cl_out4 = cl_run_watch()
+    assert not lines_for(cl_out4, "cleanup", "M1"), f"cleaned M1 must stay quiet: {cl_out4}"
+    assert not lines_for(cl_out4, "cleanup", "M3"), f"removed worktree M3 must stay quiet: {cl_out4}"
+    # Recent commit activity in times.log (5m ago) suppresses cleanup even when merged timestamp is 40m ago;
+    # and deferred-ack queues cleanup in local_once so an interrupted wake replays it on the next wake
+    cl_wt_m4 = os.path.join(work, "cl-wt-M4")
+    os.makedirs(cl_wt_m4)
+    cl_watch["tasks"]["M4"] = {"worktree": cl_wt_m4, "harness": "other", "launched": stamp(t_now_cl - 5400),
+                               "merged": stamp(t_now_cl - 2400), "status": "merged"}
+    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
+    open(os.path.join(cl_run, "times.log"), "a").write(f"commit M4 {stamp(time.time() - 300)} abc1234567 late fix\n")
+    assert not lines_for(cl_run_watch(), "cleanup", "M4"), "recent commit activity must suppress cleanup"
+    # Unacknowledged cleanup under RUN_WATCH_DEFER_ACK replays on next wake until --ack-once
+    cl_wt_m5 = os.path.join(work, "cl-wt-M5")
+    os.makedirs(cl_wt_m5)
+    cl_watch["tasks"]["M5"] = {"worktree": cl_wt_m5, "harness": "other", "launched": stamp(t_now_cl - 5400),
+                               "merged": stamp(t_now_cl - 2400), "status": "merged"}
+    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
+    ack_file = os.path.join(work, "cl-ack.json")
+    cl_out5a = cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file})
+    assert lines_for(cl_out5a, "cleanup", "M5"), cl_out5a
+    # Simulate crash before ack: next wake replays cleanup M5 immediately instead of waiting 1h
+    cl_out5b = cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file})
+    assert lines_for(cl_out5b, "cleanup", "M5"), f"unacked cleanup must replay: {cl_out5b}"
+    ack_pairs = json.load(open(ack_file))
+    ack_ids = ",".join(p[0] for p in ack_pairs if p[1].startswith("cleanup M5"))
+    assert ack_ids
+    r_ack = subprocess.run([sys.executable, "-I", script, cl_run, "--ack-once", ack_ids],
+                           capture_output=True, text=True, env=cl_env, timeout=30)
+    assert r_ack.returncode == 0, r_ack.stderr
+    assert not lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "acked cleanup stays throttled"
+    # Transiently unreadable watch.json preserves cleanup_told instead of resetting hourly throttle
+    open(os.path.join(cl_run, "watch.json"), "w").write("{broken")
+    cl_run_watch()
+    st_after_bad = json.load(open(st_path))
+    assert "M5" in st_after_bad.get("cleanup_told", {}), st_after_bad
+    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
+    assert not lines_for(cl_run_watch(), "cleanup", "M5"), "throttle survives transient bad watch.json"
+    # finished clears cleanup reminders
+    cl_watch["finished"] = stamp(time.time())
+    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
+    st_data = json.load(open(st_path))
+    st_data["cleanup_told"]["M5"] = time.time() - 7200
+    json.dump(st_data, open(st_path, "w"))
+    assert not lines_for(cl_run_watch(), "cleanup", "M5"), "finished run must not emit cleanup"
+
 finally:
     for p in started:
         try:

@@ -2,13 +2,13 @@
 """Wait for something new to act on, without model tokens: heartbeat's checks every few minutes, in a loop that
 exits as soon as one finds something not delivered yet, so the orchestrator is woken only then.
 
-Usage: watch-wait <run directory> [--every <seconds, default 300>] [--max <seconds, default 1440>] [--live] [--now]
+Usage: watch-wait <run directory> [--every <seconds, default 300>] [--max <seconds, default 1200>] [--live] [--now]
 
 It sleeps --every first (--now checks at once), then runs scripts/heartbeat <run directory> --no-ledger
 (run-watch, the integration branch, the computer, the usage sampler's last readings and T3's pending requests)
 each loop. It exits 0, printing one line and then heartbeat's output, once a check has an actionable line
 that it hasn't delivered yet: a task's report or merge, an approval, a hang/idle/quiet/hog/disk/swap/dialog/
-keep-awake/sampler/vm/slept/settings/next-run/watcher/blind/t3-state/leftover/unreachable line, a usage
+keep-awake/sampler/vm/slept/settings/next-run/watcher/cleanup/blind/t3-state/leftover/unreachable line, a usage
 warning/mark crossed for the first time or changed, or a one-time weekly reset or final-day line.
 `commit <task>` lines alone never wake it: any seen while
 waiting are carried in <run directory>/watch-wait.state.json and printed alongside the next real exit.
@@ -24,8 +24,8 @@ below its threshold, or crosses a new threshold or mark. Reminders
 those threads are read that often. A stop by signal or a heartbeat's 5-minute limit ends that heartbeat's
 whole process group, run-watch with it. It
 also exits at --max, saying nothing new needed acting on; each heartbeat may take up to 5 minutes, so give the
-host's limit room: run it with Claude Code's timeout 7200000 and --max 6600 (the default fits the default 30
-minutes). Either way it adds one line to the ledger (<run directory>.md), never one a loop.
+host's limit room: run it with Claude Code's timeout 7200000 and --max 6600 (the default 1200 s fits the default 30
+minutes with room for a final check). Either way it adds one line to the ledger (<run directory>.md), never one a loop.
 
 It reads usage live only when it must: with --live, or while a running task's "model" names Fable (whose week
 is read live only) or an Antigravity task runs (which the sampler reads hourly), at most every 15 minutes;
@@ -74,8 +74,9 @@ REMINDER = re.compile(r"^(vm|leftover) \d+ .*: still running")
 COMMIT = re.compile(r"^commit ")
 APPROVAL_ID = re.compile(r" \(id ([^)\s]+)\)$")
 # said once by run-watch (as its one_time() says, here or "on <computer>"), or once a value: always new
-ONCE = re.compile(r"^((merged|report|settings|blind|hog|vm|leftover) |disk(?: on \S+)?: free disk fell |"
+ONCE = re.compile(r"^((merged|report|settings|blind|hog|vm|leftover|cleanup) |disk(?: on \S+)?: free disk fell |"
                   r"slept \S+(?: on \S+)? (?!- )\S+ \()")
+KEEP_AWAKE_RENEWED = re.compile(r"keep-awake renewed: \d+ -> \d+")
 TOOL_READS = re.compile(r"blind, read their threads|read with the tools on ")
 SOON = re.compile(r"^t3-state ")   # the tools read what it can't, as often as blind tasks
 USAGE_MARK = re.compile(r"^usage: (\S+) (\S+) at ([\d.]+)%, at or past the run's mark of ([\d.]+)%:")
@@ -360,7 +361,7 @@ def ledger_line(run_dir: str, text: str) -> None:
 
 def main(argv: list) -> int:
     args = list(argv)
-    every, most = option(args, "--every", 300), option(args, "--max", 1440)
+    every, most = option(args, "--every", 300), option(args, "--max", 1200)
     live_wanted, now_first = "--live" in args, "--now" in args
     args = [a for a in args if a not in ("--live", "--now")]
     if every is None or most is None or len(args) != 1 or args[0].startswith("-") or not os.path.isdir(args[0]):
@@ -415,6 +416,7 @@ def main(argv: list) -> int:
     t0 = time.time()
     deadline = t0 + most
     checks, last_live, first = 0, None, ""
+    renewals: list[str] = []
     try:
         if not now_first:
             time.sleep(min(every, most))
@@ -455,6 +457,9 @@ def main(argv: list) -> int:
             pending_ack = read_pending_ack(ack_path) if ack_path else []
             first = out[0]
             summary = first.split(". ", 1)[1] if ". " in first else first
+            for rm in KEEP_AWAKE_RENEWED.findall(first):
+                if rm not in renewals:
+                    renewals.append(rm)
             minutes = (time.time() - t0) / 60
             t_now = time.time()
             seen = {k: v for k, v in load_json(seen_path).items()
@@ -575,7 +580,9 @@ def main(argv: list) -> int:
                 emit_set = set(emit)
                 ack_once(run_dir, [oid for oid, line in pending_ack if line in emit_set or COMMIT.match(line)])
                 clear_hb_carried(run_dir, all_commits)
-                ledger_line(run_dir, f"woke after {minutes:.0f} min, {checks} checks: {summary}")
+                extra_renewals = [r for r in renewals if r not in summary]
+                ledger_summary = f"{summary} ({'; '.join(extra_renewals)})" if extra_renewals else summary
+                ledger_line(run_dir, f"woke after {minutes:.0f} min, {checks} checks: {ledger_summary}")
                 return 0
             if commits:
                 for c in commits:
@@ -597,7 +604,9 @@ def main(argv: list) -> int:
                     STOP["exiting"] = True
                     ack_once(run_dir, [oid for oid, line in pending_ack if COMMIT.match(line)])
                     clear_hb_carried(run_dir, carried)
-                    ledger_line(run_dir, f"woke after {minutes:.0f} min, {checks} checks: {summary}")
+                    extra_renewals = [r for r in renewals if r not in summary]
+                    ledger_summary = f"{summary} ({'; '.join(extra_renewals)})" if extra_renewals else summary
+                    ledger_line(run_dir, f"woke after {minutes:.0f} min, {checks} checks: {ledger_summary}")
                     return 0
                 if saved and commits:
                     clear_hb_carried(run_dir, commits)
@@ -605,10 +614,14 @@ def main(argv: list) -> int:
             ack_once(run_dir, [oid for oid, line in pending_ack if COMMIT.match(line)])
             left = deadline - time.time()
             if left <= 0:
+                extra_renewals = [r for r in renewals if r not in first]
+                tail = f" ({'; '.join(extra_renewals)})" if extra_renewals else ""
                 print(f"watch-wait {time.strftime('%H:%M')}: nothing new to act on in {minutes:.0f} min ({checks} checks): "
-                      f"start it again. {first}", flush=True)
+                      f"start it again. {first}{tail}", flush=True)
                 STOP["exiting"] = True
-                ledger_line(run_dir, f"nothing new to act on in {minutes:.0f} min, {checks} checks: {summary}")
+                extra_summary = [r for r in renewals if r not in summary]
+                ledger_summary = f"{summary} ({'; '.join(extra_summary)})" if extra_summary else summary
+                ledger_line(run_dir, f"nothing new to act on in {minutes:.0f} min, {checks} checks: {ledger_summary}")
                 return 0
             time.sleep(min(every, left))
     finally:

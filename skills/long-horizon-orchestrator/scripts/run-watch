@@ -6,6 +6,7 @@ what to do with each line.
 Usage: run-watch <run directory> [--watch <file>|-] [--as <computer>]
        run-watch <run directory> --forget-session <task>   (a task moved to a new thread: forget its log, under the lock)
        run-watch <run directory> --ack-once <id[,id...]>   (acknowledge delivered local one-time lines, under the lock)
+       run-watch <run directory> --update-watch <JSON|->   (merge a JSON patch into watch.json atomically, under run-watch.lock; null deletes a key)
 
 It reads <run directory>/watch.json (or --watch), which the orchestrator writes in Prepare and
 adds each task to at launch:
@@ -107,6 +108,9 @@ Each line starts with a word saying what it is:
                    worktree, of each merge of its branch into the integration branch, and of each
                    report-back it sent, once each, for the ledger; they are also added to
                    <run directory>/times.log, so a wake that skimmed them loses none
+  cleanup <task>   a task with status "merged", no "cleaned" marker in watch.json, and a worktree
+                   path still on disk 30 minutes or more after its last turn ended (once when first
+                   crossing 30m, then at most hourly while still uncleaned)
   note             watch.json is missing or unreadable (the machine checks still ran)
   unreachable <computer>   (each wake it happens) the SSH check of that computer gave nothing: ssh
                    failed or timed out, no run directory or no copy of run-watch there, a copy
@@ -153,7 +157,8 @@ printed, and each SSH-reached computer's summary for the heartbeat), and adds th
 <run directory>/times.log, another computer's too (each of its times once, taken from its own
 times.log, so one that couldn't be added is added next time). Over SSH it writes the same files (and its lock) in the run directory there, nothing else. It exits 0 (2 for a
 usage error), whether or not it printed anything. For tests, RUN_WATCH_HANG_MINUTES,
-RUN_WATCH_QUIET_MINUTES, RUN_WATCH_HOG_MINUTES, RUN_WATCH_SAMPLE_SECONDS, RUN_WATCH_CALL_START_SECONDS, RUN_WATCH_PS, RUN_WATCH_IOREG,
+RUN_WATCH_QUIET_MINUTES, RUN_WATCH_HOG_MINUTES, RUN_WATCH_CLEANUP_MINUTES, RUN_WATCH_CLEANUP_REMIND_SECONDS,
+RUN_WATCH_SAMPLE_SECONDS, RUN_WATCH_CALL_START_SECONDS, RUN_WATCH_PS, RUN_WATCH_IOREG,
 RUN_WATCH_SWAP_GB, RUN_WATCH_PMSET, RUN_WATCH_DISK_FREE_GB, RUN_WATCH_DISK_BUDGET_SECONDS, RUN_WATCH_RESIZE_SECONDS and RUN_WATCH_GROWTH_MB change its thresholds and
 inputs, RUN_WATCH_SSH_SECONDS the SSH check's time limit, RUN_WATCH_COMPUTER this computer's name,
 RUN_WATCH_INVOCATION the heartbeat's ID for the run (kept with each other computer's reading),
@@ -190,6 +195,8 @@ from urllib.parse import quote
 HANG_MIN = float(os.environ.get("RUN_WATCH_HANG_MINUTES", 6))
 QUIET_MIN = float(os.environ.get("RUN_WATCH_QUIET_MINUTES", 20))
 HOG_MIN = float(os.environ.get("RUN_WATCH_HOG_MINUTES", 10))
+CLEANUP_MIN = float(os.environ.get("RUN_WATCH_CLEANUP_MINUTES", 30))
+CLEANUP_REMIND_S = float(os.environ.get("RUN_WATCH_CLEANUP_REMIND_SECONDS", 3600))
 HOG_SHARE = 0.8              # of one core
 IDLE_SHARE = 0.02            # a call's processes below 2% of a core count as using no CPU
 BUSY_SHARE = 0.05            # a task's processes at 5% of a core or more are working
@@ -212,7 +219,7 @@ SHELL_WORD = re.compile(r"-{0,2}[A-Za-z0-9][A-Za-z0-9._/-]*")
 SAFE_NATIVE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 INSTALLED = (".claude/skills", ".agents/skills", ".codex/skills")   # where the hosts read this skill there (install/hosts.tsv)
 # The words whose line names a task or a process right after the word: another computer's name goes after it.
-NAMED = {"hang", "idle", "approval", "quiet", "blind", "commit", "merged", "report", "hog", "vm", "leftover", "slept"}
+NAMED = {"hang", "idle", "approval", "quiet", "blind", "commit", "merged", "report", "hog", "vm", "leftover", "slept", "cleanup"}
 TIMES_SENT_BYTES = 200_000   # the end of times.log there that comes back with each check
 ONCE_KEPT = 300              # one-time lines kept pending there; past that the oldest go (a computer unacknowledged that long)
 ONCE_ID = re.compile(r"\d{1,12}-\d{1,9}")   # "<the run's start>-<its sequence number>"
@@ -1198,10 +1205,10 @@ def remote_result(name: str, cfg: dict, res: dict) -> tuple[dict | None, str]:
 
 
 def one_time(line: str) -> bool:
-    """A line run-watch says once (a hog, a blind task, a first VM or leftover, a sleep, a commit or report, a fall
-    of the disk), as
+    """A line run-watch says once (a hog, a blind task, a first VM or leftover, a sleep, a commit, merge,
+    report or throttled cleanup reminder, a fall of the disk), as
     against one it says on every wake while it holds (a hang, low disk, a stopped keep-awake, a reminder)."""
-    if line.startswith(("hog ", "blind ", "commit ", "merged ", "report ", "disk: free disk fell")):
+    if line.startswith(("hog ", "blind ", "commit ", "merged ", "report ", "cleanup ", "disk: free disk fell")):
         return True
     if line.startswith(("vm ", "leftover ")):   # its reminder ends ": still running" or ": still running, <memory>"
         return not re.search(r": still running(, [^:]*)?$", line)
@@ -1209,15 +1216,28 @@ def one_time(line: str) -> bool:
 
 
 def local_one_time(line: str) -> bool:
-    """A line run-watch emits once locally (settings, hog, blind, commit, merged, report, first vm/leftover,
+    """A line run-watch emits once locally (settings, hog, blind, commit, merged, report, cleanup, first vm/leftover,
     disk fall, completed sleep — locally or 'on <computer>')."""
-    if line.startswith(("settings ", "hog ", "blind ", "commit ", "merged ", "report ")):
+    if line.startswith(("settings ", "hog ", "blind ", "commit ", "merged ", "report ", "cleanup ")):
         return True
     if re.match(r"^disk(?: on \S+)?: free disk fell ", line):
         return True
     if line.startswith(("vm ", "leftover ")):
         return not re.search(r": still running(, [^:]*)?$", line)
     return bool(re.match(r"^slept \S+(?: on \S+)? (?!- )\S+ \(", line))
+
+
+def merge_watch_patch(base: dict, patch: dict) -> dict:
+    """Recursively merge a JSON object patch into base (null deletes a key)."""
+    out = dict(base)
+    for k, v in patch.items():
+        if v is None:
+            out.pop(k, None)
+        elif isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = merge_watch_patch(out[k], v)
+        else:
+            out[k] = v
+    return out
 
 
 def on_computer(line: str, name: str) -> str:
@@ -1235,7 +1255,7 @@ def on_computer(line: str, name: str) -> str:
 def main(argv: list[str]) -> int:
     args = list(argv)
     options = {}
-    for flag in ("--watch", "--as", "--forget-session", "--ack-once"):
+    for flag in ("--watch", "--as", "--forget-session", "--ack-once", "--update-watch"):
         if flag in args:
             i = args.index(flag)
             if i + 1 >= len(args):
@@ -1247,7 +1267,8 @@ def main(argv: list[str]) -> int:
     if "--forget-session" in options:   # a task handed to a new thread: drop its remembered log, under the lock
         task = options["--forget-session"]
         if (len(args) != 1 or args[0].startswith("-") or not os.path.isdir(args[0])
-                or watch_path is not None or as_computer is not None or "--ack-once" in options or not task):
+                or watch_path is not None or as_computer is not None or "--ack-once" in options
+                or "--update-watch" in options or not task):
             print(__doc__.split("\n\n")[1], file=sys.stderr)
             return 2
         state_path = os.path.join(os.path.abspath(args[0]), "run-watch.state.json")
@@ -1268,7 +1289,7 @@ def main(argv: list[str]) -> int:
     if "--ack-once" in options:   # caller delivered pending local one-time lines: drop those IDs, under the lock
         raw_ids = [x for x in options["--ack-once"].split(",") if x]
         if (len(args) != 1 or args[0].startswith("-") or not os.path.isdir(args[0])
-                or watch_path is not None or as_computer is not None or not raw_ids
+                or watch_path is not None or as_computer is not None or "--update-watch" in options or not raw_ids
                 or not all(ONCE_ID.fullmatch(x) for x in raw_ids)):
             print(__doc__.split("\n\n")[1], file=sys.stderr)
             return 2
@@ -1306,6 +1327,50 @@ def main(argv: list[str]) -> int:
             if state_lock is not None:
                 state_lock.close()
         return 0
+    if "--update-watch" in options:   # lock-backed atomic merge-patch update of watch.json (shared with heartbeat)
+        raw_patch = options["--update-watch"]
+        if (len(args) != 1 or args[0].startswith("-") or not os.path.isdir(args[0])
+                or watch_path is not None or as_computer is not None or not raw_patch):
+            print(__doc__.split("\n\n")[1], file=sys.stderr)
+            return 2
+        try:
+            patch = json.load(sys.stdin) if raw_patch == "-" else json.loads(raw_patch)
+        except (OSError, ValueError) as e:
+            print(f"run-watch: --update-watch expects a JSON object ({e})", file=sys.stderr)
+            return 2
+        if not isinstance(patch, dict):
+            print("run-watch: --update-watch expects a JSON object", file=sys.stderr)
+            return 2
+        run_abs = os.path.abspath(args[0])
+        wpath = os.path.join(run_abs, "watch.json")
+        try:
+            lock_fh = open(os.path.join(run_abs, "run-watch.lock"), "a+")
+            fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        except OSError as e:
+            print(f"run-watch: couldn't lock {os.path.join(run_abs, 'run-watch.lock')}: {e}", file=sys.stderr)
+            return 1
+        try:
+            cur = load_json(wpath)
+            if cur is None and os.path.exists(wpath) or cur is not None and not isinstance(cur, dict):
+                print(f"run-watch: {wpath} can't be read: nothing changed", file=sys.stderr)
+                return 1
+            updated = merge_watch_patch(cur or {}, patch)
+            tmp = f"{wpath}.{os.getpid()}.tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(updated, fh, indent=2)
+                    fh.write("\n")
+                os.replace(tmp, wpath)
+            except OSError as e:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                print(f"run-watch: couldn't write {wpath}: {e}", file=sys.stderr)
+                return 1
+        finally:
+            lock_fh.close()
+        return 0
     if len(args) != 1 or args[0].startswith("-") or not os.path.isdir(args[0]) or \
             (as_computer is not None and not SSH_ALIAS.fullmatch(as_computer)):
         print(__doc__.split("\n\n")[1], file=sys.stderr)
@@ -1338,6 +1403,9 @@ def main(argv: list[str]) -> int:
         lines.append(f"note: no readable {'watch.json on standard input' if watch_path == '-' else watch_path}: "
                      "tasks aren't watched (launch adds them); the machine checks ran")
         watch = {}
+        watch_readable = False
+    else:
+        watch_readable = True
     if as_computer is not None:   # checked for an orchestrator on another computer: this one is the watch's computer
         global NEW_SESSIONS
         NEW_SESSIONS = True
@@ -1442,6 +1510,7 @@ def main(argv: list[str]) -> int:
                          "(with that computer's environmentId) on every wake")
             blind_told.add(tid)
     reports_by_task = {}
+    task_log_mtime = {}
     for tid, task in tasks.items():
         launched = parse_time(task.get("launched")) or started
         harness = str(task.get("harness") or "").lower()
@@ -1495,14 +1564,19 @@ def main(argv: list[str]) -> int:
             servers = [pid for pid, p in procs.items() if exe(p) == "codex" and " app-server" in p["args"]
                        and (abs(p["start"] - opened) <= 30 or task_procs[tid] & descendants([pid], kids))]
             task_procs[tid] |= descendants(servers, kids)
+        if log and kind == "antigravity":
+            task_log_mtime[tid] = antigravity_db_mtime(log)
+        elif logs:
+            task_log_mtime[tid] = max((os.path.getmtime(p) for p in logs if os.path.exists(p)), default=0.0)
+        elif log and os.path.exists(log):
+            task_log_mtime[tid] = os.path.getmtime(log)
         if not running:
             continue
         session_dir = os.path.splitext(log)[0] if log and kind != "antigravity" else None
         gdir = git_dir(task["worktree"])
         watched = [task["worktree"], os.path.join(run_dir, tid), session_dir, gdir]
         watched += [c.get("output") for c in calls.values() if c.get("output")]
-        log_time = (antigravity_db_mtime(log) if (log and kind == "antigravity")
-                    else max((os.path.getmtime(p) for p in logs if os.path.exists(p)), default=0.0))
+        log_time = task_log_mtime.get(tid, 0.0)
         skip_logs = [log, log + "-wal"] if (kind == "antigravity" and log) else ([log] if log else [])
         wrote = changed_within(watched, HANG_MIN * 60, skip=skip_logs)
         quiet = not wrote and now() - log_time > QUIET_MIN * 60 and not changed_within(watched, QUIET_MIN * 60, skip=skip_logs)
@@ -1873,6 +1947,7 @@ def main(argv: list[str]) -> int:
     # Exact times for the ledger: commits, merges and report-backs not printed before.
     told = state.get("told", {})
     timed: list[tuple[str, str, str]] = []
+    merged_times: dict[str, float] = {}
     branches = {k: v.get("branch") for k, v in (watch.get("tasks") or {}).items() if isinstance(v, dict)}
 
     def other_branches(tid: str) -> set:
@@ -1889,9 +1964,12 @@ def main(argv: list[str]) -> int:
                 if len(f) < 3 or not f[2].startswith("commit"):
                     continue
                 t = parse_time(re.sub(r"^.*@\{(.*)\}$", r"\1", f[1]))
-                if t and t >= launched - 60 and "c" + f[0] not in seen:
-                    subject = f[2].split(":", 1)[1].strip() if ":" in f[2] else f[2]
-                    out.append((t, "c" + f[0], f"commit {tid} {iso(t)} {f[0][:10]} {short(subject, 70)}"))
+                if t and t >= launched - 60:
+                    if t > merged_times.get(tid, 0.0):
+                        merged_times[tid] = t
+                    if "c" + f[0] not in seen:
+                        subject = f[2].split(":", 1)[1].strip() if ":" in f[2] else f[2]
+                        out.append((t, "c" + f[0], f"commit {tid} {iso(t)} {f[0][:10]} {short(subject, 70)}"))
         repo, branch = watch.get("repo"), watch.get("integration_branch")
         if repo and branch and task.get("branch") and os.path.isdir(repo):
             log = run(["git", "-C", repo, "log", "-g", "--date=iso-strict", "--format=%H%x09%gd%x09%gs", "refs/heads/" + branch])
@@ -1905,8 +1983,11 @@ def main(argv: list[str]) -> int:
                                                      and merged not in other_branches(tid))):
                     continue
                 t = parse_time(re.sub(r"^.*@\{(.*)\}$", r"\1", f[1]))
-                if t and t >= launched - 60 and "m" + f[0] not in seen:
-                    out.append((t, "m" + f[0], f"merged {tid} {iso(t)} {f[0][:10]} into {branch}"))
+                if t and t >= launched - 60:
+                    if t > merged_times.get(tid, 0.0):
+                        merged_times[tid] = t
+                    if "m" + f[0] not in seen:
+                        out.append((t, "m" + f[0], f"merged {tid} {iso(t)} {f[0][:10]} into {branch}"))
         for cid, t, status in reports_by_task.get(tid, []):
             if "r" + str(cid) not in seen:
                 out.append((t, "r" + str(cid), f"report {tid} {iso(t)} status={status}"))
@@ -1924,15 +2005,82 @@ def main(argv: list[str]) -> int:
             for tid, k, _ in timed:   # not told, so the next wake prints and adds them again
                 told[tid] = [x for x in told[tid] if x != k]
 
+    # Uncleaned merged worktrees: remind once >= 30m after last turn/activity, then at most hourly until cleaned.
+    try:
+        with open(os.path.join(run_dir, TIMES_LOG), encoding="utf-8", errors="replace") as fh:
+            times_lines = fh.read().splitlines()
+    except OSError:
+        times_lines = []
+    for tline in times_lines:
+        m = re.match(r"^(?:commit|merged|report) (\S+) (\S+)", tline)
+        if not m:
+            continue
+        tid, iso_s = m.group(1), m.group(2)
+        if tid in tasks:
+            ts = parse_time(iso_s)
+            launched_t = parse_time(tasks[tid].get("launched")) or started
+            if ts and ts >= launched_t - 60 and ts > merged_times.get(tid, 0.0):
+                merged_times[tid] = ts
+    raw_cleanup_told = state.get("cleanup_told") if isinstance(state.get("cleanup_told"), dict) else {}
+    raw_cleanup_seen = state.get("cleanup_seen") if isinstance(state.get("cleanup_seen"), dict) else {}
+    if not watch_readable or not isinstance(watch.get("tasks"), dict):
+        cleanup_told = {k: float(v) for k, v in raw_cleanup_told.items()
+                        if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)}
+        cleanup_seen = {k: float(v) for k, v in raw_cleanup_seen.items()
+                        if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)}
+    else:
+        cleanup_told = {k: float(v) for k, v in raw_cleanup_told.items()
+                        if isinstance(k, str) and k in tasks and isinstance(v, (int, float)) and not isinstance(v, bool)}
+        cleanup_seen = {k: float(v) for k, v in raw_cleanup_seen.items()
+                        if isinstance(k, str) and k in tasks and isinstance(v, (int, float)) and not isinstance(v, bool)}
+    if watch_readable and isinstance(watch.get("tasks"), dict) and not watch.get("finished"):
+        cleanup_s = CLEANUP_MIN * 60
+        for tid, task in sorted(tasks.items()):
+            wt = task.get("worktree")
+            if task.get("status") != "merged" or task.get("cleaned") or not wt or not os.path.lexists(wt):
+                cleanup_told.pop(tid, None)
+                cleanup_seen.pop(tid, None)
+                continue
+            candidates = []
+            lt = task_log_mtime.get(tid, 0.0)
+            if lt > 0:
+                candidates.append(lt)
+            rep_ts = [t for _, t, _ in reports_by_task.get(tid, []) if t]
+            if rep_ts:
+                candidates.append(max(rep_ts))
+            mt = merged_times.get(tid, 0.0)
+            if mt > 0:
+                candidates.append(mt)
+            for field in ("merged", "merged_at", "ended"):
+                wt_t = parse_time(task.get(field))
+                if wt_t is not None and wt_t > 0:
+                    candidates.append(wt_t)
+            if candidates:
+                end_t = max(candidates)
+                cleanup_seen.pop(tid, None)
+            else:
+                end_t = cleanup_seen.get(tid)
+                if end_t is None or end_t <= 0:
+                    end_t = t_now
+                    cleanup_seen[tid] = round(t_now, 1)
+            elapsed = t_now - end_t
+            if elapsed >= cleanup_s:
+                last_told = cleanup_told.get(tid)
+                if last_told is None or (t_now - last_told) >= CLEANUP_REMIND_S:
+                    lines.append(
+                        f"cleanup {tid}: merged worktree {wt} still exists ({elapsed / 60:.0f} min since last activity at {hm(end_t)}); "
+                        "remove worktree, branch, scratch and harness temp, then set \"cleaned\" in watch.json"
+                    )
+                    cleanup_told[tid] = round(t_now, 1)
+    elif watch.get("finished"):
+        cleanup_told.clear()
+        cleanup_seen.clear()
+
     # The other computers' checks: their lines, each naming the computer, their times for times.log, and
     # their tasks' blind state; a computer that gave nothing is one line, and its tasks are blind as before.
     machines_seen, remote_times, new_acks = {}, [], dict(acks)
     invocation = os.environ.get("RUN_WATCH_INVOCATION") or iso(t0)   # the heartbeat's ID for this run, to know its reading
-    try:   # the times already here, so another computer's are added once, however often they come
-        with open(os.path.join(run_dir, TIMES_LOG), encoding="utf-8", errors="replace") as fh:
-            have = set(fh.read().splitlines())
-    except OSError:
-        have = set()
+    have = set(times_lines)
     for name in sorted(remote):
         cfg, mine = remote[name], remote_tasks[name]
         if name in jobs:
@@ -2005,6 +2153,14 @@ def main(argv: list[str]) -> int:
     state.update({"last_run": iso(t0), "samples": keep, "sessions": sessions,
                   "blind": sorted(blind_told), "told": told, "idle": idle_now,
                   "hogs": sorted(hogs_told)})
+    if cleanup_told:
+        state["cleanup_told"] = cleanup_told
+    else:
+        state.pop("cleanup_told", None)
+    if cleanup_seen:
+        state["cleanup_seen"] = cleanup_seen
+    else:
+        state.pop("cleanup_seen", None)
     if as_computer is not None:   # one line for the orchestrator's run-watch, which reads it over SSH
         times = []
         try:   # the end of times.log here: the orchestrator adds what it lacks

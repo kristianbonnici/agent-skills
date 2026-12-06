@@ -6217,6 +6217,204 @@ out=$(HEARTBEAT_NOW="2026-10-02T00:15:00+00:00" HEARTBEAT_RUN_WATCH="$work/hb-wa
 case "$out" in *"nothing to act on"*) ;; *) echo "fd frozen mark<95 suppressed: $out"; exit 1;; esac
 unset HEARTBEAT_PS
 
+# heartbeat keep-awake auto-renewal (L-PFRV): renews running caffeinate -t with < 2h left, preserves flags,
+# updates watch.json and keep-awake.pid, stops old PID, prints "keep-awake renewed", stays idle (and clean in watch-wait);
+# skips when >= 2h left, finishing/finished, non-caffeinate, or no -t; falls back safely when launch fails.
+ka_run="$work/hb-ka-renew"
+mkdir -p "$ka_run/usage"
+printf '# ledger\n' > "$ka_run.md"
+printf '%s\n' '{"t": "2026-11-11T01:46:00+02:00", "providers": {"claude": {"windows": {"weekly": {"used": 10.0}}}}}' > "$ka_run/usage/providers.jsonl"
+sleep 60 >/dev/null 2>&1 &
+ka_old=$!
+background="$background $ka_old"
+printf '%s\n' "$ka_old" > "$ka_run/keep-awake.pid"
+printf '{"keep_awake_pid": %s, "custom": "keep", "tasks": {"A": {"worktree": "/nowhere", "status": "running"}}}\n' "$ka_old" > "$ka_run/watch.json"
+ka_args_log="$work/ka-detach-args.txt"
+ka_ps_map="$work/ka-ps-map.txt"
+printf '%s 10:30:00 caffeinate -i -d -t 43200\n' "$ka_old" > "$ka_ps_map"
+cat > "$work/ka-detach" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" > "$ka_args_log"
+sleep 60 >/dev/null 2>&1 &
+npid=\$!
+printf '%s 00:01 %s\n' "\$npid" "\$*" >> "$ka_ps_map"
+echo "\$npid"
+EOF
+cat > "$work/ka-ps" <<EOF
+#!/usr/bin/env python3
+import os, sys
+args = sys.argv[1:]
+rows = {}
+if os.path.exists("$ka_ps_map"):
+    for line in open("$ka_ps_map"):
+        parts = line.strip().split(None, 2)
+        if len(parts) == 3:
+            rows[parts[0]] = (parts[1], parts[2])
+if "-p" in args:
+    pid = args[args.index("-p") + 1]
+    if pid in rows:
+        try:
+            os.kill(int(pid), 0)
+        except OSError:
+            sys.exit(1)
+        fmt = args[args.index("-o") + 1] if "-o" in args else ""
+        if "etime=" in fmt:
+            print(f"{rows[pid][0]} {rows[pid][1]}")
+        elif "pid=" in fmt:
+            print(pid)
+EOF
+chmod +x "$work/ka-detach" "$work/ka-ps"
+out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-live)
+ka_new=$(tr -d ' \n' < "$ka_run/keep-awake.pid")
+background="$background $ka_new"
+case "$out" in *"nothing to act on"*"keep-awake up"*"keep-awake renewed: $ka_old -> $ka_new"*) ;; *) echo "ka renew output: $out"; exit 1;; esac
+grep -q "keep-awake renewed: $ka_old -> $ka_new" "$ka_run.md"
+test "$(cat "$ka_args_log")" = "caffeinate -i -d -t 43200"
+python3 -I - "$ka_run/watch.json" "$ka_new" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["keep_awake_pid"] == int(sys.argv[2]), d
+assert d["custom"] == "keep" and "A" in d["tasks"], d
+EOF
+sleep 0.2
+if kill -0 "$ka_old" 2>/dev/null; then echo "old keep-awake pid $ka_old still running after renewal"; exit 1; fi
+kill -0 "$ka_new"
+# Second heartbeat with new PID (~12h left >= 2h): must NOT renew again
+rm -f "$ka_args_log"
+out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-ledger --no-live)
+case "$out" in *"nothing to act on"*) ;; *) echo "ka second hb idle: $out"; exit 1;; esac
+case "$out" in *"keep-awake renewed"*) echo "ka should not renew again: $out"; exit 1;; esac
+test ! -e "$ka_args_log"
+# Exact 2h left (10:00:00 of 43200 = 7200s): must NOT renew
+printf '%s 10:00:00 caffeinate -i -d -t 43200\n' "$ka_new" > "$ka_ps_map"
+out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-ledger --no-live)
+case "$out" in *"keep-awake renewed"*) echo "ka exact 7200s must not renew: $out"; exit 1;; esac
+# D-HH:MM:SS format with < 2h left (1-00:00:00 of 90000 = 3600s left) and -i only: renews preserving -i
+printf '%s 1-00:00:00 caffeinate -i -t 90000\n' "$ka_new" > "$ka_ps_map"
+out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-ledger --no-live)
+ka_dnew=$(tr -d ' \n' < "$ka_run/keep-awake.pid")
+background="$background $ka_dnew"
+case "$out" in *"nothing to act on"*"keep-awake renewed: $ka_new -> $ka_dnew"*) ;; *) echo "ka D-HH:MM:SS renew: $out"; exit 1;; esac
+test "$(cat "$ka_args_log")" = "caffeinate -i -t 43200"
+# MM:SS format with < 2h left (55:00 of 3600 = 300s left): works inside watch-wait without failing or wake-looping,
+# and mid-wait renewal is retained in the watch-wait ledger line even after a later non-renewing check
+printf '%s 55:00 caffeinate -dit 3600\n' "$ka_dnew" > "$ka_ps_map"
+out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/watch-wait" "$ka_run" --every 0.15 --max 0.5 --now)
+ka_ww=$(tr -d ' \n' < "$ka_run/keep-awake.pid")
+background="$background $ka_ww"
+case "$out" in *"nothing new to act on"*"keep-awake renewed: $ka_dnew -> $ka_ww"*) ;; *) echo "ka watch-wait clean: $out"; exit 1;; esac
+test "$(cat "$ka_args_log")" = "caffeinate -di -t 43200"
+grep -q "watch-wait:.*keep-awake renewed: $ka_dnew -> $ka_ww" "$ka_run.md"
+test "$ka_ww" != "$ka_dnew"
+# finishing / finished: must NOT renew even with < 2h left; also test run-watch --update-watch
+"$scripts/run-watch" "$ka_run" --update-watch '{"finishing": "2026-11-11T02:00:00Z", "tasks": {"A": {"cleaned": "2026-11-11T02:00:00Z"}}}'
+python3 -I - "$ka_run/watch.json" "$ka_ww" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["keep_awake_pid"] == int(sys.argv[2]) and d["finishing"] == "2026-11-11T02:00:00Z", d
+assert d["tasks"]["A"]["cleaned"] == "2026-11-11T02:00:00Z" and d["custom"] == "keep", d
+EOF
+rm -f "$ka_args_log"
+printf '%s 11:30:00 caffeinate -i -d -t 43200\n' "$ka_ww" > "$ka_ps_map"
+out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-ledger --no-live)
+case "$out" in *"keep-awake renewed"*) echo "ka finishing must not renew: $out"; exit 1;; esac
+test ! -e "$ka_args_log"
+kill -0 "$ka_ww"
+"$scripts/run-watch" "$ka_run" --update-watch '{"finishing": null, "finished": "2026-11-11T02:00:00Z"}'
+out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-ledger --no-live)
+case "$out" in *"keep-awake renewed"*) echo "ka finished must not renew: $out"; exit 1;; esac
+test ! -e "$ka_args_log"
+kill -0 "$ka_ww"
+# Non-caffeinate process or caffeinate without -t: must NOT renew or kill
+printf '{"keep_awake_pid": %s, "tasks": {}}\n' "$ka_ww" > "$ka_run/watch.json"
+printf '%s 11:30:00 python3 worker.py\n' "$ka_ww" > "$ka_ps_map"
+out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-ledger --no-live)
+case "$out" in *"keep-awake renewed"*) echo "ka non-caffeinate must not renew: $out"; exit 1;; esac
+kill -0 "$ka_ww"
+printf '%s 11:30:00 caffeinate -i\n' "$ka_ww" > "$ka_ps_map"
+out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-ledger --no-live)
+case "$out" in *"keep-awake renewed"*) echo "ka no -t must not renew: $out"; exit 1;; esac
+kill -0 "$ka_ww"
+# Busy run-watch.lock: fails closed without launching detach or touching watch.json or old PID
+printf '%s 11:30:00 caffeinate -i -d -t 43200\n' "$ka_ww" > "$ka_ps_map"
+rm -f "$ka_args_log"
+python3 -I - "$ka_run/run-watch.lock" <<'EOF' &
+import fcntl, sys, time
+fh = open(sys.argv[1], "a+")
+fcntl.flock(fh, fcntl.LOCK_EX)
+time.sleep(2.0)
+EOF
+lock_holder=$!
+background="$background $lock_holder"
+sleep 0.2
+out=$(HEARTBEAT_LOCK_WAIT_SECONDS=0.2 HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-ledger --no-live)
+case "$out" in *"act on the lines below"*"couldn't lock run-watch.lock"*) ;; *) echo "ka lock busy fail-closed: $out"; exit 1;; esac
+test ! -e "$ka_args_log"
+kill -0 "$ka_ww"
+kill "$lock_holder" 2>/dev/null || true
+wait "$lock_holder" 2>/dev/null || true
+# PID reuse guard: if recorded lstart differs from current lstart, skip renewal and never kill old PID
+python3 -I - "$ka_run/heartbeat.state.json" "$ka_ww" <<'EOF'
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p)) if open(p) else {}
+d["keep_awake_ident"] = {"pid": int(sys.argv[2]), "lstart": "Sat Dec 5 10:00:00 2026"}
+json.dump(d, open(p, "w"))
+EOF
+cat > "$work/ka-ps-lstart" <<EOF
+#!/usr/bin/env python3
+import sys
+args = sys.argv[1:]
+fmt = args[args.index("-o") + 1] if "-o" in args else ""
+if "lstart=" in fmt:
+    print("Sun Dec  6 01:00:00 2026")
+elif "etime=" in fmt:
+    print("11:30:00 caffeinate -i -d -t 43200")
+elif "pid=" in fmt:
+    print("$ka_ww")
+EOF
+chmod +x "$work/ka-ps-lstart"
+rm -f "$ka_args_log"
+out=$(HEARTBEAT_PS="$work/ka-ps-lstart" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-ledger --no-live)
+case "$out" in *"keep-awake renewal skipped (pid $ka_ww start time changed)"*) ;; *) echo "ka pid reuse guard: $out"; exit 1;; esac
+test ! -e "$ka_args_log"
+kill -0 "$ka_ww"
+rm -f "$ka_run/heartbeat.state.json"
+# Launch failure fallback (and immediate-exit failure has no volatile PID so watch-wait throttles cleanly)
+printf '%s 11:30:00 caffeinate -i -d -t 43200\n' "$ka_ww" > "$ka_ps_map"
+printf '#!/bin/sh\necho "boom" >&2\nexit 127\n' > "$work/ka-detach-fail"
+printf '#!/bin/sh\necho 999999\n' > "$work/ka-detach-dead"
+chmod +x "$work/ka-detach-fail" "$work/ka-detach-dead"
+out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach-fail" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-ledger --no-live)
+case "$out" in *"act on the lines below"*"note: keep-awake renewal failed"*"old pid $ka_ww left running"*) ;; *) echo "ka fail fallback: $out"; exit 1;; esac
+out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach-dead" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/watch-wait" "$ka_run" --every 0.15 --max 5 --now)
+case "$out" in *"new process did not stay running"*) ;; *) echo "ka dead child first wake: $out"; exit 1;; esac
+out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach-dead" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/watch-wait" "$ka_run" --every 0.15 --max 0.5 --now)
+case "$out" in *"nothing new to act on"*) ;; *) echo "ka dead child throttled in watch-wait: $out"; exit 1;; esac
+kill -0 "$ka_ww"
+python3 -I - "$ka_run/watch.json" "$ka_ww" <<'EOF'
+import json, sys
+assert json.load(open(sys.argv[1]))["keep_awake_pid"] == int(sys.argv[2])
+EOF
+kill "$ka_ww" 2>/dev/null || true
+
+# watch-wait default --max is 1200 s (L-KTMG)
+status=0
+"$scripts/watch-wait" >"$work/ww-usage.out" 2>"$work/ww-usage.err" || status=$?
+test "$status" -eq 2
+grep -q -- '--max <seconds, default 1200>' "$work/ww-usage.err"
+python3 -I - "$scripts/watch-wait" <<'EOF'
+import ast, sys
+tree = ast.parse(open(sys.argv[1], encoding="utf-8").read())
+found = False
+for node in ast.walk(tree):
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "option"
+            and len(node.args) == 3 and isinstance(node.args[1], ast.Constant) and node.args[1].value == "--max"):
+        assert isinstance(node.args[2], ast.Constant) and node.args[2].value == 1200, node.args[2]
+        found = True
+assert found, "default --max option call not found in watch-wait"
+EOF
+
 # detach: prints the process ID of a command started in a session and process group of its own, its output
 # on /dev/null, and returns at once; no command is a usage error, one that can't start says why
 pid=$("$scripts/detach" sh -c 'echo out; echo err >&2; exec sleep 30')

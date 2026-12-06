@@ -43,7 +43,10 @@ a scheduled heartbeat and scripts/watch-wait never read run-watch's state togeth
 
 The summary: the running tasks, the integration branch's head and how many tracked files are changed
 in its checkout, free disk, swap and the load, password dialogs, whether the keep-awake and the usage
-sampler run, and each subscription's windows used. A window crossing a threshold is a line of its own
+sampler run (automatically renewing a running `caffeinate -t` keep-awake when the run is neither
+"finishing" nor "finished" and under 2 hours of `-t` remain, preserving its flags for another 12 hours,
+updating watch.json and keep-awake.pid, stopping the old process, and noting "keep-awake renewed" in
+the summary), and each subscription's windows used. A window crossing a threshold is a line of its own
 and makes the wake not idle: a 5-hour window past 85%, any window at 95% or more, any window at or
 past its mark in watch.json's "usage_marks" ({"claude.weekly": 34, "claude.weekly_fable": 21}: the
 readings at which the run's Claude and Fable budgets are used, which the orchestrator keeps up to date,
@@ -64,7 +67,8 @@ It appends "- HH:MM heartbeat: <the summary>" to the ledger (<run directory>.md)
 watch-wait, else a private temporary folder) so local one-time lines stay pending until printed and
 acknowledged. It exits 0, or 2 for a usage error. For tests, HEARTBEAT_RUN_WATCH and
 HEARTBEAT_PROVIDER_USAGE replace the two scripts it runs, HEARTBEAT_PS the ps it lists processes with,
-and HEARTBEAT_NOW (ISO-8601) overrides wall-clock time for boundary checks.
+HEARTBEAT_DETACH and HEARTBEAT_CAFFEINATE the detach helper and caffeinate binary used for keep-awake
+renewal, and HEARTBEAT_NOW (ISO-8601) overrides wall-clock time for boundary checks.
 """
 
 import sys
@@ -74,13 +78,16 @@ if sys.version_info < (3, 9):    # the oldest Python its checks run on: macOS's 
           "python3 (on a Mac, Homebrew's), and over SSH through the login shell (zsh -l)", file=sys.stderr)
     sys.exit(69)
 
+import errno
 import fcntl
 import hashlib
 import json
 import math
 import os
 import re
+import shlex
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -104,6 +111,10 @@ WEEKLY_JUMP_MIN_PREV = 10.0
 WEEKLY_JUMP_MIN_DROP = 5.0
 WEEKLY_RESET_ADVANCE_S = 12 * 3600
 FINAL_DAY_S = 86400
+KEEP_AWAKE_RENEW_S = 7200
+KEEP_AWAKE_DURATION_S = 43200
+WATCH_LOCK_WAIT_S = float(os.environ.get("HEARTBEAT_LOCK_WAIT_SECONDS", 10.0))
+WATCH_LOCK_POLL_S = 0.05
 
 
 def is_weekly_window(key: str) -> bool:
@@ -126,11 +137,13 @@ def load_json_dict(path: str) -> dict:
         return {}
 
 
-def save_json_atomic(path: str, data: dict) -> tuple[bool, str]:
+def save_json_atomic(path: str, data: dict, indent=None) -> tuple[bool, str]:
     tmp = f"{path}.{os.getpid()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh)
+            json.dump(data, fh, indent=indent)
+            if indent is not None:
+                fh.write("\n")
         os.replace(tmp, path)
         return True, ""
     except OSError as e:
@@ -139,6 +152,286 @@ def save_json_atomic(path: str, data: dict) -> tuple[bool, str]:
         except OSError:
             pass
         return False, str(e)
+
+
+def write_text_atomic(path: str, text: str) -> tuple[bool, str]:
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+        return True, ""
+    except OSError as e:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False, str(e)
+
+
+def parse_etime(s: str):
+    """Parse ps elapsed time (MM:SS, HH:MM:SS, or D-HH:MM:SS) to seconds, or None."""
+    if not isinstance(s, str):
+        return None
+    s = s.strip()
+    m = re.fullmatch(r"(\d+)-(\d+):(\d+):(\d+)", s)
+    if m:
+        d, h, mins, secs = (int(x) for x in m.groups())
+        return d * 86400 + h * 3600 + mins * 60 + secs
+    m = re.fullmatch(r"(\d+):(\d+):(\d+)", s)
+    if m:
+        h, mins, secs = (int(x) for x in m.groups())
+        return h * 3600 + mins * 60 + secs
+    m = re.fullmatch(r"(\d+):(\d+)", s)
+    if m:
+        mins, secs = (int(x) for x in m.groups())
+        return mins * 60 + secs
+    return None
+
+
+def parse_caffeinate_args(args_str: str, caffeinate_bin: str):
+    """Parse a plain caffeinate -t command line into (flags_without_t, timeout_seconds), or None."""
+    if not isinstance(args_str, str) or not args_str.strip():
+        return None
+    try:
+        tokens = shlex.split(args_str)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+    allowed = {"caffeinate"}
+    if caffeinate_bin:
+        allowed.add(os.path.basename(caffeinate_bin))
+    if os.path.basename(tokens[0]) not in allowed:
+        return None
+    flags = []
+    timeout_s = None
+    i = 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "-t":
+            if i + 1 >= len(tokens):
+                return None
+            try:
+                val = float(tokens[i + 1])
+            except ValueError:
+                return None
+            if not math.isfinite(val) or val <= 0:
+                return None
+            timeout_s = val
+            i += 2
+            continue
+        if not tok.startswith("-") or len(tok) < 2 or tok == "--":
+            return None
+        kept = ""
+        j = 1
+        while j < len(tok):
+            ch = tok[j]
+            if ch in "dimsu":
+                kept += ch
+                j += 1
+            elif ch == "t":
+                rest = tok[j + 1:]
+                if rest:
+                    raw_val = rest
+                else:
+                    if i + 1 >= len(tokens):
+                        return None
+                    i += 1
+                    raw_val = tokens[i]
+                try:
+                    val = float(raw_val)
+                except ValueError:
+                    return None
+                if not math.isfinite(val) or val <= 0:
+                    return None
+                timeout_s = val
+                break
+            else:
+                return None
+        if kept:
+            flags.append("-" + kept)
+        i += 1
+    if timeout_s is None:
+        return None
+    return flags, timeout_s
+
+
+def ps_proc_info(ps_cmd: str, pid: int):
+    """Return (etime_str, args_str) for pid via ps, or None."""
+    out = run([ps_cmd, "-ww", "-p", str(pid), "-o", "etime=,args="], timeout=10)
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            return parts[0], parts[1]
+    return None
+
+
+def ps_proc_lstart(ps_cmd: str, pid: int) -> str:
+    """Return normalized lstart string for pid via ps, or '' if unavailable."""
+    out = run([ps_cmd, "-ww", "-p", str(pid), "-o", "lstart="], timeout=10)
+    for line in out.splitlines():
+        s = " ".join(line.split())
+        if s:
+            return s
+    return ""
+
+
+def acquire_watch_lock(run_dir: str):
+    """Acquire run-watch.lock exclusively with a bounded retry, failing closed on any error."""
+    lock_path = os.path.join(run_dir, "run-watch.lock")
+    try:
+        fh = open(lock_path, "a+")
+    except OSError as e:
+        return None, e.strerror or type(e).__name__
+    deadline = time.monotonic() + WATCH_LOCK_WAIT_S
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh, ""
+        except BlockingIOError:
+            pass
+        except OSError as e:
+            if e.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK, errno.EINTR):
+                fh.close()
+                return None, e.strerror or type(e).__name__
+        left = deadline - time.monotonic()
+        if left <= 0:
+            fh.close()
+            return None, "lock busy"
+        time.sleep(min(WATCH_LOCK_POLL_S, left))
+
+
+def watch_file_sig(path: str):
+    try:
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def stop_verified_caffeinate(ps_cmd: str, pid: int, caffeinate_bin: str, expected_lstart: str = "") -> None:
+    """Send SIGTERM to pid only after confirming it is still the same caffeinate -t process."""
+    info = ps_proc_info(ps_cmd, pid)
+    if info is None or parse_caffeinate_args(info[1], caffeinate_bin) is None:
+        return
+    if expected_lstart:
+        cur_lstart = ps_proc_lstart(ps_cmd, pid)
+        if cur_lstart and cur_lstart != expected_lstart:
+            return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def maybe_renew_keep_awake(run_dir: str, watch: dict, ps_cmd: str, ka_ident: dict):
+    """Auto-renew a running caffeinate -t keep-awake when under 2 hours remain and the run is active.
+    Acquires run-watch.lock before launching (failing closed if lock cannot be taken), verifies process
+    start identity to guard against PID reuse, stops failed/aborted replacements cleanly, and avoids
+    volatile PIDs/temp paths in failure notes so watch-wait deduplicates them cleanly.
+    Returns (summary_note, failure_note)."""
+    if not watch or watch.get("finishing") or watch.get("finished"):
+        return None, None
+    old_pid = watch.get("keep_awake_pid")
+    if not (isinstance(old_pid, int) and not isinstance(old_pid, bool) and old_pid > 0):
+        return None, None
+    caffeinate_bin = os.environ.get("HEARTBEAT_CAFFEINATE", "caffeinate")
+    info = ps_proc_info(ps_cmd, old_pid)
+    if info is None:
+        return None, None
+    elapsed_s = parse_etime(info[0])
+    parsed = parse_caffeinate_args(info[1], caffeinate_bin)
+    if elapsed_s is None or parsed is None:
+        return None, None
+    old_lstart = ps_proc_lstart(ps_cmd, old_pid)
+    if (isinstance(ka_ident, dict) and ka_ident.get("pid") == old_pid
+            and isinstance(ka_ident.get("lstart"), str) and ka_ident["lstart"]
+            and old_lstart and old_lstart != ka_ident["lstart"]):
+        return None, f"note: keep-awake renewal skipped (pid {old_pid} start time changed); old pid {old_pid} left untouched"
+    flags, timeout_s = parsed
+    if timeout_s - elapsed_s >= KEEP_AWAKE_RENEW_S:
+        if old_lstart and (ka_ident.get("pid") != old_pid or not ka_ident.get("lstart")):
+            ka_ident.clear()
+            ka_ident.update({"pid": old_pid, "lstart": old_lstart})
+        return None, None
+    watch_path = os.path.join(run_dir, "watch.json")
+    pid_path = os.path.join(run_dir, "keep-awake.pid")
+    rw_lock, lock_err = acquire_watch_lock(run_dir)
+    if rw_lock is None:
+        return None, f"note: keep-awake renewal failed (couldn't lock run-watch.lock: {lock_err}); old pid {old_pid} left running"
+    new_pid = None
+    try:
+        sig_before = watch_file_sig(watch_path)
+        latest = load_json_dict(watch_path)
+        if not latest or latest.get("finishing") or latest.get("finished") or latest.get("keep_awake_pid") != old_pid:
+            return None, None
+        detach_bin = os.environ.get("HEARTBEAT_DETACH", os.path.join(HERE, "detach"))
+        try:
+            done = subprocess.run([detach_bin, caffeinate_bin, *flags, "-t", str(KEEP_AWAKE_DURATION_S)],
+                                  capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            why = getattr(e, "strerror", None) or type(e).__name__
+            return None, f"note: keep-awake renewal failed ({why}); old pid {old_pid} left running"
+        if done.returncode != 0:
+            why = (done.stderr.strip() or done.stdout.strip() or f"exit {done.returncode}")[-160:]
+            return None, f"note: keep-awake renewal failed ({why}); old pid {old_pid} left running"
+        raw_pid = done.stdout.strip().split()[:1]
+        try:
+            new_pid = int(raw_pid[0]) if raw_pid else -1
+        except ValueError:
+            new_pid = -1
+        if new_pid <= 0 or new_pid == old_pid:
+            return None, f"note: keep-awake renewal failed (bad detach pid output); old pid {old_pid} left running"
+        time.sleep(0.05)
+        new_info = ps_proc_info(ps_cmd, new_pid)
+        if new_info is None or parse_caffeinate_args(new_info[1], caffeinate_bin) is None:
+            try:
+                os.kill(new_pid, signal.SIGTERM)
+            except OSError:
+                pass
+            return None, f"note: keep-awake renewal failed (new process did not stay running); old pid {old_pid} left running"
+        new_lstart = ps_proc_lstart(ps_cmd, new_pid)
+        if watch_file_sig(watch_path) != sig_before:
+            latest = load_json_dict(watch_path)
+            if not latest or latest.get("finishing") or latest.get("finished") or latest.get("keep_awake_pid") != old_pid:
+                stop_verified_caffeinate(ps_cmd, new_pid, caffeinate_bin, new_lstart)
+                return None, None
+        prev_pid_file = None
+        try:
+            with open(pid_path, encoding="utf-8") as fh:
+                prev_pid_file = fh.read()
+        except OSError:
+            pass
+        pid_ok, pid_err = write_text_atomic(pid_path, f"{new_pid}\n")
+        if not pid_ok:
+            stop_verified_caffeinate(ps_cmd, new_pid, caffeinate_bin, new_lstart)
+            clean_err = pid_err.split(":", 1)[0] if pid_err else "write error"
+            return None, f"note: keep-awake renewal failed (couldn't write keep-awake.pid: {clean_err}); old pid {old_pid} left running"
+        latest["keep_awake_pid"] = new_pid
+        watch_ok, watch_err = save_json_atomic(watch_path, latest, indent=2)
+        if not watch_ok:
+            if prev_pid_file is not None:
+                write_text_atomic(pid_path, prev_pid_file)
+            else:
+                try:
+                    os.remove(pid_path)
+                except OSError:
+                    pass
+            stop_verified_caffeinate(ps_cmd, new_pid, caffeinate_bin, new_lstart)
+            clean_err = watch_err.split(":", 1)[0] if watch_err else "write error"
+            return None, f"note: keep-awake renewal failed (couldn't update watch.json: {clean_err}); old pid {old_pid} left running"
+        watch.clear()
+        watch.update(latest)
+        ka_ident.clear()
+        ka_ident.update({"pid": new_pid, "lstart": new_lstart})
+    finally:
+        rw_lock.close()
+    stop_verified_caffeinate(ps_cmd, old_pid, caffeinate_bin, old_lstart)
+    return f"keep-awake renewed: {old_pid} -> {new_pid}", None
 
 
 def finite_num(value) -> bool:
@@ -625,6 +918,12 @@ def main(argv):
         watch = watch if isinstance(watch, dict) else {}
     except (OSError, ValueError):
         watch = {}
+    ps_cmd = os.environ.get("HEARTBEAT_PS", "ps")
+    hb_state_path = os.path.join(run_dir, "heartbeat.state.json")
+    hb_state_early = load_json_dict(hb_state_path)
+    ka_ident = dict(hb_state_early.get("keep_awake_ident")) if isinstance(hb_state_early.get("keep_awake_ident"), dict) else {}
+    ka_ident_before = dict(ka_ident)
+    ka_renewed, ka_failed = maybe_renew_keep_awake(run_dir, watch, ps_cmd, ka_ident)
     tasks = watch.get("tasks") if isinstance(watch.get("tasks"), dict) else {}
     running = sorted(t for t, v in tasks.items() if isinstance(v, dict) and v.get("status", "running") == "running")
     fable = any(re.search(r"fable", str(tasks[t].get("model", "")), re.I) for t in running)
@@ -668,6 +967,8 @@ def main(argv):
                 pass
         if temp_note:
             watch_lines.append(temp_note)
+        if ka_failed:
+            watch_lines.append(ka_failed)
         flagged = [l for l in watch_lines if not EVENT.match(l) and not REMINDER.match(l)]
         reminders = {"vm": [], "leftover": []}
         for l in watch_lines:
@@ -703,14 +1004,13 @@ def main(argv):
         swap = re.search(r"used = ([\d.]+)([MG])", run(["sysctl", "-n", "vm.swapusage"]))
         swap_gb = (float(swap.group(1)) / (1024 if swap.group(2) == "M" else 1)) if swap else None
         load = os.getloadavg()[0]
-        ps_cmd = os.environ.get("HEARTBEAT_PS", "ps")
         ps = run([ps_cmd, "-axo", "pid=,comm="])
         # only the system's own SecurityAgent, by its path: a test's stand-in elsewhere is no dialog
         dialogs = len([l for l in ps.splitlines() if l.strip().split(None, 1)[1:] == [DIALOG_PATH]])
         alive = []
         for name in ("keep_awake_pid", "sampler_pid"):
             pid = watch.get(name)
-            if isinstance(pid, int):
+            if isinstance(pid, int) and not isinstance(pid, bool):
                 alive.append(f"{name.split('_pid')[0].replace('_', '-')} {'up' if run([ps_cmd, '-p', str(pid), '-o', 'pid=']).strip() else 'DOWN'}")
 
         now = time.strftime("%H:%M")
@@ -724,6 +1024,8 @@ def main(argv):
             bits.append(f"{dialogs} password dialog(s)")
         if alive:
             bits.append(", ".join(alive))
+        if ka_renewed:
+            bits.append(ka_renewed)
         if reminders["vm"]:
             bits.append("VMs still running: " + "; ".join(reminders["vm"]))
         if reminders["leftover"]:
@@ -763,7 +1065,6 @@ def main(argv):
         pending, tool_reads = t3_pending(watch, running, here_name)
         bits += tool_reads
         marks = watch.get("usage_marks") if isinstance(watch.get("usage_marks"), dict) else {}
-        hb_state_path = os.path.join(run_dir, "heartbeat.state.json")
         hb_state = load_json_dict(hb_state_path)
         carried_commits = [l for l in (hb_state.get("carried_commits") if isinstance(hb_state.get("carried_commits"), list) else [])
                            if isinstance(l, str) and COMMIT.match(l)][-CARRIED_CAP:]
@@ -784,6 +1085,7 @@ def main(argv):
             {k: dict(v) for k, v in usage_delivered.items()},
             dict(usage_observed),
             {k: dict(v) for k, v in usage_windows.items()},
+            ka_ident_before,
         )
 
         live = "--live" in flags or (fable and "--no-live" not in flags)
@@ -810,7 +1112,7 @@ def main(argv):
             # has printed or persisted them and clears them under heartbeat.lock.
             next_carried = list(carried_commits) if caller_defer else []
             emit_lines = [l for l in watch_lines if not COMMIT.match(l)] + all_commits
-        state_changed = (next_carried, usage_delivered, usage_observed, usage_windows) != hb_state_before
+        state_changed = (next_carried, usage_delivered, usage_observed, usage_windows, ka_ident) != hb_state_before
         hb_saved = True
         save_after_print = False
         state_payload = {
@@ -819,6 +1121,8 @@ def main(argv):
             "usage_observed": usage_observed,
             "usage_windows": usage_windows,
         }
+        if ka_ident:
+            state_payload["keep_awake_ident"] = ka_ident
         if state_changed:
             if idle:
                 saved, save_err = save_json_atomic(hb_state_path, state_payload)
