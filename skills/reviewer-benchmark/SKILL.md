@@ -17,7 +17,7 @@ The set, its keys, the reports and the scores are the owner's private data: `scr
 - **A report that used an answer doesn't count.** One that repeats the key's wording or a fix commit's message, or names a commit its copy doesn't show, is voided with its reason (step 4).
 - **No command that can wait for a person.** Run reviewers only through `bench run`, whose forms refuse a tool that isn't allowed where others raise an approval card and stall.
 - **Say what a paid model's run spends before you start it** (one review of every change in the set), unless the owner asked for that model.
-- **Scoring is blind, and one model scores every report.** Whoever scores sees letters, never the models' names. Every report of the set, the model under test's included, is scored by the set's scorer, the model and level `set.json` names as `scorer` (with none named yet, the strongest model you have, written there before the first score): it can't tell which letter is whose, and a second scorer would add its own difference to the table. Another scorer stands in only on the owner's word, named in the results. To change the scorer for good, score every saved report again with the new one: scores by two scorers don't compare.
+- **Scoring is blind, and one model scores every report.** Whoever scores sees letters, never the models' names. Every report of the set, the model under test's included, is scored by the set's scorer, the model and level `set.json` names as `scorer` (with none named yet: before any score, the strongest model you have; with scores saved, the one `results.md` says scored them, or, when it names none or more than one, the one the owner names; written there before the next score): it can't tell which letter is whose, and a second scorer would add its own difference to the table. Another scorer stands in only on the owner's word, named in the results. To change the scorer for good, score every saved report again with the new one: scores by two scorers don't compare.
 - **A finding is real or false only once its code was opened.** A verdict from the report's wording is `unclear`.
 - **The result is evidence, not a decision.** Who reviews in the review gate changes only on the owner's word, through `skill-evolution`.
 
@@ -68,4 +68,4 @@ Run `scripts/bench totals` and give the owner its table, all of it: reports deli
 - what wasn't checked (the findings a model itself called nits);
 - the defects still in today's code.
 
-Add the tables, with their date and the set's version, to `results.md` in the data folder, and commit the data folder in its repository. Push it only when the owner asks: the reports quote their code.
+Add the tables, with their date, the set's version and the scorer (and any that stood in), to `results.md` in the data folder, and commit the data folder in its repository. Push it only when the owner asks: the reports quote their code.

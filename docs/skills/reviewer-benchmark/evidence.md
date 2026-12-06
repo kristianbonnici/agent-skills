@@ -27,7 +27,7 @@ what it taught about running a benchmark is here.
 - **A light scorer isn't enough for findings outside the key.** The first scorer matched reports to the key
   well, but filed most other findings under "minor" without opening the code. A stricter check of the 11 it
   had called real kept 5, and a strict pass over all 110 found 17 false and 32 real. → *two passes; the
-  second by the strongest model, and no verdict of real or false without the code open.*
+  second by the strongest model (since 1.8.0, both by the set's one scorer), and no verdict of real or false without the code open.*
 - **The key is tilted toward the reviewers who wrote it.** It is what the changes' original first rounds
   found, so a model that took part in them is scored on its own kind of finding. The model that found the
   most outside the key (12 real defects the original reviews had missed) had taken part in none. Adding the
