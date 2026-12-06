@@ -1,5 +1,6 @@
 #!/bin/sh
-# Checks the long-horizon-orchestrator's helper scripts: lease, run-charts with its run map and usage panel, usage-sampler, report-offer, prune-runs, run-watch (also over SSH), heartbeat (with T3's pending requests), watch-wait, run-costs, share-usage and detach. RUN_MAP_CHROME names the browser for the page checks.
+# Checks the long-horizon-orchestrator's helper scripts: lease, run-charts with its run map and usage panel, usage-sampler, report-offer, prune-runs, run-watch (also over SSH), heartbeat (with T3's pending requests), watch-wait, run-costs, share-usage and detach.
+# Environment: RUN_MAP_CHROME names the browser for page checks; ORCH_TEST_JOBS caps parallel sections (default: min(6, max(2, CPU cores))).
 # Usage: orchestrator-scripts-test [--list] [--only <section>[,<section>...]]
 set -eu
 # Run as a run's tasks must, inside `lease run cpu`, the outer lease's job caps would reach the leases
@@ -7,6 +8,7 @@ set -eu
 unset MAKEFLAGS CARGO_BUILD_JOBS CMAKE_BUILD_PARALLEL_LEVEL LEASE_JOBS LEASE_REAL_SWIFT ANTIGRAVITY_CONVERSATIONS_DIR
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+script_self="$script_dir/$(basename -- "$0")"
 repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
 scripts="$repo_root/skills/long-horizon-orchestrator/scripts"
 
@@ -16,6 +18,7 @@ EXEC_ORDER="run-watch run-watch-ssh report-offer watch-wait lease prune-runs usa
 
 usage() {
   echo "Usage: $0 [--list] [--only <section>[,<section>...]]" >&2
+  echo "Env:   RUN_MAP_CHROME=<browser>  ORCH_TEST_JOBS=<1..32>" >&2
 }
 
 is_valid_section() {
@@ -23,446 +26,6 @@ is_valid_section() {
     if [ "$_ivs_s" = "$1" ]; then return 0; fi
   done
   return 1
-}
-
-list_only=0
-only_raw=""
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    -h|--help)
-      echo "Usage: $0 [--list] [--only <section>[,<section>...]]"
-      exit 0
-      ;;
-    --list)
-      list_only=1
-      shift
-      ;;
-    --only)
-      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
-        echo "orchestrator-scripts-test: --only requires a section name" >&2
-        usage
-        exit 2
-      fi
-      only_raw="${only_raw:+$only_raw,}$2"
-      shift 2
-      ;;
-    --only=*)
-      _val=${1#--only=}
-      if [ -z "$_val" ]; then
-        echo "orchestrator-scripts-test: --only requires a section name" >&2
-        usage
-        exit 2
-      fi
-      only_raw="${only_raw:+$only_raw,}$_val"
-      shift
-      ;;
-    *)
-      echo "orchestrator-scripts-test: unknown option: $1" >&2
-      usage
-      exit 2
-      ;;
-  esac
-done
-
-if [ "$list_only" -eq 1 ]; then
-  if [ -n "$only_raw" ]; then
-    echo "orchestrator-scripts-test: --list cannot be combined with --only" >&2
-    exit 2
-  fi
-  for _s in $ALL_SECTIONS; do
-    printf '%s\n' "$_s"
-  done
-  exit 0
-fi
-
-selected_sections=""
-filtered_mode=0
-if [ -n "$only_raw" ]; then
-  filtered_mode=1
-  _rest="$only_raw"
-  while :; do
-    case "$_rest" in
-      *,*) _item=${_rest%%,*}; _rest=${_rest#*,}; _more=1 ;;
-      *) _item=$_rest; _rest=""; _more=0 ;;
-    esac
-    if [ -z "$_item" ]; then
-      echo "orchestrator-scripts-test: empty section name in --only" >&2
-      exit 2
-    fi
-    if ! is_valid_section "$_item"; then
-      echo "orchestrator-scripts-test: unknown section: $_item (use --list)" >&2
-      exit 2
-    fi
-    case " $selected_sections " in
-      *" $_item "*) ;;
-      *) selected_sections="${selected_sections:+$selected_sections }$_item" ;;
-    esac
-    if [ "$_more" -eq 0 ]; then break; fi
-  done
-else
-  selected_sections="$ALL_SECTIONS"
-fi
-
-root_work=$(mktemp -d "${TMPDIR:-/tmp}/orchestrator-scripts-test.XXXXXX")
-mkdir -p "$root_work/logs" "$root_work/rc"
-chrome_pid=""
-running_jobs=""
-CDP_BROWSER_WS=""
-
-stop_cdp_chrome() {
-  if [ -n "${chrome_pid:-}" ]; then
-    kill -TERM "$chrome_pid" 2>/dev/null || true
-    _scc_t=0
-    while kill -0 "$chrome_pid" 2>/dev/null && [ "$_scc_t" -lt 40 ]; do
-      _scc_t=$((_scc_t + 1))
-      sleep 0.05
-    done
-    if kill -0 "$chrome_pid" 2>/dev/null; then
-      kill -KILL "$chrome_pid" 2>/dev/null || true
-    fi
-    wait "$chrome_pid" 2>/dev/null || true
-    chrome_pid=""
-  fi
-}
-
-cleanup() {
-  trap - EXIT HUP INT TERM
-  for _cl_entry in $running_jobs; do
-    _cl_pid=${_cl_entry%%:*}
-    kill -TERM "$_cl_pid" 2>/dev/null || true
-  done
-  _cl_t=0
-  while [ "$_cl_t" -lt 40 ]; do
-    _cl_alive=0
-    for _cl_entry in $running_jobs; do
-      _cl_pid=${_cl_entry%%:*}
-      if kill -0 "$_cl_pid" 2>/dev/null; then _cl_alive=1; break; fi
-    done
-    if [ "$_cl_alive" -eq 0 ]; then break; fi
-    _cl_t=$((_cl_t + 1))
-    sleep 0.05
-  done
-  for _cl_entry in $running_jobs; do
-    _cl_pid=${_cl_entry%%:*}
-    if kill -0 "$_cl_pid" 2>/dev/null; then kill -KILL "$_cl_pid" 2>/dev/null || true; fi
-    wait "$_cl_pid" 2>/dev/null || true
-  done
-  stop_cdp_chrome
-  rm -rf "$root_work"
-}
-trap cleanup EXIT HUP INT TERM
-
-chrome=""
-for candidate in ${RUN_MAP_CHROME:+"$RUN_MAP_CHROME"} "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" google-chrome chromium; do
-  if command -v "$candidate" >/dev/null 2>&1; then chrome="$candidate"; break; fi
-done
-has_cdp_node=0
-if [ -n "$chrome" ] && command -v node >/dev/null 2>&1 && node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' 2>/dev/null; then
-  has_cdp_node=1
-fi
-
-write_cdp_helper() {
-  cat > "$root_work/cdp-dump.cjs" <<'CDP_EOF'
-const fs = require("node:fs");
-
-const [mode, wsUrl, ...rest] = process.argv.slice(2);
-if (!mode || !wsUrl) {
-  console.error("usage: cdp-dump.cjs <dump|keys> <wsUrl> ...");
-  process.exit(2);
-}
-
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-class CDP {
-  constructor(url) {
-    this.url = url;
-    this.nextId = 0;
-    this.pending = new Map();
-    this.listeners = new Map();
-    this.ws = null;
-  }
-  async connect() {
-    this.ws = new WebSocket(this.url);
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("CDP connect timeout")), 10000);
-      this.ws.onopen = () => { clearTimeout(timer); resolve(); };
-      this.ws.onerror = err => { clearTimeout(timer); reject(new Error(`CDP ws error: ${err.message || err}`)); };
-    });
-    this.ws.onmessage = ev => {
-      const msg = JSON.parse(typeof ev.data === "string" ? ev.data : ev.data.toString("utf8"));
-      if (msg.id && this.pending.has(msg.id)) {
-        const entry = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        clearTimeout(entry.timer);
-        if (msg.error) entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
-        else entry.resolve(msg.result || {});
-      } else if (msg.method) {
-        const key = `${msg.sessionId || ""}:${msg.method}`;
-        const set = this.listeners.get(key);
-        if (set) {
-          for (const fn of [...set]) fn(msg.params || {});
-        }
-      }
-    };
-    this.ws.onclose = () => {
-      for (const [, entry] of this.pending) {
-        clearTimeout(entry.timer);
-        entry.reject(new Error("CDP socket closed"));
-      }
-      this.pending.clear();
-    };
-  }
-  send(method, params = {}, sessionId = undefined, timeoutMs = 20000) {
-    return new Promise((resolve, reject) => {
-      if (!this.ws || this.ws.readyState !== 1) return reject(new Error("CDP socket not open"));
-      const id = ++this.nextId;
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`CDP timeout on ${method}`));
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
-      this.ws.send(JSON.stringify(payload));
-    });
-  }
-  waitEvent(method, sessionId, timeoutMs = 15000) {
-    const key = `${sessionId || ""}:${method}`;
-    let set = this.listeners.get(key);
-    if (!set) { set = new Set(); this.listeners.set(key, set); }
-    let timer = null;
-    let onEvent = null;
-    const cancel = () => {
-      if (timer) { clearTimeout(timer); timer = null; }
-      if (onEvent) { set.delete(onEvent); onEvent = null; }
-    };
-    const promise = new Promise((resolve, reject) => {
-      timer = setTimeout(() => {
-        cancel();
-        reject(new Error(`CDP event timeout: ${method}`));
-      }, timeoutMs);
-      onEvent = params => {
-        cancel();
-        resolve(params);
-      };
-      set.add(onEvent);
-    });
-    return { promise, cancel };
-  }
-  close() {
-    for (const [, entry] of this.pending) {
-      clearTimeout(entry.timer);
-    }
-    this.pending.clear();
-    this.listeners.clear();
-    if (this.ws) { try { this.ws.close(); } catch {} }
-  }
-}
-
-async function openTab(cdp, url, activate = false) {
-  const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
-  try {
-    const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
-    await cdp.send("Emulation.setDeviceMetricsOverride", {
-      width: 1300, height: 1700, deviceScaleFactor: 1, mobile: false,
-    }, sessionId);
-    if (activate) {
-      await cdp.send("Target.activateTarget", { targetId });
-    }
-    await cdp.send("Page.enable", {}, sessionId);
-    const loaded = cdp.waitEvent("Page.loadEventFired", sessionId, 15000);
-    loaded.promise.catch(() => {});
-    try {
-      const nav = await cdp.send("Page.navigate", { url }, sessionId);
-      if (nav.errorText) throw new Error(`Page.navigate failed (${url}): ${nav.errorText}`);
-      await loaded.promise.catch(() => {});
-    } finally {
-      loaded.cancel();
-    }
-    return { targetId, sessionId };
-  } catch (err) {
-    await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
-    throw err;
-  }
-}
-
-async function evalValue(cdp, sessionId, expression, awaitPromise = false) {
-  const r = await cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise }, sessionId, 20000);
-  if (r.exceptionDetails) {
-    throw new Error(`Runtime exception: ${JSON.stringify(r.exceptionDetails)}`);
-  }
-  return r.result ? r.result.value : undefined;
-}
-
-async function dumpOnce(cdp, url) {
-  const { targetId, sessionId } = await openTab(cdp, url, false);
-  let lastErr = "";
-  try {
-    const deadline = Date.now() + 10000;
-    while (Date.now() < deadline) {
-      try {
-        const res = await evalValue(cdp, sessionId, `(async () => {
-          if (location.href === "about:blank" || document.readyState !== "complete") return null;
-          const end = Date.now() + 3000;
-          while (Date.now() < end && !window.runMap && !document.querySelector(".rm-error")) {
-            await new Promise(r => setTimeout(r, 15));
-          }
-          if (document.fonts && document.fonts.ready) {
-            await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 300))]);
-          }
-          await Promise.race([
-            new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))),
-            new Promise(r => setTimeout(r, 60)),
-          ]);
-          return document.documentElement.outerHTML;
-        })()`, true);
-        if (typeof res === "string" && res.length > 0) return res;
-      } catch (err) {
-        // Execution context may reset transiently while leaving about:blank.
-        lastErr = String(err && err.message || err);
-      }
-      await sleep(20);
-    }
-    throw new Error(`Empty DOM dump for ${url}${lastErr ? ` (${lastErr})` : ""}`);
-  } finally {
-    await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
-  }
-}
-
-async function dumpOne(cdp, url, outPath) {
-  let html = "";
-  for (let attempt = 0; attempt < 2; attempt++) {
-    html = await dumpOnce(cdp, url);
-    if (html.includes('aria-label="Timeline"') || html.includes('class="rm-error"')) break;
-  }
-  fs.writeFileSync(outPath, "<!DOCTYPE html>\n" + html + "\n", "utf8");
-}
-
-async function runDump(cdp, args) {
-  if (args.length < 2 || args.length % 2 !== 0) {
-    throw new Error("dump requires <url> <outPath> pairs");
-  }
-  const pairs = [];
-  for (let i = 0; i < args.length; i += 2) pairs.push([args[i], args[i + 1]]);
-  const concurrency = Math.min(4, pairs.length);
-  let idx = 0;
-  async function worker() {
-    while (idx < pairs.length) {
-      const [url, outPath] = pairs[idx++];
-      await dumpOne(cdp, url, outPath);
-    }
-  }
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
-}
-
-async function runKeys(cdp, url) {
-  const { targetId, sessionId } = await openTab(cdp, url, true);
-  try {
-    const deadline = Date.now() + 10000;
-    while (Date.now() < deadline) {
-      const ready = await evalValue(
-        cdp, sessionId,
-        `location.href !== "about:blank" && !!window.runMap && !!document.querySelector('input[name="rm-us-computer"]')`
-      ).catch(() => false);
-      if (ready) break;
-      await sleep(20);
-    }
-    const state = () => evalValue(cdp, sessionId, `(() => {
-      const c = document.querySelector('input[name="rm-us-computer"]:checked'), a = document.activeElement;
-      return {
-        checked: c && c.value,
-        focused: a && a.name === "rm-us-computer" ? a.value : null,
-        panels: document.querySelectorAll("section.us").length,
-        bands: [...document.querySelectorAll("section.us .us-sec")].map(e => e.textContent).filter(t => t !== "Subscriptions")
-      };
-    })()`);
-    const press = async prevChecked => {
-      await cdp.send("Page.bringToFront", {}, sessionId);
-      for (const type of ["rawKeyDown", "keyUp"]) {
-        await cdp.send("Input.dispatchKeyEvent", {
-          type, key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39, nativeVirtualKeyCode: 39,
-        }, sessionId);
-      }
-      const end = Date.now() + 3000;
-      while (Date.now() < end) {
-        const cur = await state();
-        if (cur.checked !== prevChecked) return cur;
-        await sleep(20);
-      }
-      return await state();
-    };
-    const s0 = await state();
-    await cdp.send("Page.bringToFront", {}, sessionId);
-    await evalValue(cdp, sessionId, `document.querySelector('input[name="rm-us-computer"]:checked').focus()`);
-    const s1 = await press(s0.checked);
-    const s2 = await press(s1.checked);
-    console.log(JSON.stringify([s0, s1, s2]));
-  } finally {
-    await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
-  }
-}
-
-(async () => {
-  const cdp = new CDP(wsUrl);
-  await cdp.connect();
-  try {
-    if (mode === "dump") await runDump(cdp, rest);
-    else if (mode === "keys") await runKeys(cdp, rest[0]);
-    else throw new Error(`unknown mode: ${mode}`);
-  } finally {
-    cdp.close();
-  }
-})().catch(err => {
-  console.error(String(err && err.stack || err));
-  process.exit(1);
-});
-CDP_EOF
-}
-
-start_cdp_chrome() {
-  [ "$has_cdp_node" -eq 1 ] || return 0
-  write_cdp_helper
-  _cdp_dir="$root_work/chrome-cdp"
-  mkdir -p "$_cdp_dir"
-  "$chrome" --headless=new --disable-gpu --no-first-run --no-default-browser-check \
-    --user-data-dir="$_cdp_dir" --remote-debugging-port=0 --window-size=1300,1700 \
-    about:blank >/dev/null 2>"$root_work/chrome-cdp.err" &
-  chrome_pid=$!
-  _cdp_ws=$(node - "$_cdp_dir/DevToolsActivePort" <<'NODE_EOF' 2>/dev/null || true
-const fs = require("node:fs");
-const portFile = process.argv[2];
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-(async () => {
-  for (let i = 0; i < 150; i++) {
-    try {
-      const lines = fs.readFileSync(portFile, "utf8").trim().split(/\r?\n/);
-      const port = lines[0] && lines[0].trim();
-      if (port) {
-        try {
-          const res = await fetch(`http://127.0.0.1:${port}/json/version`);
-          const info = await res.json();
-          if (info && info.webSocketDebuggerUrl) {
-            process.stdout.write(info.webSocketDebuggerUrl);
-            return;
-          }
-        } catch {}
-        if (lines[1] && lines[1].trim()) {
-          process.stdout.write(`ws://127.0.0.1:${port}${lines[1].trim()}`);
-          return;
-        }
-      }
-    } catch {}
-    await sleep(50);
-  }
-  process.exit(1);
-})();
-NODE_EOF
-)
-  if [ -n "$_cdp_ws" ]; then
-    CDP_BROWSER_WS="$_cdp_ws"
-    export CDP_BROWSER_WS
-  else
-    stop_cdp_chrome
-  fi
 }
 
 # Dumps a page's DOM into $work/dom.html (or $2); reuses the shared persistent headless Chrome over CDP
@@ -474,7 +37,7 @@ dump_dom() {
   for _dd_attempt in 1 2; do
     rm -f "$_dd_out"
     if [ -n "${CDP_BROWSER_WS:-}" ]; then
-      node "$root_work/cdp-dump.cjs" dump "$CDP_BROWSER_WS" "$_dd_url" "$_dd_out" 2>"$_dd_err" || true
+      node "$root_work/cdp-dump.cjs" dump "$CDP_BROWSER_WS" "$root_work/cdp-focus.lock" "$_dd_url" "$_dd_out" 2>"$_dd_err" || true
     else
       "$chrome" --headless=new --disable-gpu --user-data-dir="$work/chrome" --window-size=1300,1700 --virtual-time-budget=3000 \
         --dump-dom "$_dd_url" > "$_dd_out" 2>"$_dd_err" || true
@@ -486,17 +49,31 @@ dump_dom() {
 }
 
 # Dumps several <url> <outPath> pairs in one CDP batch (or falls back to serial --dump-dom).
+# Every fixture must succeed and render either Timeline or rm-error (so a broken capture never passes a negative check).
 dump_dom_batch() {
   if [ -n "${CDP_BROWSER_WS:-}" ]; then
-    node "$root_work/cdp-dump.cjs" dump "$CDP_BROWSER_WS" "$@"
+    node "$root_work/cdp-dump.cjs" dump "$CDP_BROWSER_WS" "$root_work/cdp-focus.lock" "$@"
   else
     while [ "$#" -ge 2 ]; do
       _ddb_url=$1
       _ddb_out=$2
       shift 2
-      rm -f "$_ddb_out"
-      "$chrome" --headless=new --disable-gpu --user-data-dir="$work/chrome" --window-size=1300,1700 --virtual-time-budget=3000 \
-        --dump-dom "$_ddb_url" > "$_ddb_out" 2>/dev/null || true
+      _ddb_ok=0
+      for _ddb_attempt in 1 2; do
+        rm -f "$_ddb_out"
+        _ddb_rc=0
+        "$chrome" --headless=new --disable-gpu --user-data-dir="$work/chrome" --window-size=1300,1700 --virtual-time-budget=3000 \
+          --dump-dom "$_ddb_url" > "$_ddb_out" 2>"$work/dom.err" || _ddb_rc=$?
+        if [ "$_ddb_rc" -eq 0 ] && [ -s "$_ddb_out" ] && grep -q -E 'aria-label="Timeline"|class="rm-error"' "$_ddb_out"; then
+          _ddb_ok=1
+          break
+        fi
+      done
+      if [ "$_ddb_ok" -ne 1 ]; then
+        echo "dump_dom_batch: failed to capture $_ddb_url" >&2
+        cat "$work/dom.err" >&2 || true
+        return 1
+      fi
     done
   fi
 }
@@ -511,27 +88,16 @@ wait_for_status() {
   done
 }
 
-# Runs a sub-block in an isolated $work subdir in the background; caller waits via wait_subjobs.
+# Runs a sub-block in its own supervised session and isolated $work subdir; caller waits via wait_subjobs.
 start_subjob() {
   _ssj_label=$1
   _ssj_fn=$2
   _ssj_dir="$work/sub-$_ssj_label"
   _ssj_log="$work/sub-$_ssj_label.log"
   mkdir -p "$_ssj_dir"
-  (
-    set +e
-    (
-      set -eu
-      work="$_ssj_dir"
-      background=""
-      trap 'for pid in $background; do kill "$pid" 2>/dev/null || true; done' EXIT HUP INT TERM
-      "$_ssj_fn"
-    ) > "$_ssj_log" 2>&1 &
-    _ssj_inner=$!
-    trap 'kill "$_ssj_inner" 2>/dev/null || true; wait "$_ssj_inner" 2>/dev/null || true; exit 143' HUP INT TERM
-    wait "$_ssj_inner"
-    exit $?
-  ) &
+  _ORCH_TEST_RUN_SECTION="" _ORCH_TEST_RUN_SUBJOB="$_ssj_fn" _ORCH_TEST_WORK="$_ssj_dir" \
+    _ORCH_TEST_ROOT_WORK="$root_work" _ORCH_TEST_CHROME="$chrome" \
+    python3 -I "$root_work/supervise.py" - "$_ssj_log" /bin/sh "$script_self" &
   _ssj_pid=$!
   background="$background $_ssj_pid"
   subjobs="${subjobs:+$subjobs }$_ssj_pid:$_ssj_label"
@@ -2195,7 +1761,9 @@ assert 'class="us-reset"' in band(dom("expiry")).group(1)
 assert re.search(r'<span class="k">Balance corrected</span><span class="v">\+\$45 at 02:30</span>', dom("correct"))   # the correction is named in the hover
 assert re.search(r'<span class="k">Balance corrected</span><span class="v">−\$20 at 02:00</span>', dom("down"))      # a lower balance too
 assert '<span class="k">Balance corrected</span>' not in dom("credits")   # (the script's own text has the words)
-assert label(dom("still")) is None and band(dom("still")) is None
+still_page = dom("still")
+assert 'aria-label="Timeline"' in still_page and 'class="rm-error"' not in still_page, "still page did not render"
+assert label(still_page) is None and band(still_page) is None
 EOF
 fi
 
@@ -4151,12 +3719,12 @@ fi
 
 section_run_watch() {
 # run-watch: its own test, with real idle processes and made-up CPU use (no busy loops), at low priority
-nice -n 10 "$script_dir/run-watch-test" >/dev/null
+exec nice -n 10 "$script_dir/run-watch-test" >/dev/null
 }
 
 section_run_watch_ssh() {
 # and over SSH: another computer's tasks and the computer itself, through a stand-in ssh, and the heartbeat's summary of it
-"$script_dir/run-watch-ssh-test" >/dev/null
+exec "$script_dir/run-watch-ssh-test" >/dev/null
 }
 
 section_run_costs() {
@@ -5631,7 +5199,7 @@ if [ -n "$chrome" ]; then
   if grep -q 'class="gap">Subscriptions not sampled' "$work/dom.html"; then exit 1; fi
   _ran_keys=0
   if [ -n "${CDP_BROWSER_WS:-}" ]; then
-    node "$root_work/cdp-dump.cjs" keys "$CDP_BROWSER_WS" "file://$multi/charts-two/run-map.html#fit" > "$multi/keys.json"
+    node "$root_work/cdp-dump.cjs" keys "$CDP_BROWSER_WS" "$root_work/cdp-focus.lock" "file://$multi/charts-two/run-map.html#fit" > "$multi/keys.json"
     _ran_keys=1
   elif node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' 2>/dev/null; then
     node - "$chrome" "file://$multi/charts-two/run-map.html#fit" "$work/chrome-keys" > "$multi/keys.json" <<'EOF'
@@ -7509,10 +7077,727 @@ section_fn() {
   esac
 }
 
+# Worker entrypoint when spawned by supervise.py in an isolated session.
+if [ -n "${_ORCH_TEST_RUN_SUBJOB:-}" ] || [ -n "${_ORCH_TEST_RUN_SECTION:-}" ]; then
+  root_work="$_ORCH_TEST_ROOT_WORK"
+  work="$_ORCH_TEST_WORK"
+  chrome="${_ORCH_TEST_CHROME:-}"
+  background=""
+  worker_cleanup() {
+    trap - EXIT HUP INT TERM
+    for _wc_pid in $background; do
+      kill -TERM "$_wc_pid" 2>/dev/null || true
+    done
+    for _wc_pid in $background; do
+      wait "$_wc_pid" 2>/dev/null || true
+    done
+  }
+  trap 'worker_cleanup' EXIT
+  trap 'worker_cleanup; exit 129' HUP
+  trap 'worker_cleanup; exit 130' INT
+  trap 'worker_cleanup; exit 143' TERM
+  if [ -n "${_ORCH_TEST_RUN_SUBJOB:-}" ]; then
+    _w_fn="$_ORCH_TEST_RUN_SUBJOB"
+    unset _ORCH_TEST_RUN_SUBJOB _ORCH_TEST_RUN_SECTION
+    case "$_w_fn" in
+      lease_sub_expiry|lease_sub_killed|lease_sub_hooked|lease_sub_late|ww_sub_core|ww_sub_weekly|ww_sub_keepawake)
+        "$_w_fn"
+        ;;
+      *)
+        echo "orchestrator-scripts-test: unknown subjob: $_w_fn" >&2
+        exit 2
+        ;;
+    esac
+  else
+    _w_sec="$_ORCH_TEST_RUN_SECTION"
+    unset _ORCH_TEST_RUN_SUBJOB _ORCH_TEST_RUN_SECTION
+    _w_fn=$(section_fn "$_w_sec")
+    "$_w_fn"
+  fi
+  exit 0
+fi
+
+# --- Top-level CLI parsing and parallel coordinator ---
+list_only=0
+only_raw=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      echo "Usage: $0 [--list] [--only <section>[,<section>...]]"
+      echo "Env:   RUN_MAP_CHROME=<browser>  ORCH_TEST_JOBS=<1..32>"
+      exit 0
+      ;;
+    --list)
+      list_only=1
+      shift
+      ;;
+    --only)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "orchestrator-scripts-test: --only requires a section name" >&2
+        usage
+        exit 2
+      fi
+      only_raw="${only_raw:+$only_raw,}$2"
+      shift 2
+      ;;
+    --only=*)
+      _arg_val=${1#--only=}
+      if [ -z "$_arg_val" ]; then
+        echo "orchestrator-scripts-test: --only requires a section name" >&2
+        usage
+        exit 2
+      fi
+      only_raw="${only_raw:+$only_raw,}$_arg_val"
+      shift
+      ;;
+    *)
+      echo "orchestrator-scripts-test: unknown option: $1" >&2
+      usage
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$list_only" -eq 1 ]; then
+  if [ -n "$only_raw" ]; then
+    echo "orchestrator-scripts-test: --list cannot be combined with --only" >&2
+    exit 2
+  fi
+  for _arg_s in $ALL_SECTIONS; do
+    printf '%s\n' "$_arg_s"
+  done
+  exit 0
+fi
+
+selected_sections=""
+filtered_mode=0
+if [ -n "$only_raw" ]; then
+  filtered_mode=1
+  _arg_rest="$only_raw"
+  while :; do
+    case "$_arg_rest" in
+      *,*) _arg_item=${_arg_rest%%,*}; _arg_rest=${_arg_rest#*,}; _arg_more=1 ;;
+      *) _arg_item=$_arg_rest; _arg_rest=""; _arg_more=0 ;;
+    esac
+    if [ -z "$_arg_item" ]; then
+      echo "orchestrator-scripts-test: empty section name in --only" >&2
+      exit 2
+    fi
+    if ! is_valid_section "$_arg_item"; then
+      echo "orchestrator-scripts-test: unknown section: $_arg_item (use --list)" >&2
+      exit 2
+    fi
+    case " $selected_sections " in
+      *" $_arg_item "*) ;;
+      *) selected_sections="${selected_sections:+$selected_sections }$_arg_item" ;;
+    esac
+    if [ "$_arg_more" -eq 0 ]; then break; fi
+  done
+else
+  selected_sections="$ALL_SECTIONS"
+fi
+
+root_work=$(mktemp -d "${TMPDIR:-/tmp}/orchestrator-scripts-test.XXXXXX")
+mkdir -p "$root_work/logs" "$root_work/rc"
+chrome_pid=""
+running_jobs=""
+CDP_BROWSER_WS=""
+cleanup_done=0
+
+kill_pgrp() {
+  _kp_sig=$1
+  _kp_pgid=$2
+  kill "-$_kp_sig" -- "-$_kp_pgid" 2>/dev/null || kill "-$_kp_sig" "-$_kp_pgid" 2>/dev/null || true
+}
+
+stop_cdp_chrome() {
+  if [ -n "${chrome_pid:-}" ]; then
+    kill_pgrp TERM "$chrome_pid"
+    kill -TERM "$chrome_pid" 2>/dev/null || true
+    _scc_t=0
+    while kill -0 "$chrome_pid" 2>/dev/null && [ "$_scc_t" -lt 40 ]; do
+      _scc_t=$((_scc_t + 1))
+      sleep 0.05
+    done
+    if kill -0 "$chrome_pid" 2>/dev/null; then
+      kill_pgrp KILL "$chrome_pid"
+      kill -KILL "$chrome_pid" 2>/dev/null || true
+    fi
+    wait "$chrome_pid" 2>/dev/null || true
+    chrome_pid=""
+  fi
+}
+
+cleanup() {
+  if [ "$cleanup_done" -eq 1 ]; then return 0; fi
+  cleanup_done=1
+  trap - EXIT HUP INT TERM
+  for _cl_entry in $running_jobs; do
+    _cl_pid=${_cl_entry%%:*}
+    kill -TERM "$_cl_pid" 2>/dev/null || true
+  done
+  _cl_t=0
+  while [ "$_cl_t" -lt 100 ]; do
+    _cl_alive=0
+    for _cl_entry in $running_jobs; do
+      _cl_pid=${_cl_entry%%:*}
+      if kill -0 "$_cl_pid" 2>/dev/null; then
+        case "$(ps -o state= -p "$_cl_pid" 2>/dev/null || true)" in
+          ''|Z*) ;;
+          *) _cl_alive=1; break ;;
+        esac
+      fi
+    done
+    if [ "$_cl_alive" -eq 0 ]; then break; fi
+    _cl_t=$((_cl_t + 1))
+    sleep 0.05
+  done
+  for _cl_entry in $running_jobs; do
+    _cl_pid=${_cl_entry%%:*}
+    if kill -0 "$_cl_pid" 2>/dev/null; then kill -KILL "$_cl_pid" 2>/dev/null || true; fi
+    wait "$_cl_pid" 2>/dev/null || true
+  done
+  running_jobs=""
+  stop_cdp_chrome
+  rm -rf "$root_work"
+}
+trap 'cleanup' EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+write_supervisor() {
+  cat > "$root_work/supervise.py" <<'SUP_EOF'
+import os, signal, subprocess, sys, time
+
+rc_file, log_file = sys.argv[1], sys.argv[2]
+cmd = sys.argv[3:]
+
+def write_rc(code):
+    if rc_file == "-":
+        return
+    tmp = rc_file + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(f"{code}\n")
+    os.replace(tmp, rc_file)
+
+def snapshot_descendants(root_pid):
+    try:
+        out = subprocess.run(
+            ["ps", "-ax", "-o", "pid=,ppid=,pgid="],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+    except Exception:
+        return set(), set()
+    children, pgids = {}, {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            try:
+                p, pp, pg = int(parts[0]), int(parts[1]), int(parts[2])
+            except ValueError:
+                continue
+            children.setdefault(pp, []).append(p)
+            pgids[p] = pg
+    seen, stack = set(), [root_pid]
+    while stack:
+        cur = stack.pop()
+        for ch in children.get(cur, ()):
+            if ch not in seen:
+                seen.add(ch)
+                stack.append(ch)
+    own_pgid = os.getpgrp()
+    desc_pgids = {pgids[p] for p in seen if p in pgids and pgids[p] != own_pgid and pgids[p] > 1}
+    return seen, desc_pgids
+
+def kill_pgrp_safe(pgid, sig):
+    if pgid <= 1 or pgid == os.getpgrp():
+        return
+    try:
+        os.killpg(pgid, sig)
+    except OSError:
+        pass
+
+def kill_pid_safe(pid, sig):
+    if pid <= 1 or pid == os.getpid():
+        return
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
+
+def any_alive(pids):
+    for p in pids:
+        if p <= 1 or p == os.getpid():
+            continue
+        try:
+            os.kill(p, 0)
+            return True
+        except OSError:
+            pass
+    return False
+
+def restore_signals():
+    # POSIX /bin/sh sets SIGINT/SIGQUIT to SIG_IGN for background jobs; restore defaults
+    # and start a new session so foreground children and Python finally: handlers shut down cleanly.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    os.setsid()
+
+proc = [None]
+
+def on_signal(signum, _frame):
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, signal.SIG_IGN)
+    p = proc[0]
+    if p is not None:
+        desc_pids, desc_pgids = snapshot_descendants(p.pid)
+        # Send SIGINT first so Python suites (e.g. run-watch-test) execute their finally: cleanup.
+        kill_pgrp_safe(p.pid, signal.SIGINT)
+        deadline = time.monotonic() + 0.8
+        while time.monotonic() < deadline and p.poll() is None:
+            time.sleep(0.04)
+        # Escalate to SIGTERM on the worker session and any separate-session descendants.
+        more_pids, more_pgids = snapshot_descendants(p.pid)
+        desc_pids |= more_pids
+        desc_pgids |= more_pgids
+        kill_pgrp_safe(p.pid, signal.SIGTERM)
+        for pg in desc_pgids:
+            kill_pgrp_safe(pg, signal.SIGTERM)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            if p.poll() is not None and not any_alive(desc_pids):
+                break
+            time.sleep(0.05)
+        # Final SIGKILL escalation so no foreground Chrome, sleep, or separate-session fixture survives.
+        more_pids, more_pgids = snapshot_descendants(p.pid)
+        desc_pids |= more_pids
+        desc_pgids |= more_pgids
+        kill_pgrp_safe(p.pid, signal.SIGKILL)
+        for pg in desc_pgids:
+            kill_pgrp_safe(pg, signal.SIGKILL)
+        for dp in desc_pids:
+            kill_pid_safe(dp, signal.SIGKILL)
+        try:
+            p.wait(timeout=2.0)
+        except Exception:
+            pass
+    code = 128 + signum
+    write_rc(code)
+    os._exit(code)
+
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(s, on_signal)
+
+with open(log_file, "wb") as logf:
+    p = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=logf,
+        stderr=subprocess.STDOUT,
+        preexec_fn=restore_signals,
+    )
+    proc[0] = p
+    rc = p.wait()
+
+# Reap any stray process left inside the finished worker's process group.
+kill_pgrp_safe(p.pid, signal.SIGTERM)
+time.sleep(0.05)
+kill_pgrp_safe(p.pid, signal.SIGKILL)
+
+exit_code = (128 - rc) if rc < 0 else rc
+write_rc(exit_code)
+sys.exit(exit_code)
+SUP_EOF
+}
+
+write_supervisor
+
+chrome=""
+for candidate in ${RUN_MAP_CHROME:+"$RUN_MAP_CHROME"} "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" google-chrome chromium; do
+  if command -v "$candidate" >/dev/null 2>&1; then chrome="$candidate"; break; fi
+done
+has_cdp_node=0
+if [ -n "$chrome" ] && command -v node >/dev/null 2>&1 && node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' 2>/dev/null; then
+  has_cdp_node=1
+fi
+
+write_cdp_helper() {
+  cat > "$root_work/cdp-dump.cjs" <<'CDP_EOF'
+const fs = require("node:fs");
+const path = require("node:path");
+
+const [mode, wsUrl, lockDir, ...rest] = process.argv.slice(2);
+if (!mode || !wsUrl || !lockDir) {
+  console.error("usage: cdp-dump.cjs <dump|keys> <wsUrl> <lockDir> ...");
+  process.exit(2);
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function isLockStale() {
+  try {
+    const pidText = fs.readFileSync(path.join(lockDir, "pid"), "utf8").trim();
+    const pid = Number(pidText);
+    if (Number.isInteger(pid) && pid > 1) {
+      try { process.kill(pid, 0); return false; } catch { return true; }
+    }
+  } catch {}
+  try {
+    const st = fs.statSync(lockDir);
+    return (Date.now() - st.mtimeMs) > 15000;
+  } catch {
+    return false;
+  }
+}
+
+async function waitFocusLockFree(timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!fs.existsSync(lockDir)) return;
+    if (isLockStale()) {
+      try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
+      return;
+    }
+    await sleep(20);
+  }
+}
+
+async function acquireFocusLock(timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      fs.mkdirSync(lockDir);
+      fs.writeFileSync(path.join(lockDir, "pid"), String(process.pid), "utf8");
+      return;
+    } catch (err) {
+      if (err && err.code === "EEXIST" && isLockStale()) {
+        try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
+        continue;
+      }
+      await sleep(20);
+    }
+  }
+  throw new Error("Timed out waiting for CDP focus lock");
+}
+
+function releaseFocusLock() {
+  try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
+}
+
+class CDP {
+  constructor(url) {
+    this.url = url;
+    this.nextId = 0;
+    this.pending = new Map();
+    this.listeners = new Map();
+    this.ws = null;
+  }
+  async connect() {
+    this.ws = new WebSocket(this.url);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("CDP connect timeout")), 10000);
+      this.ws.onopen = () => { clearTimeout(timer); resolve(); };
+      this.ws.onerror = err => { clearTimeout(timer); reject(new Error(`CDP ws error: ${err.message || err}`)); };
+    });
+    this.ws.onmessage = ev => {
+      const msg = JSON.parse(typeof ev.data === "string" ? ev.data : ev.data.toString("utf8"));
+      if (msg.id && this.pending.has(msg.id)) {
+        const entry = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.error) entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+        else entry.resolve(msg.result || {});
+      } else if (msg.method) {
+        const key = `${msg.sessionId || ""}:${msg.method}`;
+        const set = this.listeners.get(key);
+        if (set) {
+          for (const fn of [...set]) fn(msg.params || {});
+        }
+      }
+    };
+    this.ws.onclose = () => {
+      for (const [, entry] of this.pending) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error("CDP socket closed"));
+      }
+      this.pending.clear();
+    };
+  }
+  send(method, params = {}, sessionId = undefined, timeoutMs = 20000) {
+    return new Promise((resolve, reject) => {
+      if (!this.ws || this.ws.readyState !== 1) return reject(new Error("CDP socket not open"));
+      const id = ++this.nextId;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP timeout on ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
+      this.ws.send(JSON.stringify(payload));
+    });
+  }
+  waitEvent(method, sessionId, timeoutMs = 15000) {
+    const key = `${sessionId || ""}:${method}`;
+    let set = this.listeners.get(key);
+    if (!set) { set = new Set(); this.listeners.set(key, set); }
+    let timer = null;
+    let onEvent = null;
+    const cancel = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (onEvent) { set.delete(onEvent); onEvent = null; }
+    };
+    const promise = new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        cancel();
+        reject(new Error(`CDP event timeout: ${method}`));
+      }, timeoutMs);
+      onEvent = params => {
+        cancel();
+        resolve(params);
+      };
+      set.add(onEvent);
+    });
+    return { promise, cancel };
+  }
+  close() {
+    for (const [, entry] of this.pending) {
+      clearTimeout(entry.timer);
+    }
+    this.pending.clear();
+    this.listeners.clear();
+    if (this.ws) { try { this.ws.close(); } catch {} }
+  }
+}
+
+async function openTab(cdp, url, activate = false) {
+  if (!activate) await waitFocusLockFree();
+  const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
+  try {
+    const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1300, height: 1700, deviceScaleFactor: 1, mobile: false,
+    }, sessionId);
+    if (activate) {
+      await cdp.send("Target.activateTarget", { targetId });
+    }
+    await cdp.send("Page.enable", {}, sessionId);
+    const loaded = cdp.waitEvent("Page.loadEventFired", sessionId, 15000);
+    loaded.promise.catch(() => {});
+    try {
+      const nav = await cdp.send("Page.navigate", { url }, sessionId);
+      if (nav.errorText) throw new Error(`Page.navigate failed (${url}): ${nav.errorText}`);
+      await loaded.promise.catch(() => {});
+    } finally {
+      loaded.cancel();
+    }
+    return { targetId, sessionId };
+  } catch (err) {
+    await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+    throw err;
+  }
+}
+
+async function evalValue(cdp, sessionId, expression, awaitPromise = false) {
+  const r = await cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise }, sessionId, 20000);
+  if (r.exceptionDetails) {
+    throw new Error(`Runtime exception: ${JSON.stringify(r.exceptionDetails)}`);
+  }
+  return r.result ? r.result.value : undefined;
+}
+
+async function dumpOnce(cdp, url) {
+  const { targetId, sessionId } = await openTab(cdp, url, false);
+  let lastErr = "";
+  try {
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      try {
+        const res = await evalValue(cdp, sessionId, `(async () => {
+          if (location.href === "about:blank" || document.readyState !== "complete") return null;
+          const end = Date.now() + 3000;
+          while (Date.now() < end && !window.runMap && !document.querySelector(".rm-error")) {
+            await new Promise(r => setTimeout(r, 15));
+          }
+          if (document.fonts && document.fonts.ready) {
+            await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 300))]);
+          }
+          await Promise.race([
+            new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))),
+            new Promise(r => setTimeout(r, 60)),
+          ]);
+          return document.documentElement.outerHTML;
+        })()`, true);
+        if (typeof res === "string" && res.length > 0) return res;
+      } catch (err) {
+        // Execution context may reset transiently while leaving about:blank.
+        lastErr = String(err && err.message || err);
+      }
+      await sleep(20);
+    }
+    throw new Error(`Empty DOM dump for ${url}${lastErr ? ` (${lastErr})` : ""}`);
+  } finally {
+    await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+  }
+}
+
+async function dumpOne(cdp, url, outPath) {
+  let html = "";
+  let rendered = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    html = await dumpOnce(cdp, url);
+    if (html.includes('aria-label="Timeline"') || html.includes('class="rm-error"')) {
+      rendered = true;
+      break;
+    }
+  }
+  if (!rendered) {
+    throw new Error(`Incomplete DOM dump for ${url}: missing rendered Timeline or rm-error`);
+  }
+  fs.writeFileSync(outPath, "<!DOCTYPE html>\n" + html + "\n", "utf8");
+}
+
+async function runDump(cdp, args) {
+  if (args.length < 2 || args.length % 2 !== 0) {
+    throw new Error("dump requires <url> <outPath> pairs");
+  }
+  const pairs = [];
+  for (let i = 0; i < args.length; i += 2) pairs.push([args[i], args[i + 1]]);
+  const concurrency = Math.min(4, pairs.length);
+  let idx = 0;
+  async function worker() {
+    while (idx < pairs.length) {
+      const [url, outPath] = pairs[idx++];
+      await dumpOne(cdp, url, outPath);
+    }
+  }
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+}
+
+async function runKeys(cdp, url) {
+  await acquireFocusLock();
+  let targetId = null;
+  try {
+    const tab = await openTab(cdp, url, true);
+    targetId = tab.targetId;
+    const sessionId = tab.sessionId;
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const ready = await evalValue(
+        cdp, sessionId,
+        `location.href !== "about:blank" && !!window.runMap && !!document.querySelector('input[name="rm-us-computer"]')`
+      ).catch(() => false);
+      if (ready) break;
+      await sleep(20);
+    }
+    const state = () => evalValue(cdp, sessionId, `(() => {
+      const c = document.querySelector('input[name="rm-us-computer"]:checked'), a = document.activeElement;
+      return {
+        checked: c && c.value,
+        focused: a && a.name === "rm-us-computer" ? a.value : null,
+        panels: document.querySelectorAll("section.us").length,
+        bands: [...document.querySelectorAll("section.us .us-sec")].map(e => e.textContent).filter(t => t !== "Subscriptions")
+      };
+    })()`);
+    const press = async prevChecked => {
+      await cdp.send("Page.bringToFront", {}, sessionId);
+      for (const type of ["rawKeyDown", "keyUp"]) {
+        await cdp.send("Input.dispatchKeyEvent", {
+          type, key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39, nativeVirtualKeyCode: 39,
+        }, sessionId);
+      }
+      const end = Date.now() + 3000;
+      while (Date.now() < end) {
+        const cur = await state();
+        if (cur.checked !== prevChecked) return cur;
+        await sleep(20);
+      }
+      return await state();
+    };
+    const s0 = await state();
+    await cdp.send("Page.bringToFront", {}, sessionId);
+    await evalValue(cdp, sessionId, `document.querySelector('input[name="rm-us-computer"]:checked').focus()`);
+    const s1 = await press(s0.checked);
+    const s2 = await press(s1.checked);
+    console.log(JSON.stringify([s0, s1, s2]));
+  } finally {
+    if (targetId) await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+    releaseFocusLock();
+  }
+}
+
+(async () => {
+  const cdp = new CDP(wsUrl);
+  await cdp.connect();
+  try {
+    if (mode === "dump") await runDump(cdp, rest);
+    else if (mode === "keys") await runKeys(cdp, rest[0]);
+    else throw new Error(`unknown mode: ${mode}`);
+  } finally {
+    cdp.close();
+  }
+})().catch(err => {
+  console.error(String(err && err.stack || err));
+  process.exit(1);
+});
+CDP_EOF
+}
+
+start_cdp_chrome() {
+  [ "$has_cdp_node" -eq 1 ] || return 0
+  write_cdp_helper
+  _cdp_dir="$root_work/chrome-cdp"
+  mkdir -p "$_cdp_dir"
+  # Launch Chrome as the leader of its own session so stop_cdp_chrome can cleanly stop its whole process group.
+  python3 -I -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+    "$chrome" --headless=new --disable-gpu --no-first-run --no-default-browser-check \
+    --user-data-dir="$_cdp_dir" --remote-debugging-port=0 --window-size=1300,1700 \
+    about:blank >/dev/null 2>"$root_work/chrome-cdp.err" &
+  chrome_pid=$!
+  _cdp_ws=$(node - "$_cdp_dir/DevToolsActivePort" <<'NODE_EOF' 2>/dev/null || true
+const fs = require("node:fs");
+const portFile = process.argv[2];
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+(async () => {
+  for (let i = 0; i < 150; i++) {
+    try {
+      const lines = fs.readFileSync(portFile, "utf8").trim().split(/\r?\n/);
+      const port = lines[0] && lines[0].trim();
+      if (port) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${port}/json/version`);
+          const info = await res.json();
+          if (info && info.webSocketDebuggerUrl) {
+            process.stdout.write(info.webSocketDebuggerUrl);
+            return;
+          }
+        } catch {}
+        if (lines[1] && lines[1].trim()) {
+          process.stdout.write(`ws://127.0.0.1:${port}${lines[1].trim()}`);
+          return;
+        }
+      }
+    } catch {}
+    await sleep(50);
+  }
+  process.exit(1);
+})();
+NODE_EOF
+)
+  if [ -n "$_cdp_ws" ]; then
+    CDP_BROWSER_WS="$_cdp_ws"
+    export CDP_BROWSER_WS
+  else
+    stop_cdp_chrome
+  fi
+}
+
 # Start persistent headless Chrome ONCE only if a selected section uses Chrome.
 needs_chrome=0
-for _s in $selected_sections; do
-  case "$_s" in
+for _nc_s in $selected_sections; do
+  case "$_nc_s" in
     run-charts|share-usage) needs_chrome=1 ;;
   esac
 done
@@ -7522,16 +7807,43 @@ fi
 
 # Order selected sections longest-first so parallel slots overlap smoothly.
 ordered_sections=""
-for _s in $EXEC_ORDER; do
+for _os_s in $EXEC_ORDER; do
   case " $selected_sections " in
-    *" $_s "*) ordered_sections="${ordered_sections:+$ordered_sections }$_s" ;;
+    *" $_os_s "*) ordered_sections="${ordered_sections:+$ordered_sections }$_os_s" ;;
   esac
 done
 
-max_jobs=${ORCH_TEST_JOBS:-6}
-case "$max_jobs" in
-  ''|*[!0-9]*|0) max_jobs=6 ;;
-esac
+# Default concurrency scales with CPU cores (clamped to 2..6); ORCH_TEST_JOBS overrides (validated 1..32).
+_cores=$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+case "$_cores" in ''|*[!0-9]*) _cores=4 ;; esac
+_default_jobs="$_cores"
+if [ "$_default_jobs" -lt 2 ]; then _default_jobs=2; fi
+if [ "$_default_jobs" -gt 6 ]; then _default_jobs=6; fi
+
+parse_jobs() {
+  _pj_raw=$1
+  case "$_pj_raw" in
+    ''|*[!0-9]*) printf '%s\n' "$_default_jobs"; return 0 ;;
+  esac
+  # Strip leading zeros in pure POSIX sh so "00" is never accepted as positive and never triggers octal parsing.
+  while :; do
+    case "$_pj_raw" in
+      0?*) _pj_raw=${_pj_raw#0} ;;
+      *) break ;;
+    esac
+  done
+  if [ -z "$_pj_raw" ] || [ "$_pj_raw" = "0" ]; then
+    printf '%s\n' "$_default_jobs"
+    return 0
+  fi
+  if [ "${#_pj_raw}" -gt 2 ] || [ "$_pj_raw" -gt 32 ]; then
+    printf '%s\n' "32"
+    return 0
+  fi
+  printf '%s\n' "$_pj_raw"
+}
+
+max_jobs=$(parse_jobs "${ORCH_TEST_JOBS:-}")
 
 failed_sections=""
 
@@ -7543,6 +7855,18 @@ count_running() {
   printf '%s\n' "$_cr_n"
 }
 
+is_pid_done() {
+  _ipd_pid=$1
+  _ipd_rc_file=$2
+  if [ -f "$_ipd_rc_file" ] || ! kill -0 "$_ipd_pid" 2>/dev/null; then
+    return 0
+  fi
+  case "$(ps -o state= -p "$_ipd_pid" 2>/dev/null || true)" in
+    ''|Z*) return 0 ;;
+  esac
+  return 1
+}
+
 reap_finished() {
   _rf_still=""
   for _rf_entry in $running_jobs; do
@@ -7550,7 +7874,7 @@ reap_finished() {
     _rf_sec=${_rf_entry#*:}
     _rf_rc_file="$root_work/rc/$_rf_sec.rc"
     _rf_log_file="$root_work/logs/$_rf_sec.log"
-    if [ -f "$_rf_rc_file" ] || ! kill -0 "$_rf_pid" 2>/dev/null; then
+    if is_pid_done "$_rf_pid" "$_rf_rc_file"; then
       _rf_rc=0
       wait "$_rf_pid" || _rf_rc=$?
       if [ "$_rf_rc" -ne 0 ]; then
@@ -7567,27 +7891,13 @@ reap_finished() {
 
 launch_section() {
   _ls_sec=$1
-  _ls_fn=$(section_fn "$_ls_sec")
   _ls_log_file="$root_work/logs/$_ls_sec.log"
   _ls_rc_file="$root_work/rc/$_ls_sec.rc"
-  (
-    set +e
-    (
-      set -eu
-      work="$root_work/sec-$_ls_sec"
-      mkdir -p "$work"
-      background=""
-      trap 'for pid in $background; do kill "$pid" 2>/dev/null || true; done' EXIT HUP INT TERM
-      "$_ls_fn"
-    ) > "$_ls_log_file" 2>&1 &
-    _ls_inner=$!
-    trap 'kill "$_ls_inner" 2>/dev/null || true; wait "$_ls_inner" 2>/dev/null || true; exit 143' HUP INT TERM
-    wait "$_ls_inner"
-    _ls_rc=$?
-    printf '%s\n' "$_ls_rc" > "$_ls_rc_file.tmp"
-    mv "$_ls_rc_file.tmp" "$_ls_rc_file"
-    exit "$_ls_rc"
-  ) &
+  _ls_work="$root_work/sec-$_ls_sec"
+  mkdir -p "$_ls_work"
+  _ORCH_TEST_RUN_SECTION="$_ls_sec" _ORCH_TEST_RUN_SUBJOB="" _ORCH_TEST_WORK="$_ls_work" \
+    _ORCH_TEST_ROOT_WORK="$root_work" _ORCH_TEST_CHROME="$chrome" \
+    python3 -I "$root_work/supervise.py" "$_ls_rc_file" "$_ls_log_file" /bin/sh "$script_self" &
   _ls_pid=$!
   running_jobs="${running_jobs:+$running_jobs }$_ls_pid:$_ls_sec"
 }
