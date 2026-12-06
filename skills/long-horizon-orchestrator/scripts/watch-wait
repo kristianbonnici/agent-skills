@@ -54,6 +54,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -110,17 +111,38 @@ def load_json(path: str) -> dict:
 
 
 def save_json_atomic(path: str, data: dict) -> tuple[bool, str]:
-    tmp = f"{path}.{os.getpid()}.tmp"
+    parent = os.path.dirname(path) or "."
+    base = os.path.basename(path)
+    existing_mode = None
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
+        existing_mode = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        return False, str(e)
+    fd = None
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{base}.", suffix=".tmp", dir=parent)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = None
             json.dump(data, fh)
+            fh.flush()
+            if existing_mode is not None:
+                os.fchmod(fh.fileno(), existing_mode)
         os.replace(tmp, path)
         return True, ""
     except OSError as e:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
         return False, str(e)
 
 
@@ -285,6 +307,19 @@ def read_pending_ack(path: str) -> list:
         return [(p[0], p[1]) for p in data if isinstance(p, list) and len(p) == 2 and all(isinstance(x, str) for x in p)]
     except (OSError, ValueError):
         return []
+
+
+def reconcile_keep_awake(heartbeat: str, run_dir: str) -> None:
+    """If an interrupted heartbeat left a keep-awake renewal handoff on disk, reconcile it."""
+    if not os.path.exists(os.path.join(run_dir, "keep-awake.renewal.json")):
+        return
+    try:
+        env = dict(os.environ)
+        env.setdefault("HEARTBEAT_LOCK_WAIT_SECONDS", "2.0")
+        subprocess.run([heartbeat, run_dir, "--reconcile-keep-awake"],
+                       capture_output=True, text=True, timeout=5, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def ack_once(run_dir: str, ids: list) -> None:
@@ -626,6 +661,7 @@ def main(argv: list) -> int:
             time.sleep(min(every, left))
     finally:
         STOP["exiting"] = True
+        reconcile_keep_awake(heartbeat, run_dir)
         if ack_dir:
             shutil.rmtree(ack_dir, ignore_errors=True)
         try:

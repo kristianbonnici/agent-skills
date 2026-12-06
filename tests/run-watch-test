@@ -19,6 +19,7 @@ import os
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1059,11 +1060,13 @@ try:
     os.makedirs(os.path.join(cl_run, "usage"))
     cl_env = dict(env, RUN_WATCH_DISK_FREE_GB="150", RUN_WATCH_SWAP_GB="0")
     cl_wts = {}
+    t_now_cl = time.time()
+    old_cl = t_now_cl - 2400
     for name in ("M1", "M2", "M3", "R1", "RD1", "B1"):
         p = os.path.join(work, "cl-wt-" + name)
         os.makedirs(p)
+        os.utime(p, (old_cl, old_cl))
         cl_wts[name] = p
-    t_now_cl = time.time()
     m1_log = claude_log(cl_wts["M1"], "sess-m1", [result("c1", t_now_cl - 2400)])
     os.utime(m1_log, (t_now_cl - 2400, t_now_cl - 2400))   # 40 min ago (>= 30m)
     m2_log = claude_log(cl_wts["M2"], "sess-m2", [result("c2", t_now_cl - 600)])
@@ -1127,6 +1130,7 @@ try:
     # and deferred-ack queues cleanup in local_once so an interrupted wake replays it on the next wake
     cl_wt_m4 = os.path.join(work, "cl-wt-M4")
     os.makedirs(cl_wt_m4)
+    os.utime(cl_wt_m4, (old_cl, old_cl))
     cl_watch["tasks"]["M4"] = {"worktree": cl_wt_m4, "harness": "other", "launched": stamp(t_now_cl - 5400),
                                "merged": stamp(t_now_cl - 2400), "status": "merged"}
     json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
@@ -1135,6 +1139,7 @@ try:
     # Unacknowledged cleanup under RUN_WATCH_DEFER_ACK replays on next wake until --ack-once
     cl_wt_m5 = os.path.join(work, "cl-wt-M5")
     os.makedirs(cl_wt_m5)
+    os.utime(cl_wt_m5, (old_cl, old_cl))
     cl_watch["tasks"]["M5"] = {"worktree": cl_wt_m5, "harness": "other", "launched": stamp(t_now_cl - 5400),
                                "merged": stamp(t_now_cl - 2400), "status": "merged"}
     json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
@@ -1144,6 +1149,22 @@ try:
     # Simulate crash before ack: next wake replays cleanup M5 immediately instead of waiting 1h
     cl_out5b = cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file})
     assert lines_for(cl_out5b, "cleanup", "M5"), f"unacked cleanup must replay: {cl_out5b}"
+    # Revalidate queued cleanup in local_once against current state before replay ([25]):
+    # marking cleaned, reopening running, removing worktree, or recent write all drop the stale reminder
+    cl_watch["tasks"]["M5"]["cleaned"] = stamp(time.time())
+    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
+    assert not lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "cleaned task must not replay stale cleanup"
+    # Re-queue unacked cleanup for M5 to verify reopening -> running drops it too
+    del cl_watch["tasks"]["M5"]["cleaned"]
+    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
+    assert lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "fresh uncleaned M5 should queue"
+    cl_watch["tasks"]["M5"]["status"] = "running"
+    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
+    assert not lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "reopened task must not replay stale cleanup"
+    # Re-queue unacked cleanup for M5, then verify --ack-once still works normally
+    cl_watch["tasks"]["M5"]["status"] = "merged"
+    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
+    assert lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "re-merged M5 should queue"
     ack_pairs = json.load(open(ack_file))
     ack_ids = ",".join(p[0] for p in ack_pairs if p[1].startswith("cleanup M5"))
     assert ack_ids
@@ -1151,6 +1172,124 @@ try:
                            capture_output=True, text=True, env=cl_env, timeout=30)
     assert r_ack.returncode == 0, r_ack.stderr
     assert not lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "acked cleanup stays throttled"
+
+    # Split F4: recent writes and live non-agent processes in a merged worktree suppress cleanup reminders
+    cl_wt_m6 = os.path.join(work, "cl-wt-M6")
+    os.makedirs(cl_wt_m6)
+    os.utime(cl_wt_m6, (old_cl, old_cl))
+    open(os.path.join(cl_wt_m6, "build.out"), "w").write("writing\n")   # fresh write 0s ago
+    cl_wt_m7 = os.path.join(work, "cl-wt-M7")
+    os.makedirs(cl_wt_m7)
+    os.utime(cl_wt_m7, (old_cl, old_cl))
+    m7_proc = spawn(["sleep", "600"], cl_wt_m7)
+    cl_wt_m8 = os.path.join(work, "cl-wt-M8")
+    os.makedirs(cl_wt_m8)
+    os.utime(cl_wt_m8, (old_cl, old_cl))
+    m8_proc = spawn(["sh", "-c", "sleep 600; :", "sh", cl_wt_m8], elsewhere)
+    time.sleep(0.2)
+    for mid, mwt in (("M6", cl_wt_m6), ("M7", cl_wt_m7), ("M8", cl_wt_m8)):
+        cl_watch["tasks"][mid] = {"worktree": mwt, "harness": "other", "launched": stamp(t_now_cl - 5400),
+                                  "merged": stamp(t_now_cl - 2400), "status": "merged"}
+    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
+    cl_out_f4 = cl_run_watch()
+    assert not lines_for(cl_out_f4, "cleanup", "M6"), f"recent write in M6 must suppress cleanup: {cl_out_f4}"
+    assert not lines_for(cl_out_f4, "cleanup", "M7"), f"live cwd process in M7 must suppress cleanup: {cl_out_f4}"
+    assert not lines_for(cl_out_f4, "cleanup", "M8"), f"live args-named process for M8 must suppress cleanup: {cl_out_f4}"
+    os.killpg(m7_proc.pid, signal.SIGKILL)
+    m7_proc.wait()
+    os.killpg(m8_proc.pid, signal.SIGKILL)
+    m8_proc.wait()
+    cl_out_f4_after = cl_run_watch()
+    assert lines_for(cl_out_f4_after, "cleanup", "M7"), f"M7 must remind once process stops: {cl_out_f4_after}"
+    assert lines_for(cl_out_f4_after, "cleanup", "M8"), f"M8 must remind once process stops: {cl_out_f4_after}"
+
+    # [7]: non-commit git reflog activity (cherry-pick, rebase) tracks HEAD activity and suppresses cleanup without emitting commit lines
+    def age_tree(root_dir, ts):
+        for r, ds, fs in os.walk(root_dir):
+            for nm in fs + ds:
+                os.utime(os.path.join(r, nm), (ts, ts))
+        os.utime(root_dir, (ts, ts))
+
+    cl_wt_m9 = os.path.join(work, "cl-wt-M9")
+    subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", "task/cl-reflog-cp", cl_wt_m9, "main"], check=True)
+    cp_src_wt = os.path.join(work, "cl-wt-cp-src")
+    subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", "task/cl-reflog-src", cp_src_wt, "main"], check=True)
+    open(os.path.join(cp_src_wt, "cp.txt"), "w").write("picked\n")
+    subprocess.run(["git", "-C", cp_src_wt, "add", "cp.txt"], check=True)
+    subprocess.run(["git", "-C", cp_src_wt, "commit", "-q", "-m", "source commit"], check=True)
+    cp_sha = subprocess.run(["git", "-C", cp_src_wt, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    subprocess.run(["git", "-C", cl_wt_m9, "cherry-pick", cp_sha], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    m9_gdir = open(os.path.join(cl_wt_m9, ".git")).read().split(":", 1)[1].strip()
+    age_tree(cl_wt_m9, old_cl)
+    age_tree(m9_gdir, old_cl)
+
+    cl_wt_m10 = os.path.join(work, "cl-wt-M10")
+    subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", "task/cl-reflog-rb", cl_wt_m10, "main"], check=True)
+    subprocess.run(["git", "-C", cl_wt_m10, "rebase", "-q", "task/cl-reflog-src"], check=True)
+    m10_gdir = open(os.path.join(cl_wt_m10, ".git")).read().split(":", 1)[1].strip()
+    age_tree(cl_wt_m10, old_cl)
+    age_tree(m10_gdir, old_cl)
+
+    cl_watch["tasks"]["M9"] = {"worktree": cl_wt_m9, "harness": "other", "launched": stamp(t_now_cl - 5400),
+                               "merged": stamp(t_now_cl - 2400), "status": "merged"}
+    cl_watch["tasks"]["M10"] = {"worktree": cl_wt_m10, "harness": "other", "launched": stamp(t_now_cl - 5400),
+                                "merged": stamp(t_now_cl - 2400), "status": "merged"}
+    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
+    cl_out_ref = cl_run_watch()
+    assert not lines_for(cl_out_ref, "cleanup", "M9"), f"recent cherry-pick reflog must suppress cleanup: {cl_out_ref}"
+    assert not lines_for(cl_out_ref, "commit", "M9"), f"cherry-pick must not emit commit line: {cl_out_ref}"
+    assert not lines_for(cl_out_ref, "cleanup", "M10"), f"recent rebase reflog must suppress cleanup: {cl_out_ref}"
+    assert not lines_for(cl_out_ref, "commit", "M10"), f"rebase must not emit commit line: {cl_out_ref}"
+
+    # --update-watch: Split F5 (recursive null-stripping on absent/scalar/object parents), [F5] (permission preservation), [31] (unknown task rejection)
+    upd_run = os.path.join(work, "upd-watch-run")
+    os.makedirs(upd_run)
+    upd_wpath = os.path.join(upd_run, "watch.json")
+    json.dump({"scalar_parent": "old", "obj_parent": {"drop": 1, "stay": 2},
+               "tasks": {"T1": {"worktree": "/wt/t1", "status": "merged"}}}, open(upd_wpath, "w"))
+    os.chmod(upd_wpath, 0o600)
+    prev_umask = os.umask(0o022)
+    try:
+        r_upd = subprocess.run(
+            [sys.executable, "-I", script, upd_run, "--update-watch",
+             json.dumps({
+                 "absent_parent": {"drop": None, "keep": 1, "deep": {"gone": None, "ok": 2}},
+                 "scalar_parent": {"drop": None, "keep": 3},
+                 "obj_parent": {"drop": None, "added": 4},
+                 "tasks": {"T1": {"cleaned": "2026-12-06T00:00:00Z"},
+                           "T1-prev": {"thread": "thr-old", "status": "stopped"},
+                           "T2": {"worktree": "/wt/t2", "status": "running", "session": None}},
+             })],
+            capture_output=True, text=True, env=cl_env, timeout=30,
+        )
+        assert r_upd.returncode == 0, r_upd.stderr
+        assert stat.S_IMODE(os.stat(upd_wpath).st_mode) == 0o600, oct(os.stat(upd_wpath).st_mode)
+        os.chmod(upd_wpath, 0o640)
+        r_upd2 = subprocess.run([sys.executable, "-I", script, upd_run, "--update-watch", '{"extra": 1}'],
+                                capture_output=True, text=True, env=cl_env, timeout=30)
+        assert r_upd2.returncode == 0, r_upd2.stderr
+        assert stat.S_IMODE(os.stat(upd_wpath).st_mode) == 0o640, oct(os.stat(upd_wpath).st_mode)
+    finally:
+        os.umask(prev_umask)
+    upd_data = json.load(open(upd_wpath))
+    assert upd_data["absent_parent"] == {"keep": 1, "deep": {"ok": 2}}, upd_data
+    assert upd_data["scalar_parent"] == {"keep": 3}, upd_data
+    assert upd_data["obj_parent"] == {"stay": 2, "added": 4}, upd_data
+    assert upd_data["tasks"]["T1"]["cleaned"] == "2026-12-06T00:00:00Z", upd_data
+    assert upd_data["tasks"]["T1-prev"] == {"thread": "thr-old", "status": "stopped"}, upd_data
+    assert upd_data["tasks"]["T2"] == {"worktree": "/wt/t2", "status": "running"}, upd_data
+    # Reject unknown task IDs lacking worktree/thread and malformed task payloads ([31])
+    for bad_patch in (
+        '{"tasks": {"TYPO": {"cleaned": "2026-12-06T00:00:00Z"}}}',
+        '{"tasks": {"EMPTYWT": {"worktree": "  "}}}',
+        '{"tasks": "not-an-object"}',
+        '{"tasks": {"T1": "not-an-object"}}',
+    ):
+        r_bad = subprocess.run([sys.executable, "-I", script, upd_run, "--update-watch", bad_patch],
+                               capture_output=True, text=True, env=cl_env, timeout=30)
+        assert r_bad.returncode == 2, (bad_patch, r_bad.returncode, r_bad.stderr)
+    assert "TYPO" not in json.load(open(upd_wpath))["tasks"]
+
     # Transiently unreadable watch.json preserves cleanup_told instead of resetting hourly throttle
     open(os.path.join(cl_run, "watch.json"), "w").write("{broken")
     cl_run_watch()

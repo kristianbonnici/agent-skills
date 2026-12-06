@@ -6444,8 +6444,10 @@ ka_old=$!
 background="$background $ka_old"
 printf '%s\n' "$ka_old" > "$ka_run/keep-awake.pid"
 printf '{"keep_awake_pid": %s, "custom": "keep", "tasks": {"A": {"worktree": "/nowhere", "status": "running"}}}\n' "$ka_old" > "$ka_run/watch.json"
+chmod 0600 "$ka_run/watch.json"
 ka_args_log="$work/ka-detach-args.txt"
 ka_ps_map="$work/ka-ps-map.txt"
+ka_lstart_env="$work/ka-lstart-env.txt"
 printf '%s 10:30:00 caffeinate -i -d -t 43200\n' "$ka_old" > "$ka_ps_map"
 cat > "$work/ka-detach" <<EOF
 #!/bin/sh
@@ -6473,24 +6475,49 @@ if "-p" in args:
         except OSError:
             sys.exit(1)
         fmt = args[args.index("-o") + 1] if "-o" in args else ""
-        if "etime=" in fmt:
+        if "lstart=" in fmt:
+            with open("$ka_lstart_env", "a") as ef:
+                ef.write(f"LC_ALL={os.environ.get('LC_ALL', '')} TZ={os.environ.get('TZ', '')}\n")
+            print(f"Sun Dec  6 00:00:{int(pid) % 60:02d} 2026")
+        elif "etime=" in fmt:
             print(f"{rows[pid][0]} {rows[pid][1]}")
         elif "pid=" in fmt:
             print(pid)
 EOF
 chmod +x "$work/ka-detach" "$work/ka-ps"
-out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-live)
+# Initial observation (no renewal needed yet) records keep_awake_ident consistently ([5], [27], [28])
+ka_init_run="$work/hb-ka-init"
+mkdir -p "$ka_init_run/usage"
+printf '%s\n' '{"t": "2026-11-11T01:46:00+02:00", "providers": {"claude": {"windows": {"weekly": {"used": 10.0}}}}}' > "$ka_init_run/usage/providers.jsonl"
+printf '{"keep_awake_pid": %s, "tasks": {}}\n' "$ka_old" > "$ka_init_run/watch.json"
+printf '%s 01:00:00 caffeinate -i -d -t 43200\n' "$ka_old" > "$ka_ps_map"
+HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_init_run" --no-ledger --no-live >/dev/null
+python3 -I - "$ka_init_run/heartbeat.state.json" "$ka_old" "$ka_lstart_env" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+pid = int(sys.argv[2])
+assert d.get("keep_awake_ident") == {"pid": pid, "lstart": f"Sun Dec 6 00:00:{pid % 60:02d} 2026"}, d
+env_lines = [l.strip() for l in open(sys.argv[3]).read().splitlines() if l.strip()]
+assert env_lines and all(l == "LC_ALL=C TZ=UTC" for l in env_lines), env_lines
+EOF
+printf '%s 10:30:00 caffeinate -i -d -t 43200\n' "$ka_old" > "$ka_ps_map"
+out=$(umask 0022; HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-live)
 ka_new=$(tr -d ' \n' < "$ka_run/keep-awake.pid")
 background="$background $ka_new"
 case "$out" in *"nothing to act on"*"keep-awake up"*"keep-awake renewed: $ka_old -> $ka_new"*) ;; *) echo "ka renew output: $out"; exit 1;; esac
 grep -q "keep-awake renewed: $ka_old -> $ka_new" "$ka_run.md"
 test "$(cat "$ka_args_log")" = "caffeinate -i -d -t 43200"
-python3 -I - "$ka_run/watch.json" "$ka_new" <<'EOF'
-import json, sys
+python3 -I - "$ka_run/watch.json" "$ka_new" "$ka_run/heartbeat.state.json" <<'EOF'
+import json, os, stat, sys
 d = json.load(open(sys.argv[1]))
-assert d["keep_awake_pid"] == int(sys.argv[2]), d
+pid = int(sys.argv[2])
+assert d["keep_awake_pid"] == pid, d
 assert d["custom"] == "keep" and "A" in d["tasks"], d
+assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o600, oct(os.stat(sys.argv[1]).st_mode)
+st = json.load(open(sys.argv[3]))
+assert st.get("keep_awake_ident") == {"pid": pid, "lstart": f"Sun Dec 6 00:00:{pid % 60:02d} 2026"}, st
 EOF
+test ! -e "$ka_run/keep-awake.renewal.json"
 sleep 0.2
 if kill -0 "$ka_old" 2>/dev/null; then echo "old keep-awake pid $ka_old still running after renewal"; exit 1; fi
 kill -0 "$ka_new"
@@ -6568,11 +6595,11 @@ test ! -e "$ka_args_log"
 kill -0 "$ka_ww"
 kill "$lock_holder" 2>/dev/null || true
 wait "$lock_holder" 2>/dev/null || true
-# PID reuse guard: if recorded lstart differs from current lstart, skip renewal and never kill old PID
+# PID reuse guard: if recorded lstart differs from current lstart OR ps returns empty lstart ([5]), skip renewal and never kill old PID
 python3 -I - "$ka_run/heartbeat.state.json" "$ka_ww" <<'EOF'
-import json, sys
+import json, os, sys
 p = sys.argv[1]
-d = json.load(open(p)) if open(p) else {}
+d = json.load(open(p)) if os.path.exists(p) else {}
 d["keep_awake_ident"] = {"pid": int(sys.argv[2]), "lstart": "Sat Dec 5 10:00:00 2026"}
 json.dump(d, open(p, "w"))
 EOF
@@ -6588,20 +6615,66 @@ elif "etime=" in fmt:
 elif "pid=" in fmt:
     print("$ka_ww")
 EOF
-chmod +x "$work/ka-ps-lstart"
+cat > "$work/ka-ps-empty-lstart" <<EOF
+#!/usr/bin/env python3
+import sys
+args = sys.argv[1:]
+fmt = args[args.index("-o") + 1] if "-o" in args else ""
+if "lstart=" in fmt:
+    pass
+elif "etime=" in fmt:
+    print("11:30:00 caffeinate -i -d -t 43200")
+elif "pid=" in fmt:
+    print("$ka_ww")
+EOF
+chmod +x "$work/ka-ps-lstart" "$work/ka-ps-empty-lstart"
 rm -f "$ka_args_log"
 out=$(HEARTBEAT_PS="$work/ka-ps-lstart" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-ledger --no-live)
 case "$out" in *"keep-awake renewal skipped (pid $ka_ww start time changed)"*) ;; *) echo "ka pid reuse guard: $out"; exit 1;; esac
 test ! -e "$ka_args_log"
 kill -0 "$ka_ww"
+out=$(HEARTBEAT_PS="$work/ka-ps-empty-lstart" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-ledger --no-live)
+case "$out" in *"keep-awake renewal skipped (couldn't verify pid $ka_ww start time)"*) ;; *) echo "ka empty lstart fail-closed: $out"; exit 1;; esac
+test ! -e "$ka_args_log"
+kill -0 "$ka_ww"
+# stop_verified_caffeinate also fails closed when expected_lstart is non-empty and ps -o lstart= returns empty ([5])
+python3 -I - "$scripts/heartbeat" "$work/ka-ps-empty-lstart" "$ka_ww" <<'EOF'
+import importlib.machinery, importlib.util, os, sys
+loader = importlib.machinery.SourceFileLoader("hb_lstart_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("hb_lstart_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+pid = int(sys.argv[3])
+mod.stop_verified_caffeinate(sys.argv[2], pid, "caffeinate", "Sat Dec 5 10:00:00 2026")
+os.kill(pid, 0)
+EOF
 rm -f "$ka_run/heartbeat.state.json"
-# Launch failure fallback (and immediate-exit failure has no volatile PID so watch-wait throttles cleanly)
+# Launch failure fallback (controlled exited child instead of hardcoded 999999 [29]; live non-caffeinate PID never receives SIGTERM [24])
 printf '%s 11:30:00 caffeinate -i -d -t 43200\n' "$ka_ww" > "$ka_ps_map"
 printf '#!/bin/sh\necho "boom" >&2\nexit 127\n' > "$work/ka-detach-fail"
-printf '#!/bin/sh\necho 999999\n' > "$work/ka-detach-dead"
-chmod +x "$work/ka-detach-fail" "$work/ka-detach-dead"
+cat > "$work/ka-detach-dead" <<'EOF'
+#!/bin/sh
+/usr/bin/true &
+p=$!
+wait "$p" 2>/dev/null || true
+echo "$p"
+EOF
+sleep 60 >/dev/null 2>&1 &
+ka_bystander=$!
+background="$background $ka_bystander"
+printf '%s 00:01 python3 unrelated.py\n' "$ka_bystander" >> "$ka_ps_map"
+cat > "$work/ka-detach-bystander" <<EOF
+#!/bin/sh
+echo $ka_bystander
+EOF
+chmod +x "$work/ka-detach-fail" "$work/ka-detach-dead" "$work/ka-detach-bystander"
 out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach-fail" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-ledger --no-live)
 case "$out" in *"act on the lines below"*"note: keep-awake renewal failed"*"old pid $ka_ww left running"*) ;; *) echo "ka fail fallback: $out"; exit 1;; esac
+out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach-bystander" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_run" --no-ledger --no-live)
+case "$out" in *"new process did not stay running"*) ;; *) echo "ka bystander fail: $out"; exit 1;; esac
+sleep 0.1
+kill -0 "$ka_bystander"
+kill "$ka_bystander" 2>/dev/null || true
 out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach-dead" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/watch-wait" "$ka_run" --every 0.15 --max 5 --now)
 case "$out" in *"new process did not stay running"*) ;; *) echo "ka dead child first wake: $out"; exit 1;; esac
 out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach-dead" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/watch-wait" "$ka_run" --every 0.15 --max 0.5 --now)
@@ -6612,6 +6685,207 @@ import json, sys
 assert json.load(open(sys.argv[1]))["keep_awake_pid"] == int(sys.argv[2])
 EOF
 kill "$ka_ww" 2>/dev/null || true
+
+# Rollback on watch.json write failure ([21]): restores keep-awake.pid, stops new_pid, removes handoff, keeps old_pid alive
+ka_rb="$work/hb-ka-rollback"
+mkdir -p "$ka_rb/usage"
+sleep 60 >/dev/null 2>&1 &
+ka_rb_old=$!
+background="$background $ka_rb_old"
+printf '%s\n' "$ka_rb_old" > "$ka_rb/keep-awake.pid"
+printf '{"keep_awake_pid": %s, "tasks": {}}\n' "$ka_rb_old" > "$ka_rb/watch.json"
+printf '%s 11:30:00 caffeinate -i -d -t 43200\n' "$ka_rb_old" > "$ka_ps_map"
+python3 -I - "$scripts/heartbeat" "$ka_rb" "$work/ka-ps" "$work/ka-detach" "$ka_rb_old" <<'EOF'
+import importlib.machinery, importlib.util, json, os, sys, time
+loader = importlib.machinery.SourceFileLoader("hb_rb_mod", sys.argv[1])
+spec = importlib.util.spec_from_loader("hb_rb_mod", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+run_dir, ps_cmd, detach_bin, old_pid = sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+os.environ["HEARTBEAT_DETACH"] = detach_bin
+orig_save = mod.save_json_atomic
+spawned_new = []
+def fail_watch(path, data, indent=None):
+    if os.path.basename(path) == "keep-awake.renewal.json" and data.get("new_pid"):
+        spawned_new.append(data["new_pid"])
+    if os.path.basename(path) == "watch.json":
+        return False, "Read-only file system"
+    return orig_save(path, data, indent=indent)
+mod.save_json_atomic = fail_watch
+watch = json.load(open(os.path.join(run_dir, "watch.json")))
+ka_ident = {}
+summary, fail = mod.maybe_renew_keep_awake(run_dir, watch, ps_cmd, ka_ident)
+assert summary is None and fail and "couldn't update watch.json" in fail, (summary, fail)
+assert int(open(os.path.join(run_dir, "keep-awake.pid")).read().strip()) == old_pid
+assert not os.path.exists(os.path.join(run_dir, "keep-awake.renewal.json"))
+os.kill(old_pid, 0)
+assert spawned_new, "expected replacement pid recorded in handoff"
+time.sleep(0.2)
+try:
+    os.kill(spawned_new[-1], 0)
+    raise AssertionError(f"replacement {spawned_new[-1]} still alive after rollback")
+except ProcessLookupError:
+    pass
+EOF
+kill "$ka_rb_old" 2>/dev/null || true
+
+# Recoverable renewal handoff reconciliation across both publication boundaries, finishing, and watch-wait mid-renewal stop (Split F2)
+# Boundary 1: interrupted after writing keep-awake.pid=new_pid, before updating watch.json (still old_pid)
+ka_b1="$work/hb-ka-b1"
+mkdir -p "$ka_b1/usage"
+sleep 60 >/dev/null 2>&1 &
+ka_b1_old=$!
+sleep 60 >/dev/null 2>&1 &
+ka_b1_new=$!
+background="$background $ka_b1_old $ka_b1_new"
+printf '%s 11:30:00 caffeinate -i -d -t 43200\n%s 00:01 caffeinate -i -d -t 43200\n' "$ka_b1_old" "$ka_b1_new" > "$ka_ps_map"
+printf '%s\n' "$ka_b1_new" > "$ka_b1/keep-awake.pid"
+printf '{"keep_awake_pid": %s, "tasks": {}}\n' "$ka_b1_old" > "$ka_b1/watch.json"
+python3 -I - "$ka_b1/keep-awake.renewal.json" "$ka_b1_old" "$ka_b1_new" <<'EOF'
+import json, sys
+old_p, new_p = int(sys.argv[2]), int(sys.argv[3])
+json.dump({
+    "old_pid": old_p, "old_lstart": f"Sun Dec 6 00:00:{old_p % 60:02d} 2026",
+    "new_pid": new_p, "new_lstart": f"Sun Dec 6 00:00:{new_p % 60:02d} 2026",
+}, open(sys.argv[1], "w"))
+EOF
+HEARTBEAT_PS="$work/ka-ps" "$scripts/heartbeat" "$ka_b1" --reconcile-keep-awake >/dev/null
+sleep 0.2
+test ! -e "$ka_b1/keep-awake.renewal.json"
+test "$(tr -d ' \n' < "$ka_b1/keep-awake.pid")" = "$ka_b1_old"
+kill -0 "$ka_b1_old"
+if kill -0 "$ka_b1_new" 2>/dev/null; then echo "Split F2 boundary 1 left new_pid running"; exit 1; fi
+kill "$ka_b1_old" 2>/dev/null || true
+
+# Boundary 2: interrupted after updating watch.json=new_pid, before stopping old_pid and clearing handoff
+ka_b2="$work/hb-ka-b2"
+mkdir -p "$ka_b2/usage"
+printf '%s\n' '{"t": "2026-11-11T01:46:00+02:00", "providers": {"claude": {"windows": {"weekly": {"used": 10.0}}}}}' > "$ka_b2/usage/providers.jsonl"
+sleep 60 >/dev/null 2>&1 &
+ka_b2_old=$!
+sleep 60 >/dev/null 2>&1 &
+ka_b2_new=$!
+background="$background $ka_b2_old $ka_b2_new"
+printf '%s 11:30:00 caffeinate -i -d -t 43200\n%s 00:01 caffeinate -i -d -t 43200\n' "$ka_b2_old" "$ka_b2_new" > "$ka_ps_map"
+printf '%s\n' "$ka_b2_new" > "$ka_b2/keep-awake.pid"
+printf '{"keep_awake_pid": %s, "tasks": {}}\n' "$ka_b2_new" > "$ka_b2/watch.json"
+python3 -I - "$ka_b2/keep-awake.renewal.json" "$ka_b2_old" "$ka_b2_new" <<'EOF'
+import json, sys
+old_p, new_p = int(sys.argv[2]), int(sys.argv[3])
+json.dump({
+    "old_pid": old_p, "old_lstart": f"Sun Dec 6 00:00:{old_p % 60:02d} 2026",
+    "new_pid": new_p, "new_lstart": f"Sun Dec 6 00:00:{new_p % 60:02d} 2026",
+}, open(sys.argv[1], "w"))
+EOF
+out=$(HEARTBEAT_PS="$work/ka-ps" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$ka_b2" --no-ledger --no-live)
+case "$out" in *"nothing to act on"*"keep-awake renewed: $ka_b2_old -> $ka_b2_new"*) ;; *) echo "Split F2 boundary 2 output: $out"; exit 1;; esac
+sleep 0.2
+test ! -e "$ka_b2/keep-awake.renewal.json"
+kill -0 "$ka_b2_new"
+if kill -0 "$ka_b2_old" 2>/dev/null; then echo "Split F2 boundary 2 left old_pid running"; exit 1; fi
+python3 -I - "$ka_b2/heartbeat.state.json" "$ka_b2_new" <<'EOF'
+import json, sys
+st = json.load(open(sys.argv[1]))
+pid = int(sys.argv[2])
+assert st.get("keep_awake_ident") == {"pid": pid, "lstart": f"Sun Dec 6 00:00:{pid % 60:02d} 2026"}, st
+EOF
+kill "$ka_b2_new" 2>/dev/null || true
+
+# Finishing mode with leftover handoff: stops uncommitted new_pid and restores keep-awake.pid
+ka_bf="$work/hb-ka-bf"
+mkdir -p "$ka_bf/usage"
+sleep 60 >/dev/null 2>&1 &
+ka_bf_old=$!
+sleep 60 >/dev/null 2>&1 &
+ka_bf_new=$!
+background="$background $ka_bf_old $ka_bf_new"
+printf '%s 11:30:00 caffeinate -i -d -t 43200\n%s 00:01 caffeinate -i -d -t 43200\n' "$ka_bf_old" "$ka_bf_new" > "$ka_ps_map"
+printf '%s\n' "$ka_bf_new" > "$ka_bf/keep-awake.pid"
+printf '{"finishing": "2026-12-06T01:00:00Z", "keep_awake_pid": %s, "tasks": {}}\n' "$ka_bf_old" > "$ka_bf/watch.json"
+python3 -I - "$ka_bf/keep-awake.renewal.json" "$ka_bf_old" "$ka_bf_new" <<'EOF'
+import json, sys
+old_p, new_p = int(sys.argv[2]), int(sys.argv[3])
+json.dump({
+    "old_pid": old_p, "old_lstart": f"Sun Dec 6 00:00:{old_p % 60:02d} 2026",
+    "new_pid": new_p, "new_lstart": f"Sun Dec 6 00:00:{new_p % 60:02d} 2026",
+}, open(sys.argv[1], "w"))
+EOF
+HEARTBEAT_PS="$work/ka-ps" "$scripts/heartbeat" "$ka_bf" --reconcile-keep-awake >/dev/null
+sleep 0.2
+test ! -e "$ka_bf/keep-awake.renewal.json"
+test "$(tr -d ' \n' < "$ka_bf/keep-awake.pid")" = "$ka_bf_old"
+kill -0 "$ka_bf_old"
+if kill -0 "$ka_bf_new" 2>/dev/null; then echo "Split F2 finishing left new_pid running"; exit 1; fi
+kill "$ka_bf_old" 2>/dev/null || true
+
+# watch-wait interrupted mid-renewal (SIGTERM while heartbeat holds keep-awake.renewal.json): reconciles cleanly on exit
+ka_ww_int="$work/hb-ka-ww-int"
+mkdir -p "$ka_ww_int/usage"
+printf '%s\n' '{"t": "2026-11-11T01:46:00+02:00", "providers": {"claude": {"windows": {"weekly": {"used": 10.0}}}}}' > "$ka_ww_int/usage/providers.jsonl"
+sleep 60 >/dev/null 2>&1 &
+ka_wi_old=$!
+background="$background $ka_wi_old"
+printf '%s\n' "$ka_wi_old" > "$ka_ww_int/keep-awake.pid"
+printf '{"keep_awake_pid": %s, "tasks": {}}\n' "$ka_wi_old" > "$ka_ww_int/watch.json"
+printf '%s 11:30:00 caffeinate -i -d -t 43200\n' "$ka_wi_old" > "$ka_ps_map"
+ka_wi_ready="$work/ka-wi-ready"
+ka_wi_newfile="$work/ka-wi-new.pid"
+rm -f "$ka_wi_ready" "$ka_wi_newfile"
+cat > "$work/ka-ps-stall-mid" <<EOF
+#!/usr/bin/env python3
+import json, os, sys, time
+args = sys.argv[1:]
+rows = {}
+if os.path.exists("$ka_ps_map"):
+    for line in open("$ka_ps_map"):
+        parts = line.strip().split(None, 2)
+        if len(parts) == 3:
+            rows[parts[0]] = (parts[1], parts[2])
+if "-p" in args:
+    pid = args[args.index("-p") + 1]
+    fmt = args[args.index("-o") + 1] if "-o" in args else ""
+    ren = "$ka_ww_int/keep-awake.renewal.json"
+    if "lstart=" in fmt and os.path.exists(ren) and not os.path.exists("$ka_wi_ready"):
+        try:
+            rd = json.load(open(ren))
+            if str(rd.get("new_pid")) == pid:
+                open("$ka_wi_newfile", "w").write(pid + "\n")
+                open("$ka_wi_ready", "w").write("ready\n")
+                time.sleep(10)
+        except OSError:
+            pass
+    if pid in rows:
+        try:
+            os.kill(int(pid), 0)
+        except OSError:
+            sys.exit(1)
+        if "lstart=" in fmt:
+            print(f"Sun Dec  6 00:00:{int(pid) % 60:02d} 2026")
+        elif "etime=" in fmt:
+            print(f"{rows[pid][0]} {rows[pid][1]}")
+        elif "pid=" in fmt:
+            print(pid)
+EOF
+chmod +x "$work/ka-ps-stall-mid"
+HEARTBEAT_PS="$work/ka-ps-stall-mid" HEARTBEAT_DETACH="$work/ka-detach" HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" \
+    "$scripts/watch-wait" "$ka_ww_int" --every 1 --max 30 --now >/dev/null 2>&1 &
+ka_wi_ww=$!
+background="$background $ka_wi_ww"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+    [ -f "$ka_wi_ready" ] && break
+    sleep 0.1
+done
+test -f "$ka_wi_ready"
+ka_wi_new=$(tr -d ' \n' < "$ka_wi_newfile")
+background="$background $ka_wi_new"
+kill -TERM "$ka_wi_ww"
+wait "$ka_wi_ww" 2>/dev/null || true
+sleep 0.2
+test ! -e "$ka_ww_int/keep-awake.renewal.json"
+test "$(tr -d ' \n' < "$ka_ww_int/keep-awake.pid")" = "$ka_wi_old"
+kill -0 "$ka_wi_old"
+if kill -0 "$ka_wi_new" 2>/dev/null; then echo "watch-wait mid-renewal stop left replacement $ka_wi_new running"; exit 1; fi
+kill "$ka_wi_old" 2>/dev/null || true
 
 # watch-wait default --max is 1200 s (L-KTMG)
 status=0

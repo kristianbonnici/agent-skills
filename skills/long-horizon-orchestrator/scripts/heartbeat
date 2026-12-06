@@ -4,6 +4,7 @@ line added to the ledger. An idle wake is then this one tool call and a one-line
 to twelve calls that each re-read the orchestrator's large context.
 
 Usage: heartbeat <run directory> [--live | --no-live] [--no-ledger]
+       heartbeat <run directory> --reconcile-keep-awake
 
 It reads <run directory>/watch.json, as run-watch does, and prints:
 
@@ -90,6 +91,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -137,36 +139,49 @@ def load_json_dict(path: str) -> dict:
         return {}
 
 
-def save_json_atomic(path: str, data: dict, indent=None) -> tuple[bool, str]:
-    tmp = f"{path}.{os.getpid()}.tmp"
+def _atomic_write_text(path: str, text: str) -> tuple[bool, str]:
+    parent = os.path.dirname(path) or "."
+    base = os.path.basename(path)
+    existing_mode = None
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=indent)
-            if indent is not None:
-                fh.write("\n")
+        existing_mode = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        return False, str(e)
+    fd = None
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{base}.", suffix=".tmp", dir=parent)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = None
+            fh.write(text)
+            fh.flush()
+            if existing_mode is not None:
+                os.fchmod(fh.fileno(), existing_mode)
         os.replace(tmp, path)
         return True, ""
     except OSError as e:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
         return False, str(e)
+
+
+def save_json_atomic(path: str, data: dict, indent=None) -> tuple[bool, str]:
+    text = json.dumps(data, indent=indent) + ("\n" if indent is not None else "")
+    return _atomic_write_text(path, text)
 
 
 def write_text_atomic(path: str, text: str) -> tuple[bool, str]:
-    tmp = f"{path}.{os.getpid()}.tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.replace(tmp, path)
-        return True, ""
-    except OSError as e:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        return False, str(e)
+    return _atomic_write_text(path, text)
 
 
 def parse_etime(s: str):
@@ -271,8 +286,9 @@ def ps_proc_info(ps_cmd: str, pid: int):
 
 
 def ps_proc_lstart(ps_cmd: str, pid: int) -> str:
-    """Return normalized lstart string for pid via ps, or '' if unavailable."""
-    out = run([ps_cmd, "-ww", "-p", str(pid), "-o", "lstart="], timeout=10)
+    """Return normalized C-locale UTC lstart string for pid via ps, or '' if unavailable."""
+    env = dict(os.environ, LC_ALL="C", TZ="UTC")
+    out = run([ps_cmd, "-ww", "-p", str(pid), "-o", "lstart="], timeout=10, env=env)
     for line in out.splitlines():
         s = " ".join(line.split())
         if s:
@@ -313,27 +329,175 @@ def watch_file_sig(path: str):
         return None
 
 
-def stop_verified_caffeinate(ps_cmd: str, pid: int, caffeinate_bin: str, expected_lstart: str = "") -> None:
-    """Send SIGTERM to pid only after confirming it is still the same caffeinate -t process."""
+def verified_caffeinate_lstart(ps_cmd: str, pid, caffeinate_bin: str, expected_lstart: str = "") -> tuple[bool, str]:
+    """Return (matched, cur_lstart) for pid as a running caffeinate -t process.
+    When expected_lstart is non-empty, requires a positive lstart match (fails closed on empty lstart)."""
+    if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0):
+        return False, ""
     info = ps_proc_info(ps_cmd, pid)
     if info is None or parse_caffeinate_args(info[1], caffeinate_bin) is None:
+        return False, ""
+    cur_lstart = ps_proc_lstart(ps_cmd, pid)
+    if expected_lstart and (not cur_lstart or cur_lstart != expected_lstart):
+        return False, cur_lstart
+    return True, cur_lstart
+
+
+def stop_verified_caffeinate(ps_cmd: str, pid: int, caffeinate_bin: str, expected_lstart: str = "") -> None:
+    """Send SIGTERM to pid only after confirming it is still the same caffeinate -t process."""
+    matched, _ = verified_caffeinate_lstart(ps_cmd, pid, caffeinate_bin, expected_lstart)
+    if not matched:
         return
-    if expected_lstart:
-        cur_lstart = ps_proc_lstart(ps_cmd, pid)
-        if cur_lstart and cur_lstart != expected_lstart:
-            return
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:
         pass
 
 
+def _read_pid_file(path: str):
+    try:
+        raw = open(path, encoding="utf-8").read().strip().split()[:1]
+        val = int(raw[0]) if raw else -1
+        return val if val > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _remove_file_quiet(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def reconcile_keep_awake_renewal(run_dir: str, watch: dict, ps_cmd: str, ka_ident: dict) -> tuple:
+    """Reconcile an interrupted keep-awake renewal handoff (<run directory>/keep-awake.renewal.json).
+    Uses watch.json's keep_awake_pid as the commit point: rolls forward when watch.json already moved
+    to new_pid, rolls back to old_pid when watch.json still holds old_pid and old_pid is alive, or
+    promotes new_pid if old_pid died while the run is active. Always stops any redundant verified
+    caffeinate so at most one tracked keep-awake remains.
+    Returns (summary_note, failure_note, done_for_tick)."""
+    renewal_path = os.path.join(run_dir, "keep-awake.renewal.json")
+    if not os.path.exists(renewal_path):
+        return None, None, False
+    rw_lock, lock_err = acquire_watch_lock(run_dir)
+    if rw_lock is None:
+        return None, f"note: keep-awake renewal reconciliation failed (couldn't lock run-watch.lock: {lock_err})", True
+    try:
+        if not os.path.exists(renewal_path):
+            return None, None, False
+        renewal = load_json_dict(renewal_path)
+        if not renewal:
+            _remove_file_quiet(renewal_path)
+            return None, None, False
+        watch_path = os.path.join(run_dir, "watch.json")
+        pid_path = os.path.join(run_dir, "keep-awake.pid")
+        latest = load_json_dict(watch_path)
+        if not latest:
+            return None, "note: keep-awake renewal reconciliation skipped (watch.json unreadable)", True
+        caffeinate_bin = os.environ.get("HEARTBEAT_CAFFEINATE", "caffeinate")
+        old_pid = renewal.get("old_pid")
+        old_lstart = renewal.get("old_lstart") if isinstance(renewal.get("old_lstart"), str) else ""
+        new_pid = renewal.get("new_pid")
+        new_lstart = renewal.get("new_lstart") if isinstance(renewal.get("new_lstart"), str) else ""
+        cur_pid = latest.get("keep_awake_pid")
+        old_ok, cur_old_lstart = verified_caffeinate_lstart(ps_cmd, old_pid, caffeinate_bin, old_lstart)
+        new_ok, cur_new_lstart = verified_caffeinate_lstart(ps_cmd, new_pid, caffeinate_bin, new_lstart)
+        eff_old_lstart = old_lstart or cur_old_lstart
+        eff_new_lstart = new_lstart or cur_new_lstart
+        if latest.get("finishing") or latest.get("finished"):
+            if cur_pid == new_pid:
+                if _read_pid_file(pid_path) == old_pid:
+                    write_text_atomic(pid_path, f"{new_pid}\n")
+                if old_ok:
+                    stop_verified_caffeinate(ps_cmd, old_pid, caffeinate_bin, eff_old_lstart)
+                watch.clear()
+                watch.update(latest)
+                if new_ok and eff_new_lstart:
+                    ka_ident.clear()
+                    ka_ident.update({"pid": new_pid, "lstart": eff_new_lstart})
+            else:
+                if cur_pid == old_pid and _read_pid_file(pid_path) == new_pid:
+                    write_text_atomic(pid_path, f"{old_pid}\n")
+                if new_ok:
+                    stop_verified_caffeinate(ps_cmd, new_pid, caffeinate_bin, eff_new_lstart)
+                watch.clear()
+                watch.update(latest)
+            _remove_file_quiet(renewal_path)
+            return None, None, True
+        if cur_pid == new_pid:
+            if _read_pid_file(pid_path) != new_pid:
+                pid_ok, pid_err = write_text_atomic(pid_path, f"{new_pid}\n")
+                if not pid_ok:
+                    clean_err = pid_err.split(":", 1)[0] if pid_err else "write error"
+                    return None, f"note: keep-awake renewal reconciliation failed (couldn't write keep-awake.pid: {clean_err})", True
+            watch.clear()
+            watch.update(latest)
+            if new_ok and eff_new_lstart:
+                ka_ident.clear()
+                ka_ident.update({"pid": new_pid, "lstart": eff_new_lstart})
+            if old_ok:
+                stop_verified_caffeinate(ps_cmd, old_pid, caffeinate_bin, eff_old_lstart)
+            _remove_file_quiet(renewal_path)
+            return f"keep-awake renewed: {old_pid} -> {new_pid}", None, True
+        if cur_pid == old_pid:
+            if old_ok:
+                if _read_pid_file(pid_path) != old_pid:
+                    pid_ok, pid_err = write_text_atomic(pid_path, f"{old_pid}\n")
+                    if not pid_ok:
+                        clean_err = pid_err.split(":", 1)[0] if pid_err else "write error"
+                        return None, f"note: keep-awake renewal reconciliation failed (couldn't restore keep-awake.pid: {clean_err})", True
+                if new_ok:
+                    stop_verified_caffeinate(ps_cmd, new_pid, caffeinate_bin, eff_new_lstart)
+                watch.clear()
+                watch.update(latest)
+                if eff_old_lstart:
+                    ka_ident.clear()
+                    ka_ident.update({"pid": old_pid, "lstart": eff_old_lstart})
+                _remove_file_quiet(renewal_path)
+                return None, None, False
+            if new_ok:
+                pid_ok, pid_err = write_text_atomic(pid_path, f"{new_pid}\n")
+                if not pid_ok:
+                    clean_err = pid_err.split(":", 1)[0] if pid_err else "write error"
+                    return None, f"note: keep-awake renewal reconciliation failed (couldn't write keep-awake.pid: {clean_err})", True
+                latest["keep_awake_pid"] = new_pid
+                watch_ok, watch_err = save_json_atomic(watch_path, latest, indent=2)
+                if not watch_ok:
+                    clean_err = watch_err.split(":", 1)[0] if watch_err else "write error"
+                    return None, f"note: keep-awake renewal reconciliation failed (couldn't update watch.json: {clean_err})", True
+                watch.clear()
+                watch.update(latest)
+                if eff_new_lstart:
+                    ka_ident.clear()
+                    ka_ident.update({"pid": new_pid, "lstart": eff_new_lstart})
+                _remove_file_quiet(renewal_path)
+                return f"keep-awake renewed: {old_pid} -> {new_pid}", None, True
+            if _read_pid_file(pid_path) == new_pid:
+                write_text_atomic(pid_path, f"{old_pid}\n")
+            _remove_file_quiet(renewal_path)
+            return None, None, True
+        if new_ok:
+            stop_verified_caffeinate(ps_cmd, new_pid, caffeinate_bin, eff_new_lstart)
+        watch.clear()
+        watch.update(latest)
+        _remove_file_quiet(renewal_path)
+        return None, None, False
+    finally:
+        rw_lock.close()
+
+
 def maybe_renew_keep_awake(run_dir: str, watch: dict, ps_cmd: str, ka_ident: dict):
     """Auto-renew a running caffeinate -t keep-awake when under 2 hours remain and the run is active.
-    Acquires run-watch.lock before launching (failing closed if lock cannot be taken), verifies process
-    start identity to guard against PID reuse, stops failed/aborted replacements cleanly, and avoids
-    volatile PIDs/temp paths in failure notes so watch-wait deduplicates them cleanly.
-    Returns (summary_note, failure_note)."""
+    Reconciles any interrupted renewal handoff first (even while finishing/finished), acquires
+    run-watch.lock before launching (failing closed if lock cannot be taken), verifies process start
+    identity to guard against PID reuse (requiring a positive lstart match when recorded), records a
+    recoverable renewal handoff before updating keep-awake.pid and watch.json, never signals an
+    unverified PID, and avoids volatile PIDs/temp paths in failure notes so watch-wait deduplicates
+    them cleanly. Returns (summary_note, failure_note)."""
+    rec_summary, rec_fail, rec_done = reconcile_keep_awake_renewal(run_dir, watch, ps_cmd, ka_ident)
+    if rec_done or rec_fail or rec_summary:
+        return rec_summary, rec_fail
     if not watch or watch.get("finishing") or watch.get("finished"):
         return None, None
     old_pid = watch.get("keep_awake_pid")
@@ -348,18 +512,24 @@ def maybe_renew_keep_awake(run_dir: str, watch: dict, ps_cmd: str, ka_ident: dic
     if elapsed_s is None or parsed is None:
         return None, None
     old_lstart = ps_proc_lstart(ps_cmd, old_pid)
-    if (isinstance(ka_ident, dict) and ka_ident.get("pid") == old_pid
-            and isinstance(ka_ident.get("lstart"), str) and ka_ident["lstart"]
-            and old_lstart and old_lstart != ka_ident["lstart"]):
-        return None, f"note: keep-awake renewal skipped (pid {old_pid} start time changed); old pid {old_pid} left untouched"
+    recorded_lstart = (ka_ident.get("lstart")
+                       if isinstance(ka_ident, dict) and ka_ident.get("pid") == old_pid
+                       and isinstance(ka_ident.get("lstart"), str) and ka_ident["lstart"]
+                       else "")
+    if recorded_lstart:
+        if not old_lstart:
+            return None, f"note: keep-awake renewal skipped (couldn't verify pid {old_pid} start time); old pid {old_pid} left untouched"
+        if old_lstart != recorded_lstart:
+            return None, f"note: keep-awake renewal skipped (pid {old_pid} start time changed); old pid {old_pid} left untouched"
+    elif old_lstart:
+        ka_ident.clear()
+        ka_ident.update({"pid": old_pid, "lstart": old_lstart})
     flags, timeout_s = parsed
     if timeout_s - elapsed_s >= KEEP_AWAKE_RENEW_S:
-        if old_lstart and (ka_ident.get("pid") != old_pid or not ka_ident.get("lstart")):
-            ka_ident.clear()
-            ka_ident.update({"pid": old_pid, "lstart": old_lstart})
         return None, None
     watch_path = os.path.join(run_dir, "watch.json")
     pid_path = os.path.join(run_dir, "keep-awake.pid")
+    renewal_path = os.path.join(run_dir, "keep-awake.renewal.json")
     rw_lock, lock_err = acquire_watch_lock(run_dir)
     if rw_lock is None:
         return None, f"note: keep-awake renewal failed (couldn't lock run-watch.lock: {lock_err}); old pid {old_pid} left running"
@@ -386,19 +556,32 @@ def maybe_renew_keep_awake(run_dir: str, watch: dict, ps_cmd: str, ka_ident: dic
             new_pid = -1
         if new_pid <= 0 or new_pid == old_pid:
             return None, f"note: keep-awake renewal failed (bad detach pid output); old pid {old_pid} left running"
+        handoff = {"old_pid": old_pid, "old_lstart": old_lstart, "new_pid": new_pid, "new_lstart": ""}
+        hand_ok, hand_err = save_json_atomic(renewal_path, handoff)
+        if not hand_ok:
+            time.sleep(0.05)
+            stop_verified_caffeinate(ps_cmd, new_pid, caffeinate_bin)
+            clean_err = hand_err.split(":", 1)[0] if hand_err else "write error"
+            return None, f"note: keep-awake renewal failed (couldn't write keep-awake.renewal.json: {clean_err}); old pid {old_pid} left running"
         time.sleep(0.05)
         new_info = ps_proc_info(ps_cmd, new_pid)
         if new_info is None or parse_caffeinate_args(new_info[1], caffeinate_bin) is None:
-            try:
-                os.kill(new_pid, signal.SIGTERM)
-            except OSError:
-                pass
+            _remove_file_quiet(renewal_path)
             return None, f"note: keep-awake renewal failed (new process did not stay running); old pid {old_pid} left running"
         new_lstart = ps_proc_lstart(ps_cmd, new_pid)
+        if new_lstart:
+            handoff["new_lstart"] = new_lstart
+            hand_ok, hand_err = save_json_atomic(renewal_path, handoff)
+            if not hand_ok:
+                stop_verified_caffeinate(ps_cmd, new_pid, caffeinate_bin, new_lstart)
+                _remove_file_quiet(renewal_path)
+                clean_err = hand_err.split(":", 1)[0] if hand_err else "write error"
+                return None, f"note: keep-awake renewal failed (couldn't write keep-awake.renewal.json: {clean_err}); old pid {old_pid} left running"
         if watch_file_sig(watch_path) != sig_before:
             latest = load_json_dict(watch_path)
             if not latest or latest.get("finishing") or latest.get("finished") or latest.get("keep_awake_pid") != old_pid:
                 stop_verified_caffeinate(ps_cmd, new_pid, caffeinate_bin, new_lstart)
+                _remove_file_quiet(renewal_path)
                 return None, None
         prev_pid_file = None
         try:
@@ -409,28 +592,31 @@ def maybe_renew_keep_awake(run_dir: str, watch: dict, ps_cmd: str, ka_ident: dic
         pid_ok, pid_err = write_text_atomic(pid_path, f"{new_pid}\n")
         if not pid_ok:
             stop_verified_caffeinate(ps_cmd, new_pid, caffeinate_bin, new_lstart)
+            _remove_file_quiet(renewal_path)
             clean_err = pid_err.split(":", 1)[0] if pid_err else "write error"
             return None, f"note: keep-awake renewal failed (couldn't write keep-awake.pid: {clean_err}); old pid {old_pid} left running"
         latest["keep_awake_pid"] = new_pid
         watch_ok, watch_err = save_json_atomic(watch_path, latest, indent=2)
         if not watch_ok:
+            restored = True
             if prev_pid_file is not None:
-                write_text_atomic(pid_path, prev_pid_file)
+                restored, _ = write_text_atomic(pid_path, prev_pid_file)
             else:
-                try:
-                    os.remove(pid_path)
-                except OSError:
-                    pass
+                _remove_file_quiet(pid_path)
             stop_verified_caffeinate(ps_cmd, new_pid, caffeinate_bin, new_lstart)
+            if restored:
+                _remove_file_quiet(renewal_path)
             clean_err = watch_err.split(":", 1)[0] if watch_err else "write error"
             return None, f"note: keep-awake renewal failed (couldn't update watch.json: {clean_err}); old pid {old_pid} left running"
         watch.clear()
         watch.update(latest)
         ka_ident.clear()
-        ka_ident.update({"pid": new_pid, "lstart": new_lstart})
+        if new_lstart:
+            ka_ident.update({"pid": new_pid, "lstart": new_lstart})
+        stop_verified_caffeinate(ps_cmd, old_pid, caffeinate_bin, old_lstart)
+        _remove_file_quiet(renewal_path)
     finally:
         rw_lock.close()
-    stop_verified_caffeinate(ps_cmd, old_pid, caffeinate_bin, old_lstart)
     return f"keep-awake renewed: {old_pid} -> {new_pid}", None
 
 
@@ -448,9 +634,9 @@ def same_reset_window(prev_resets, cur_resets, weekly: bool = False) -> bool:
     return False
 
 
-def run(cmd, timeout=60):
+def run(cmd, timeout=60, env=None):
     try:
-        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
         return done.stdout
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -906,12 +1092,50 @@ def parse_iso(s):
 def main(argv):
     args = [a for a in argv if not a.startswith("--")]
     flags = {a for a in argv if a.startswith("--")}
-    if len(args) != 1 or not os.path.isdir(args[0]) or flags - {"--live", "--no-live", "--no-ledger"} or {"--live", "--no-live"} <= flags:
+    reconcile_only = "--reconcile-keep-awake" in flags
+    if (len(args) != 1 or not os.path.isdir(args[0])
+            or (reconcile_only and flags != {"--reconcile-keep-awake"})
+            or (not reconcile_only and (flags - {"--live", "--no-live", "--no-ledger"} or {"--live", "--no-live"} <= flags))):
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 2
     run_dir = os.path.abspath(args[0])
     # one at a time per run (a scheduled heartbeat and watch-wait's loop), so run-watch's state stays whole
     lock = open(os.path.join(run_dir, "heartbeat.lock"), "a+")
+    if reconcile_only:
+        deadline = time.monotonic() + WATCH_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                pass
+            except OSError as e:
+                if e.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK, errno.EINTR):
+                    lock.close()
+                    return 0
+            left = deadline - time.monotonic()
+            if left <= 0:
+                lock.close()
+                return 0
+            time.sleep(min(WATCH_LOCK_POLL_S, left))
+        try:
+            watch = load_json_dict(os.path.join(run_dir, "watch.json"))
+            ps_cmd = os.environ.get("HEARTBEAT_PS", "ps")
+            hb_state_path = os.path.join(run_dir, "heartbeat.state.json")
+            hb_state_early = load_json_dict(hb_state_path)
+            ka_ident = dict(hb_state_early.get("keep_awake_ident")) if isinstance(hb_state_early.get("keep_awake_ident"), dict) else {}
+            ka_ident_before = dict(ka_ident)
+            rec_summary, rec_fail, _ = reconcile_keep_awake_renewal(run_dir, watch, ps_cmd, ka_ident)
+            if ka_ident != ka_ident_before:
+                hb_state_early["keep_awake_ident"] = ka_ident
+                save_json_atomic(hb_state_path, hb_state_early)
+            if rec_summary:
+                print(rec_summary)
+            if rec_fail:
+                print(rec_fail)
+        finally:
+            lock.close()
+        return 0
     fcntl.flock(lock, fcntl.LOCK_EX)
     try:
         watch = json.load(open(os.path.join(run_dir, "watch.json")))

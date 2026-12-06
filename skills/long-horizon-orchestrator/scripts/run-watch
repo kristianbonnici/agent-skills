@@ -6,7 +6,7 @@ what to do with each line.
 Usage: run-watch <run directory> [--watch <file>|-] [--as <computer>]
        run-watch <run directory> --forget-session <task>   (a task moved to a new thread: forget its log, under the lock)
        run-watch <run directory> --ack-once <id[,id...]>   (acknowledge delivered local one-time lines, under the lock)
-       run-watch <run directory> --update-watch <JSON|->   (merge a JSON patch into watch.json atomically, under run-watch.lock; null deletes a key)
+       run-watch <run directory> --update-watch <JSON|->   (merge a JSON patch into watch.json atomically, under run-watch.lock; null deletes a key; new tasks require 'worktree' or 'thread')
 
 It reads <run directory>/watch.json (or --watch), which the orchestrator writes in Prepare and
 adds each task to at launch:
@@ -185,8 +185,10 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -861,11 +863,51 @@ def load_json(path: str):
         return None
 
 
+def task_watched_paths(task: dict, tid: str, run_dir: str, log: str | None, kind: str | None, calls: dict | None = None):
+    session_dir = os.path.splitext(log)[0] if log and kind != "antigravity" else None
+    gdir = git_dir(task["worktree"])
+    watched = [task["worktree"], os.path.join(run_dir, tid), session_dir, gdir]
+    if calls:
+        watched += [c.get("output") for c in calls.values() if c.get("output")]
+    skip_logs = [log, log + "-wal"] if (kind == "antigravity" and log) else ([log] if log else [])
+    return watched, skip_logs
+
+
+def _atomic_write_text(path: str, text: str) -> None:
+    parent = os.path.dirname(path) or "."
+    base = os.path.basename(path)
+    existing_mode = None
+    try:
+        existing_mode = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        pass
+    fd = None
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{base}.", suffix=".tmp", dir=parent)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = None
+            fh.write(text)
+            fh.flush()
+            if existing_mode is not None:
+                os.fchmod(fh.fileno(), existing_mode)
+        os.replace(tmp, path)
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        raise
+
+
 def save_state(path: str, state: dict) -> None:
-    tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w") as f:
-        json.dump(state, f)
-    os.replace(tmp, path)
+    _atomic_write_text(path, json.dumps(state))
 
 
 def rate_since(samples: list, cpu_now: float, t_now: float, window_s: float):
@@ -1228,13 +1270,14 @@ def local_one_time(line: str) -> bool:
 
 
 def merge_watch_patch(base: dict, patch: dict) -> dict:
-    """Recursively merge a JSON object patch into base (null deletes a key)."""
+    """Recursively merge a JSON object patch into base (RFC 7396: null deletes a key)."""
     out = dict(base)
     for k, v in patch.items():
         if v is None:
             out.pop(k, None)
-        elif isinstance(v, dict) and isinstance(out.get(k), dict):
-            out[k] = merge_watch_patch(out[k], v)
+        elif isinstance(v, dict):
+            cur = out.get(k)
+            out[k] = merge_watch_patch(cur if isinstance(cur, dict) else {}, v)
         else:
             out[k] = v
     return out
@@ -1354,18 +1397,27 @@ def main(argv: list[str]) -> int:
             if cur is None and os.path.exists(wpath) or cur is not None and not isinstance(cur, dict):
                 print(f"run-watch: {wpath} can't be read: nothing changed", file=sys.stderr)
                 return 1
+            if "tasks" in patch and patch["tasks"] is not None:
+                if not isinstance(patch["tasks"], dict):
+                    print("run-watch: --update-watch expects 'tasks' to be a JSON object", file=sys.stderr)
+                    return 2
+                existing_tasks = (cur or {}).get("tasks") if isinstance((cur or {}).get("tasks"), dict) else {}
+                for tid, tv in patch["tasks"].items():
+                    if tv is None:
+                        continue
+                    if not isinstance(tv, dict):
+                        print(f"run-watch: --update-watch expects task '{tid}' to be a JSON object or null", file=sys.stderr)
+                        return 2
+                    if tid not in existing_tasks:
+                        has_wt = isinstance(tv.get("worktree"), str) and bool(tv["worktree"].strip())
+                        has_thr = isinstance(tv.get("thread"), str) and bool(tv["thread"].strip())
+                        if not (has_wt or has_thr):
+                            print(f"run-watch: --update-watch refuses unknown task '{tid}' without 'worktree' or 'thread'", file=sys.stderr)
+                            return 2
             updated = merge_watch_patch(cur or {}, patch)
-            tmp = f"{wpath}.{os.getpid()}.tmp"
             try:
-                with open(tmp, "w", encoding="utf-8") as fh:
-                    json.dump(updated, fh, indent=2)
-                    fh.write("\n")
-                os.replace(tmp, wpath)
+                _atomic_write_text(wpath, json.dumps(updated, indent=2) + "\n")
             except OSError as e:
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
                 print(f"run-watch: couldn't write {wpath}: {e}", file=sys.stderr)
                 return 1
         finally:
@@ -1511,6 +1563,7 @@ def main(argv: list[str]) -> int:
             blind_told.add(tid)
     reports_by_task = {}
     task_log_mtime = {}
+    task_watch_meta = {}
     for tid, task in tasks.items():
         launched = parse_time(task.get("launched")) or started
         harness = str(task.get("harness") or "").lower()
@@ -1570,14 +1623,11 @@ def main(argv: list[str]) -> int:
             task_log_mtime[tid] = max((os.path.getmtime(p) for p in logs if os.path.exists(p)), default=0.0)
         elif log and os.path.exists(log):
             task_log_mtime[tid] = os.path.getmtime(log)
+        task_watch_meta[tid] = (log, kind)
         if not running:
             continue
-        session_dir = os.path.splitext(log)[0] if log and kind != "antigravity" else None
-        gdir = git_dir(task["worktree"])
-        watched = [task["worktree"], os.path.join(run_dir, tid), session_dir, gdir]
-        watched += [c.get("output") for c in calls.values() if c.get("output")]
+        watched, skip_logs = task_watched_paths(task, tid, run_dir, log, kind, calls)
         log_time = task_log_mtime.get(tid, 0.0)
-        skip_logs = [log, log + "-wal"] if (kind == "antigravity" and log) else ([log] if log else [])
         wrote = changed_within(watched, HANG_MIN * 60, skip=skip_logs)
         quiet = not wrote and now() - log_time > QUIET_MIN * 60 and not changed_within(watched, QUIET_MIN * 60, skip=skip_logs)
         findings[tid] = {"calls": calls, "starts": starts, "wrote": wrote, "quiet": quiet, "log": log_time, "kind": kind}
@@ -1814,7 +1864,7 @@ def main(argv: list[str]) -> int:
     if isinstance(pid, int) and "caffeinate" not in procs.get(pid, {}).get("args", ""):
         summary["keep_awake"] = "DOWN"
         if not finishing:
-            lines.append(f"keep-awake: caffeinate pid {pid} isn't running: start it again with scripts/detach and record the new pid in watch.json and the ledger"
+            lines.append(f"keep-awake: caffeinate pid {pid} isn't running: start it again with scripts/detach and record the new pid in watch.json (via --update-watch) and the ledger"
                          if as_computer is None else
                          f"keep-awake: caffeinate pid {pid} isn't running: start it again with scripts/detach there and record the new pid in "
                          f"{os.path.join(run_dir, 'keep-awake.pid')} there and the ledger")
@@ -1961,15 +2011,16 @@ def main(argv: list[str]) -> int:
             log = run(["git", "-C", task["worktree"], "log", "-g", "--date=iso-strict", "--format=%H%x09%gd%x09%gs", "HEAD"])
             for line in log.splitlines():
                 f = line.split("\t", 2)
-                if len(f) < 3 or not f[2].startswith("commit"):
+                if len(f) < 3:
                     continue
                 t = parse_time(re.sub(r"^.*@\{(.*)\}$", r"\1", f[1]))
-                if t and t >= launched - 60:
-                    if t > merged_times.get(tid, 0.0):
-                        merged_times[tid] = t
-                    if "c" + f[0] not in seen:
-                        subject = f[2].split(":", 1)[1].strip() if ":" in f[2] else f[2]
-                        out.append((t, "c" + f[0], f"commit {tid} {iso(t)} {f[0][:10]} {short(subject, 70)}"))
+                if not (t and t >= launched - 60):
+                    continue
+                if t > merged_times.get(tid, 0.0):
+                    merged_times[tid] = t
+                if f[2].startswith("commit") and "c" + f[0] not in seen:
+                    subject = f[2].split(":", 1)[1].strip() if ":" in f[2] else f[2]
+                    out.append((t, "c" + f[0], f"commit {tid} {iso(t)} {f[0][:10]} {short(subject, 70)}"))
         repo, branch = watch.get("repo"), watch.get("integration_branch")
         if repo and branch and task.get("branch") and os.path.isdir(repo):
             log = run(["git", "-C", repo, "log", "-g", "--date=iso-strict", "--format=%H%x09%gd%x09%gs", "refs/heads/" + branch])
@@ -2033,12 +2084,27 @@ def main(argv: list[str]) -> int:
                         if isinstance(k, str) and k in tasks and isinstance(v, (int, float)) and not isinstance(v, bool)}
         cleanup_seen = {k: float(v) for k, v in raw_cleanup_seen.items()
                         if isinstance(k, str) and k in tasks and isinstance(v, (int, float)) and not isinstance(v, bool)}
+    self_chain = set()
+    up_pid = os.getpid()
+    while up_pid in procs and up_pid not in self_chain:
+        self_chain.add(up_pid)
+        up_pid = procs[up_pid]["ppid"]
+    infra_pids = descendants([p for p in (watch.get("keep_awake_pid"), sampler_pid) if isinstance(p, int)], kids) | self_chain
+    cleanup_eligible: set[str] = set()
     if watch_readable and isinstance(watch.get("tasks"), dict) and not watch.get("finished"):
         cleanup_s = CLEANUP_MIN * 60
         for tid, task in sorted(tasks.items()):
             wt = task.get("worktree")
             if task.get("status") != "merged" or task.get("cleaned") or not wt or not os.path.lexists(wt):
                 cleanup_told.pop(tid, None)
+                cleanup_seen.pop(tid, None)
+                continue
+            task_run_dir = os.path.join(run_dir, tid)
+            named_pids = [q for q, p in procs.items() if q not in infra_pids
+                          and (names_path(p["args"], wt) or names_path(p["args"], task_run_dir))]
+            mpids = (task_procs.get(tid, set()) | descendants(named_pids, kids)) & set(procs) - infra_pids
+            has_live_work = any((not agent_cli(procs[p])) or recent_cpu(p) >= BUSY_SHARE or gpu_moved(p) for p in mpids)
+            if has_live_work:
                 cleanup_seen.pop(tid, None)
                 continue
             candidates = []
@@ -2065,16 +2131,38 @@ def main(argv: list[str]) -> int:
                     cleanup_seen[tid] = round(t_now, 1)
             elapsed = t_now - end_t
             if elapsed >= cleanup_s:
+                log_p, kind_p = task_watch_meta.get(tid, (None, None))
+                watched_cl, skip_cl = task_watched_paths(task, tid, run_dir, log_p, kind_p)
+                if changed_within(watched_cl, cleanup_s, skip=skip_cl):
+                    cleanup_seen.pop(tid, None)
+                    continue
+                cleanup_eligible.add(tid)
                 last_told = cleanup_told.get(tid)
                 if last_told is None or (t_now - last_told) >= CLEANUP_REMIND_S:
                     lines.append(
                         f"cleanup {tid}: merged worktree {wt} still exists ({elapsed / 60:.0f} min since last activity at {hm(end_t)}); "
-                        "remove worktree, branch, scratch and harness temp, then set \"cleaned\" in watch.json"
+                        "remove worktree, branch, scratch and harness temp, then set \"cleaned\" in watch.json via --update-watch"
                     )
                     cleanup_told[tid] = round(t_now, 1)
     elif watch.get("finished"):
         cleanup_told.clear()
         cleanup_seen.clear()
+
+    def cleanup_line_valid(line: str) -> bool:
+        if not line.startswith("cleanup "):
+            return True
+        if not watch_readable:
+            return True
+        if watch.get("finished"):
+            return False
+        parts = line.split()
+        if len(parts) < 2:
+            return False
+        tid = parts[1].rstrip(":")
+        if as_computer is None and len(parts) >= 4 and parts[2] == "on":
+            tinfo = all_tasks.get(tid)
+            return isinstance(tinfo, dict) and tinfo.get("status") == "merged" and not tinfo.get("cleaned")
+        return tid in cleanup_eligible
 
     # The other computers' checks: their lines, each naming the computer, their times for times.log, and
     # their tasks' blind state; a computer that gave nothing is one line, and its tasks are blind as before.
@@ -2093,7 +2181,9 @@ def main(argv: list[str]) -> int:
             # were printed already; the others are new, or a lost result's
             for oid, line in payload.get("once", []):
                 if oid not in acks.get(name, []):
-                    lines.append(on_computer(" ".join(line.split("\n")), name))
+                    tagged = on_computer(" ".join(line.split("\n")), name)
+                    if cleanup_line_valid(tagged):
+                        lines.append(tagged)
             new_acks[name] = [oid for oid, _ in payload.get("once", [])]
             for line in payload["lines"]:
                 lines.append(on_computer(" ".join(line.split("\n")), name))
@@ -2177,7 +2267,7 @@ def main(argv: list[str]) -> int:
         ack = {a for a in watch["ack"] if isinstance(a, str)} if isinstance(watch.get("ack"), list) else set()
         once = [p for p in (state.get("once") if isinstance(state.get("once"), list) else [])
                 if isinstance(p, list) and len(p) == 2 and all(isinstance(x, str) for x in p) and ONCE_ID.fullmatch(p[0])
-                and p[0] not in ack]   # only what the orchestrator's run-watch will read (a damaged entry is left out)
+                and p[0] not in ack and cleanup_line_valid(p[1])]   # only what the orchestrator's run-watch will read (a damaged or stale entry is left out)
         seq = state.get("once_seq")
         seq = seq if isinstance(seq, int) and not isinstance(seq, bool) and 0 <= seq < 10 ** 8 else 0   # IDs stay ONCE_ID-shaped
         every = [] if "ack" in watch else lines
@@ -2211,7 +2301,8 @@ def main(argv: list[str]) -> int:
     else:
         # Pending local one-time lines from an earlier interrupted heartbeat/watcher stay queued until delivered.
         prev_once = [p for p in (state.get("local_once") if isinstance(state.get("local_once"), list) else [])
-                     if isinstance(p, list) and len(p) == 2 and all(isinstance(x, str) for x in p) and ONCE_ID.fullmatch(p[0])]
+                     if isinstance(p, list) and len(p) == 2 and all(isinstance(x, str) for x in p) and ONCE_ID.fullmatch(p[0])
+                     and cleanup_line_valid(p[1])]
         out_lines = [line for _, line in prev_once] + lines
         defer_ack_path = os.environ.get("RUN_WATCH_DEFER_ACK")
         if defer_ack_path:
