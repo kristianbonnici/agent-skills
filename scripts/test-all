@@ -5,8 +5,8 @@ Discovers every executable tests/*-test dynamically, runs ./scripts/doctor --all
 unless --skip-doctor (or --only without doctor) is given, skips standalone suites
 already covered by an included umbrella suite (e.g. run-watch-test and
 run-watch-ssh-test when orchestrator-scripts-test is selected), starts the slowest
-suites first, captures output per suite, and cleans up child process groups on
-SIGINT/SIGTERM.
+suites first, captures output per suite, and cleans up child process groups and
+owned descendant sessions on SIGINT/SIGTERM, --fail-fast, or stray orphans.
 """
 from __future__ import annotations
 
@@ -39,6 +39,11 @@ HEAVY_FIRST = (
     "run-watch-test",
     "run-watch-ssh-test",
 )
+
+# Grace period after SIGTERM before escalating to SIGKILL (enough for nested supervisors
+# like orchestrator-scripts-test to finish their own cleanup; exits early once all are gone).
+DEFAULT_KILL_GRACE_SECONDS = 5.0
+ORPHAN_GRACE_SECONDS = 0.5
 
 
 def repo_root() -> str:
@@ -80,6 +85,18 @@ def parse_positive_int(raw: str) -> int:
     return val
 
 
+def kill_grace_seconds() -> float:
+    raw = os.environ.get("TEST_ALL_KILL_GRACE_SECONDS", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_KILL_GRACE_SECONDS
+
+
 def build_parser() -> argparse.ArgumentParser:
     default_jobs = min(4, os.cpu_count() or 2)
     parser = argparse.ArgumentParser(
@@ -96,7 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--skip-doctor",
         action="store_true",
-        help="skip ./scripts/doctor --all (useful in worktrees or CI)",
+        help="skip ./scripts/doctor --all (useful in worktrees)",
     )
     parser.add_argument(
         "--list",
@@ -186,36 +203,197 @@ def resolve_selection(
     return selected, deduped
 
 
-def terminate_group(proc: subprocess.Popen[bytes], sig: int) -> None:
+def _self_ids() -> tuple[int, int]:
+    return os.getpid(), os.getpgrp()
+
+
+def group_alive(pgid: int) -> bool:
+    my_pid, my_pgid = _self_ids()
+    if pgid <= 1 or pgid == my_pid or pgid == my_pgid:
+        return False
     try:
-        os.killpg(proc.pid, sig)
+        os.killpg(pgid, 0)
+        return True
     except ProcessLookupError:
-        pass
+        return False
     except PermissionError:
-        try:
-            proc.send_signal(sig)
-        except OSError:
-            pass
+        return True
+    except OSError:
+        return False
+
+
+def pid_alive(pid: int) -> bool:
+    my_pid, _ = _self_ids()
+    if pid <= 1 or pid == my_pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def signal_pgid(pgid: int, sig: int) -> None:
+    my_pid, my_pgid = _self_ids()
+    if pgid <= 1 or pgid == my_pid or pgid == my_pgid:
+        return
+    try:
+        os.killpg(pgid, sig)
     except OSError:
         pass
 
 
+def signal_pid(pid: int, sig: int) -> None:
+    my_pid, _ = _self_ids()
+    if pid <= 1 or pid == my_pid:
+        return
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
+
+
+def snapshot_descendants(seed_pids: set[int], seed_pgids: set[int]) -> tuple[set[int], set[int]]:
+    """Collect owned descendant PIDs and PGIDs reachable from seed_pids or seed_pgids via ps."""
+    my_pid, my_pgid = _self_ids()
+    try:
+        out = subprocess.run(
+            ["/bin/ps", "-axo", "pid=,ppid=,pgid="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set(), set()
+
+    children: dict[int, list[int]] = {}
+    pgid_of: dict[int, int] = {}
+    members_of: dict[int, list[int]] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        try:
+            pid, ppid, pgid = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        if pid <= 1 or pid == my_pid:
+            continue
+        pgid_of[pid] = pgid
+        children.setdefault(ppid, []).append(pid)
+        members_of.setdefault(pgid, []).append(pid)
+
+    visited_pids: set[int] = set()
+    visited_pgids: set[int] = set()
+    queue: list[int] = []
+    for p in seed_pids:
+        if p > 1 and p != my_pid and p not in visited_pids:
+            visited_pids.add(p)
+            queue.append(p)
+    for pg in seed_pgids:
+        if pg > 1 and pg != my_pgid:
+            visited_pgids.add(pg)
+            for m in members_of.get(pg, ()):
+                if m not in visited_pids:
+                    visited_pids.add(m)
+                    queue.append(m)
+
+    while queue:
+        cur = queue.pop()
+        pg = pgid_of.get(cur)
+        if pg and pg > 1 and pg != my_pgid and pg not in visited_pgids:
+            visited_pgids.add(pg)
+            for m in members_of.get(pg, ()):
+                if m not in visited_pids:
+                    visited_pids.add(m)
+                    queue.append(m)
+        for child in children.get(cur, ()):
+            if child not in visited_pids:
+                visited_pids.add(child)
+                queue.append(child)
+
+    visited_pids.discard(my_pid)
+    visited_pgids.discard(my_pgid)
+    return visited_pids, visited_pgids
+
+
+def reap_leftover_group(pgid: int) -> None:
+    """Clean up any stray child process left alive in a finished suite's process group."""
+    if not group_alive(pgid):
+        return
+    tracked_pids, tracked_pgids = snapshot_descendants({pgid}, {pgid})
+    tracked_pgids.add(pgid)
+    for pg in tracked_pgids:
+        signal_pgid(pg, signal.SIGTERM)
+    deadline = time.monotonic() + ORPHAN_GRACE_SECONDS
+    while time.monotonic() < deadline:
+        if not any(group_alive(pg) for pg in tracked_pgids) and not any(pid_alive(p) for p in tracked_pids):
+            return
+        time.sleep(0.05)
+    more_pids, more_pgids = snapshot_descendants(tracked_pids | {pgid}, tracked_pgids)
+    tracked_pids |= more_pids
+    tracked_pgids |= more_pgids
+    for pg in tracked_pgids:
+        signal_pgid(pg, signal.SIGKILL)
+    for p in tracked_pids:
+        signal_pid(p, signal.SIGKILL)
+
+
 def terminate_all(active: dict[str, dict]) -> None:
+    """Terminate all active suite process groups and any owned descendant sessions cleanly."""
     if not active:
         return
-    for info in active.values():
-        proc = info["proc"]
-        if proc.poll() is None:
-            terminate_group(proc, signal.SIGTERM)
-    deadline = time.monotonic() + 2.0
+    root_procs = [info["proc"] for info in active.values()]
+    root_pids = {proc.pid for proc in root_procs}
+    root_pgids = set(root_pids)
+
+    # Snapshot owned descendants before SIGTERM while parent-child links are still intact.
+    tracked_pids, tracked_pgids = snapshot_descendants(root_pids, root_pgids)
+    tracked_pids |= root_pids
+    tracked_pgids |= root_pgids
+
+    # First send SIGTERM only to top-level suite groups so nested supervisors (e.g.
+    # orchestrator-scripts-test, run-watch-test, or a nested test-all) can run clean shutdowns.
+    for pg in root_pgids:
+        signal_pgid(pg, signal.SIGTERM)
+
+    deadline = time.monotonic() + kill_grace_seconds()
     while time.monotonic() < deadline:
-        if all(info["proc"].poll() is not None for info in active.values()):
+        for proc in root_procs:
+            proc.poll()
+        # Capture any new descendant sessions spawned during shutdown.
+        more_pids, more_pgids = snapshot_descendants(tracked_pids, tracked_pgids)
+        tracked_pids |= more_pids
+        tracked_pgids |= more_pgids
+        leaders_done = all(proc.poll() is not None for proc in root_procs)
+        groups_gone = not any(group_alive(pg) for pg in tracked_pgids)
+        pids_gone = not any(pid_alive(p) for p in tracked_pids)
+        if leaders_done and groups_gone and pids_gone:
             break
         time.sleep(0.05)
-    for info in active.values():
-        proc = info["proc"]
-        if proc.poll() is None:
-            terminate_group(proc, signal.SIGKILL)
+
+    # Escalate to SIGKILL for any surviving group or owned descendant, even if its leader exited.
+    more_pids, more_pgids = snapshot_descendants(tracked_pids, tracked_pgids)
+    tracked_pids |= more_pids
+    tracked_pgids |= more_pgids
+    for pg in tracked_pgids:
+        if group_alive(pg):
+            signal_pgid(pg, signal.SIGKILL)
+    for p in tracked_pids:
+        if pid_alive(p):
+            signal_pid(p, signal.SIGKILL)
+
+    # Brief reap wait so killed groups vanish before returning.
+    kill_deadline = time.monotonic() + 1.0
+    while time.monotonic() < kill_deadline:
+        if not any(group_alive(pg) for pg in tracked_pgids) and not any(pid_alive(p) for p in tracked_pids):
+            break
+        time.sleep(0.02)
+
     for info in active.values():
         proc = info["proc"]
         try:
@@ -339,6 +517,8 @@ def main(argv: list[str]) -> int:
                     if rc is not None:
                         finished_names.append(name)
                         dur = time.monotonic() - info["started"]
+                        # Reap any orphan left in the finished suite's process group before dropping tracking.
+                        reap_leftover_group(info["proc"].pid)
                         fh = info.get("fh")
                         if fh is not None:
                             fh.close()

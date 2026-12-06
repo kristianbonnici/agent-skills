@@ -36,13 +36,31 @@ SYSTEM_DIALOG = "/System/Library/Frameworks/Security.framework/Versions/A/MachSe
 work = os.path.realpath(tempfile.mkdtemp(prefix="run-watch-test."))
 started_lock = threading.Lock()
 all_started = []
+cancelled = threading.Event()
+
+
+def sleep_cancellable(seconds):
+    if seconds > 0 and cancelled.wait(seconds):
+        raise InterruptedError("cancelled")
 
 
 def spawn(cmd, cwd, tracked, **kw):
+    if cancelled.is_set():
+        raise InterruptedError("cancelled")
     p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True, **kw)
-    tracked.append(p)
     with started_lock:
+        if cancelled.is_set():
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                pass
+            raise InterruptedError("cancelled")
+        tracked.append(p)
         all_started.append(p)
     return p
 
@@ -57,6 +75,12 @@ def stop_procs(procs_list):
             p.wait(timeout=5)
         except Exception:
             pass
+    with started_lock:
+        for p in procs_list:
+            try:
+                all_started.remove(p)
+            except ValueError:
+                pass
 
 
 def stamp(t):
@@ -89,9 +113,40 @@ def git(*args, cwd):
 
 
 def run_watch(run_dir, env, *extra, timeout=120):
-    done = subprocess.run([sys.executable, "-I", script, run_dir, *extra], capture_output=True, text=True, env=env, timeout=timeout)
-    assert done.returncode == 0, (done.returncode, done.stderr, done.stdout)
-    return done.stdout.splitlines()
+    if cancelled.is_set():
+        raise InterruptedError("cancelled")
+    p = subprocess.Popen(
+        [sys.executable, "-I", script, run_dir, *extra],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    with started_lock:
+        if cancelled.is_set():
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                pass
+            raise InterruptedError("cancelled")
+        all_started.append(p)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    finally:
+        with started_lock:
+            try:
+                all_started.remove(p)
+            except ValueError:
+                pass
+    if cancelled.is_set():
+        raise InterruptedError("cancelled")
+    assert p.returncode == 0, (p.returncode, err, out)
+    return out.splitlines()
 
 
 def lines_for(lines, word, task):
@@ -211,7 +266,7 @@ def sc_vm_pmset():
             while time.monotonic() < deadline:
                 if subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(qp.pid)], capture_output=True, text=True).stdout.strip():
                     break
-                time.sleep(0.05)
+                sleep_cancellable(0.05)
 
         def pm(t):
             return datetime.fromtimestamp(t).astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
@@ -368,7 +423,7 @@ def sc_core_hangs():
             o_kids = subprocess.run(["pgrep", "-P", str(procs["O"].pid)], capture_output=True, text=True).stdout.split()
             if o_kids and os.path.exists(t_ready_file):
                 break
-            time.sleep(0.05)
+            sleep_cancellable(0.05)
         t_children_ready = time.time()
         call_start_s = max(2, int(math.ceil(t_children_ready - t_call)) + 1)
 
@@ -481,11 +536,11 @@ def sc_core_hangs():
         target_t = max(math.floor(t_call + call_start_s) + 1.15, t_children_ready + 3.25)
         rem = target_t - time.time()
         if rem > 0:
-            time.sleep(rem)
+            sleep_cancellable(rem)
         server = spawn(["sleep", "600"], wt["A"], tracked)
         with open(cpu_shares, "a") as f:
             f.write(f"{server.pid} 1.0\n")
-        time.sleep(0.1)
+        sleep_cancellable(0.1)
 
         out = run_watch(run_dir, env)
         t_first_watch_done = time.time()
@@ -567,7 +622,7 @@ def sc_core_hangs():
         first_ts = first_samples[0][0][0] if first_samples else t_first_watch_done
         rem3 = (first_ts + 3.2) - time.time()
         if rem3 > 0:
-            time.sleep(rem3)
+            sleep_cancellable(rem3)
         out3 = run_watch(run_dir, dict(env, RUN_WATCH_DISK_FREE_GB="15"))
         assert any(line.startswith("disk: 15.0 GB free, below 20 GB") and f"grew most: {a_temp} +3 MB since" in line
                    and "now 9 MB" in line for line in out3), out3
@@ -1333,7 +1388,7 @@ def sc_watcher_and_finishing():
             if "watch-wait" in subprocess.run(["/bin/ps", "-o", "args=", "-p", str(fake_watcher.pid)],
                                               capture_output=True, text=True).stdout:
                 break
-            time.sleep(0.05)
+            sleep_cancellable(0.05)
         assert not any(l.startswith("watcher") for l in run_watch(w_run, env)), "a running watcher"
         os.killpg(fake_watcher.pid, signal.SIGKILL)
         fake_watcher.wait()
@@ -1551,7 +1606,7 @@ def sc_cleanup_defer_and_m12():
             json.dump(cl_watch, f)
         assert lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M12")
         m12_proc = spawn(["sleep", "600"], cl_wt_m12, tracked)
-        time.sleep(0.15)
+        sleep_cancellable(0.15)
         assert not lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M12"), "live work drops queued cleanup"
         os.killpg(m12_proc.pid, signal.SIGKILL)
         m12_proc.wait()
@@ -1606,7 +1661,7 @@ def sc_cleanup_live_and_own():
         while time.monotonic() < m11_deadline:
             if subprocess.run(["pgrep", "-P", str(m11_agent.pid)], capture_output=True, text=True).stdout.split():
                 break
-            time.sleep(0.05)
+            sleep_cancellable(0.05)
 
         cl_watch = {
             "started": stamp(t_now_cl - 7200),
@@ -1742,10 +1797,21 @@ def sc_cleanup_reflog_and_update():
 
 
 def main():
-    def _on_sigterm(_signum, _frame):
-        raise SystemExit(128 + signal.SIGTERM)
+    term_sig = [0]
 
-    signal.signal(signal.SIGTERM, _on_sigterm)
+    def _on_signal(signum, _frame):
+        term_sig[0] = signum
+        cancelled.set()
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    def _run_scenario(fn):
+        if cancelled.is_set():
+            return
+        fn()
+
     scenarios = [
         sc_core_hangs,
         sc_next_run_a,
@@ -1764,28 +1830,43 @@ def main():
         sc_watcher_and_finishing,
         sc_no_watch_and_often,
     ]
+    pool = None
     try:
         # Run VM check alone first so its temporary qemu-system-aarch64 process never overlaps with other scenarios.
         sc_vm_pmset()
+        if cancelled.is_set():
+            return
         max_workers = min(len(scenarios), max(4, min(8, os.cpu_count() or 4)))
         errors = []
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = {pool.submit(fn): fn.__name__ for fn in scenarios}
-            for fut in as_completed(futures):
-                name = futures[fut]
-                try:
-                    fut.result()
-                except BaseException as exc:
-                    errors.append((name, exc))
-        if errors:
+        pool = ThreadPoolExecutor(max_workers=max_workers)
+        futures = {pool.submit(_run_scenario, fn): fn.__name__ for fn in scenarios}
+        for fut in as_completed(futures):
+            if cancelled.is_set():
+                break
+            name = futures[fut]
+            try:
+                fut.result()
+            except InterruptedError:
+                if not cancelled.is_set():
+                    errors.append((name, InterruptedError("unexpected interrupt")))
+            except BaseException as exc:
+                errors.append((name, exc))
+        if not cancelled.is_set() and errors:
             for name, exc in errors:
                 print(f"FAILED scenario {name}: {exc!r}", file=sys.stderr)
             raise errors[0][1]
     finally:
-        with started_lock:
-            leftover = list(all_started)
-        stop_procs(leftover)
+        cancelled.set()
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+        for _ in range(2):
+            with started_lock:
+                leftover = list(all_started)
+            stop_procs(leftover)
+            time.sleep(0.05)
         shutil.rmtree(work, ignore_errors=True)
+        if term_sig[0]:
+            os._exit(128 + term_sig[0])
 
     print("run-watch: ok")
 

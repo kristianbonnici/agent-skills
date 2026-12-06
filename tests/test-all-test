@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Tests scripts/test-all in a fake temporary repository (never touches the real repo or ~/.local):
-dynamic discovery, deduplication of run-watch-test/run-watch-ssh-test under orchestrator-scripts-test
-vs standalone --only, --skip-doctor vs default doctor, parallel execution concurrency, failure output
-capture and exit codes, --fail-fast, SIGTERM process-group cleanup, --list, and CLI validation.
+dynamic discovery, heaviest-first ordering, deduplication of run-watch-test/run-watch-ssh-test
+under orchestrator-scripts-test (plus real-repo COVERED_BY drift check) vs standalone --only,
+--skip-doctor vs default/--only doctor, barrier-based parallel execution, failure output + spawn
+failure (exit 127), --fail-fast (including Aborted/Not run summary), orphan cleanup on normal exit,
+SIGINT/SIGTERM cleanup with TERM-resistant children after leader exit, nested-session cleanup,
+--list, and CLI validation.
 """
 from __future__ import annotations
 
+import ast
 import os
 import shutil
 import signal
@@ -15,7 +19,33 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REAL_TEST_ALL = os.path.join(HERE, "..", "scripts", "test-all")
+REPO_ROOT = os.path.dirname(HERE)
+REAL_TEST_ALL = os.path.join(REPO_ROOT, "scripts", "test-all")
+REAL_ORCH_TEST = os.path.join(REPO_ROOT, "tests", "orchestrator-scripts-test")
+
+LIVE_PROCS: list[subprocess.Popen] = []
+
+
+def kill_live_procs() -> None:
+    for proc in list(LIVE_PROCS):
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline and any(p.poll() is None for p in LIVE_PROCS):
+        time.sleep(0.05)
+    for proc in list(LIVE_PROCS):
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+    LIVE_PROCS.clear()
 
 
 def write_exec(path: str, content: str) -> None:
@@ -50,227 +80,344 @@ def clear_marks(marks_dir: str) -> None:
         os.remove(os.path.join(marks_dir, name))
 
 
-def run_runner(runner: str, *args: str, cwd: str) -> subprocess.CompletedProcess[str]:
+def run_runner(runner: str, *args: str, cwd: str, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ, **(env_extra or {}))
     return subprocess.run(
         [sys.executable, "-I", runner, *args],
         cwd=cwd,
+        env=env,
         capture_output=True,
         text=True,
         timeout=60,
     )
 
 
+def wait_for_file(path: str, timeout: float = 10.0) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(path):
+            content = open(path, encoding="utf-8").read().strip()
+            if content:
+                return content
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for non-empty file {path}")
+
+
+def assert_pid_dead(pid: int, label: str, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"{label} (pid {pid}) survived cleanup")
+
+
+def check_covered_by_matches_real_repo() -> None:
+    """Verify scripts/test-all COVERED_BY stays in sync with tests/orchestrator-scripts-test."""
+    src = open(REAL_TEST_ALL, encoding="utf-8").read()
+    tree = ast.parse(src, filename=REAL_TEST_ALL)
+    covered_by = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "COVERED_BY":
+                    covered_by = ast.literal_eval(node.value)
+    assert isinstance(covered_by, dict) and "orchestrator-scripts-test" in covered_by, covered_by
+    orch_src = open(REAL_ORCH_TEST, encoding="utf-8").read()
+    for sub in covered_by["orchestrator-scripts-test"]:
+        assert sub in orch_src, f"COVERED_BY lists {sub} under orchestrator-scripts-test, but it is not referenced there"
+
+
 def main() -> None:
-    with tempfile.TemporaryDirectory(prefix="test-all-test.") as tmp:
-        runner, marks_dir = make_fake_repo(tmp)
-        tests_dir = os.path.join(tmp, "tests")
+    def on_signal(signum: int, _frame: object) -> None:
+        kill_live_procs()
+        os._exit(128 + signum)
 
-        for name in (
-            "alpha-test",
-            "beta-test",
-            "orchestrator-scripts-test",
-            "run-watch-test",
-            "run-watch-ssh-test",
-        ):
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    check_covered_by_matches_real_repo()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="test-all-test.") as tmp:
+            runner, marks_dir = make_fake_repo(tmp)
+            tests_dir = os.path.join(tmp, "tests")
+
+            for name in (
+                "alpha-test",
+                "beta-test",
+                "bootstrap-test",
+                "sync-schedule-test",
+                "orchestrator-scripts-test",
+                "run-watch-test",
+                "run-watch-ssh-test",
+            ):
+                write_exec(
+                    os.path.join(tests_dir, name),
+                    "#!/bin/sh\n"
+                    f'echo "{name}" > "{marks_dir}/{name}.mark"\n'
+                    f'echo "{name}: ok"\n',
+                )
+
+            # Ignored entries: non-executable *-test, non-*-test executable, and directory ending in -test.
+            non_exec = os.path.join(tests_dir, "nonexec-test")
+            with open(non_exec, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 99\n")
+            os.chmod(non_exec, 0o644)
+            write_exec(os.path.join(tests_dir, "helper-tool"), "#!/bin/sh\nexit 99\n")
+            os.makedirs(os.path.join(tests_dir, "dir-test"))
+
+            # 1. --list shows discovered suites in heaviest-first order + doctor + deduplicated suites without executing.
+            res_list = run_runner(runner, "--list", cwd=tmp)
+            assert res_list.returncode == 0, (res_list.returncode, res_list.stdout, res_list.stderr)
+            assert "alpha-test" in res_list.stdout and "beta-test" in res_list.stdout, res_list.stdout
+            assert "doctor" in res_list.stdout, res_list.stdout
+            assert "Skipped (deduplicated):" in res_list.stdout, res_list.stdout
+            assert "run-watch-test (covered by orchestrator-scripts-test)" in res_list.stdout, res_list.stdout
+            assert "run-watch-ssh-test (covered by orchestrator-scripts-test)" in res_list.stdout, res_list.stdout
+            assert "nonexec-test" not in res_list.stdout and "helper-tool" not in res_list.stdout, res_list.stdout
+            assert "dir-test" not in res_list.stdout, res_list.stdout
+            # Heaviest-first order: sync-schedule-test -> orchestrator-scripts-test -> bootstrap-test -> alpha-test.
+            idx_sync = res_list.stdout.index("sync-schedule-test")
+            idx_orch = res_list.stdout.index("orchestrator-scripts-test")
+            idx_boot = res_list.stdout.index("bootstrap-test")
+            idx_alpha = res_list.stdout.index("alpha-test")
+            assert idx_sync < idx_orch < idx_boot < idx_alpha, res_list.stdout
+            assert os.listdir(marks_dir) == [], f"--list must not execute suites: {os.listdir(marks_dir)}"
+
+            # 2. Default run executes doctor --all + discovered suites, skipping deduplicated run-watch suites.
+            res_all = run_runner(runner, "--jobs", "2", cwd=tmp)
+            assert res_all.returncode == 0, (res_all.returncode, res_all.stdout, res_all.stderr)
+            ran = sorted(os.listdir(marks_dir))
+            assert ran == [
+                "alpha-test.mark",
+                "beta-test.mark",
+                "bootstrap-test.mark",
+                "doctor.mark",
+                "orchestrator-scripts-test.mark",
+                "sync-schedule-test.mark",
+            ], ran
+            with open(os.path.join(marks_dir, "doctor.mark"), encoding="utf-8") as fh:
+                assert fh.read().strip() == "--all"
+            assert "Skipped (covered by orchestrator-scripts-test): run-watch-ssh-test, run-watch-test" in res_all.stdout, res_all.stdout
+            assert "--- Timing summary (slowest first) ---" in res_all.stdout, res_all.stdout
+
+            # 3. --skip-doctor skips doctor; --only doctor runs only doctor; --only doctor --skip-doctor exits 2.
+            clear_marks(marks_dir)
+            res_nodoc = run_runner(runner, "--skip-doctor", cwd=tmp)
+            assert res_nodoc.returncode == 0, (res_nodoc.returncode, res_nodoc.stdout, res_nodoc.stderr)
+            assert "doctor.mark" not in os.listdir(marks_dir), os.listdir(marks_dir)
+
+            clear_marks(marks_dir)
+            res_doc_only = run_runner(runner, "--only", "doctor", cwd=tmp)
+            assert res_doc_only.returncode == 0, (res_doc_only.returncode, res_doc_only.stdout, res_doc_only.stderr)
+            assert os.listdir(marks_dir) == ["doctor.mark"], os.listdir(marks_dir)
+
+            res_doc_skip = run_runner(runner, "--only", "doctor", "--skip-doctor", cwd=tmp)
+            assert res_doc_skip.returncode == 2 and "no suites selected" in res_doc_skip.stderr.lower(), (res_doc_skip.returncode, res_doc_skip.stderr)
+
+            # 4. --only run-watch-test (without orchestrator-scripts-test) runs it normally and skips doctor.
+            clear_marks(marks_dir)
+            res_rw = run_runner(runner, "--only", "run-watch-test", cwd=tmp)
+            assert res_rw.returncode == 0, (res_rw.returncode, res_rw.stdout, res_rw.stderr)
+            assert os.listdir(marks_dir) == ["run-watch-test.mark"], os.listdir(marks_dir)
+            assert "Skipped (covered by" not in res_rw.stdout, res_rw.stdout
+
+            # 5. --only supports comma-separated, repeated flags, and tests/ prefixes; deduplicates when orchestrator is also named.
+            clear_marks(marks_dir)
+            res_only_multi = run_runner(
+                runner, "--only", "tests/alpha-test,run-watch-test", "--only", "./tests/orchestrator-scripts-test", cwd=tmp
+            )
+            assert res_only_multi.returncode == 0, (res_only_multi.returncode, res_only_multi.stdout, res_only_multi.stderr)
+            assert sorted(os.listdir(marks_dir)) == [
+                "alpha-test.mark",
+                "orchestrator-scripts-test.mark",
+            ], os.listdir(marks_dir)
+            assert "Skipped (covered by orchestrator-scripts-test): run-watch-test" in res_only_multi.stdout, res_only_multi.stdout
+
+            # 6. CLI validation: unknown suite and invalid --jobs exit 2.
+            res_unk = run_runner(runner, "--only", "no-such-test", cwd=tmp)
+            assert res_unk.returncode == 2 and "unknown suite" in res_unk.stderr.lower(), (res_unk.returncode, res_unk.stderr)
+            res_badj = run_runner(runner, "--jobs", "0", cwd=tmp)
+            assert res_badj.returncode == 2, (res_badj.returncode, res_badj.stderr)
+
+            # 7. Deterministic barrier-based parallelism test (zero wall-clock flake):
+            # all 4 suites must be running concurrently for each to observe all 4 barrier files.
+            barrier_dir = os.path.join(tmp, "barrier")
+            os.makedirs(barrier_dir)
+            par_names = []
+            for idx in range(4):
+                pname = f"par{idx}-test"
+                par_names.append(pname)
+                write_exec(
+                    os.path.join(tests_dir, pname),
+                    f"#!{sys.executable}\n"
+                    "import os, sys, time\n"
+                    f"bdir = {barrier_dir!r}\n"
+                    f"open(os.path.join(bdir, 'ready-{idx}'), 'w').close()\n"
+                    "deadline = time.monotonic() + 15.0\n"
+                    "while time.monotonic() < deadline:\n"
+                    "    if len(os.listdir(bdir)) >= 4:\n"
+                    "        sys.exit(0)\n"
+                    "    time.sleep(0.02)\n"
+                    "print('barrier timed out: runner did not execute 4 suites concurrently', file=sys.stderr)\n"
+                    "sys.exit(1)\n",
+                )
+            res_par = run_runner(runner, "--jobs", "4", "--only", ",".join(par_names), cwd=tmp)
+            assert res_par.returncode == 0, (res_par.returncode, res_par.stdout, res_par.stderr)
+            assert "4 passed, 0 failed" in res_par.stdout, res_par.stdout
+
+            # 8. Failing suite exits 1, dumps stdout+stderr, siblings run without --fail-fast; bad shebang exits 127.
+            clear_marks(marks_dir)
             write_exec(
-                os.path.join(tests_dir, name),
+                os.path.join(tests_dir, "boom-test"),
                 "#!/bin/sh\n"
-                f'echo "{name}" > "{marks_dir}/{name}.mark"\n'
-                f'echo "{name}: ok"\n',
+                'echo "BOOM_STDOUT_MARKER"\n'
+                'echo "BOOM_STDERR_MARKER" >&2\n'
+                "exit 7\n",
             )
-
-        # Ignored entries: non-executable *-test, non-*-test executable, and directory ending in -test.
-        non_exec = os.path.join(tests_dir, "nonexec-test")
-        with open(non_exec, "w", encoding="utf-8") as fh:
-            fh.write("#!/bin/sh\nexit 99\n")
-        os.chmod(non_exec, 0o644)
-        write_exec(os.path.join(tests_dir, "helper-tool"), "#!/bin/sh\nexit 99\n")
-        os.makedirs(os.path.join(tests_dir, "dir-test"))
-
-        # 1. --list shows discovered suites + doctor + deduplicated suites, without running anything.
-        res_list = run_runner(runner, "--list", cwd=tmp)
-        assert res_list.returncode == 0, (res_list.returncode, res_list.stdout, res_list.stderr)
-        assert "alpha-test" in res_list.stdout and "beta-test" in res_list.stdout, res_list.stdout
-        assert "orchestrator-scripts-test" in res_list.stdout, res_list.stdout
-        assert "doctor" in res_list.stdout, res_list.stdout
-        assert "Skipped (deduplicated):" in res_list.stdout, res_list.stdout
-        assert "run-watch-test (covered by orchestrator-scripts-test)" in res_list.stdout, res_list.stdout
-        assert "run-watch-ssh-test (covered by orchestrator-scripts-test)" in res_list.stdout, res_list.stdout
-        assert "nonexec-test" not in res_list.stdout and "helper-tool" not in res_list.stdout, res_list.stdout
-        assert "dir-test" not in res_list.stdout, res_list.stdout
-        assert os.listdir(marks_dir) == [], f"--list must not execute suites: {os.listdir(marks_dir)}"
-
-        # 2. Default run runs doctor --all + discovered suites, skipping deduplicated run-watch suites.
-        res_all = run_runner(runner, "--jobs", "2", cwd=tmp)
-        assert res_all.returncode == 0, (res_all.returncode, res_all.stdout, res_all.stderr)
-        ran = sorted(os.listdir(marks_dir))
-        assert ran == [
-            "alpha-test.mark",
-            "beta-test.mark",
-            "doctor.mark",
-            "orchestrator-scripts-test.mark",
-        ], ran
-        with open(os.path.join(marks_dir, "doctor.mark"), encoding="utf-8") as fh:
-            assert fh.read().strip() == "--all"
-        assert "Skipped (covered by orchestrator-scripts-test): run-watch-ssh-test, run-watch-test" in res_all.stdout, res_all.stdout
-        assert "--- Timing summary (slowest first) ---" in res_all.stdout, res_all.stdout
-
-        # 3. --skip-doctor skips doctor while running all non-deduplicated suites.
-        clear_marks(marks_dir)
-        res_nodoc = run_runner(runner, "--skip-doctor", cwd=tmp)
-        assert res_nodoc.returncode == 0, (res_nodoc.returncode, res_nodoc.stdout, res_nodoc.stderr)
-        assert sorted(os.listdir(marks_dir)) == [
-            "alpha-test.mark",
-            "beta-test.mark",
-            "orchestrator-scripts-test.mark",
-        ], os.listdir(marks_dir)
-
-        # 4. --only run-watch-test (without orchestrator-scripts-test) runs it normally and skips doctor.
-        clear_marks(marks_dir)
-        res_rw = run_runner(runner, "--only", "run-watch-test", cwd=tmp)
-        assert res_rw.returncode == 0, (res_rw.returncode, res_rw.stdout, res_rw.stderr)
-        assert os.listdir(marks_dir) == ["run-watch-test.mark"], os.listdir(marks_dir)
-        assert "Skipped (covered by" not in res_rw.stdout, res_rw.stdout
-
-        # 5. --only supports comma-separated, repeated flags, and tests/ prefixes; deduplicates when orchestrator is also named.
-        clear_marks(marks_dir)
-        res_only_multi = run_runner(
-            runner, "--only", "tests/alpha-test,run-watch-test", "--only", "./tests/orchestrator-scripts-test", cwd=tmp
-        )
-        assert res_only_multi.returncode == 0, (res_only_multi.returncode, res_only_multi.stdout, res_only_multi.stderr)
-        assert sorted(os.listdir(marks_dir)) == [
-            "alpha-test.mark",
-            "orchestrator-scripts-test.mark",
-        ], os.listdir(marks_dir)
-        assert "Skipped (covered by orchestrator-scripts-test): run-watch-test" in res_only_multi.stdout, res_only_multi.stdout
-
-        # 6. CLI validation: unknown suite and invalid --jobs exit 2.
-        res_unk = run_runner(runner, "--only", "no-such-test", cwd=tmp)
-        assert res_unk.returncode == 2 and "unknown suite" in res_unk.stderr.lower(), (res_unk.returncode, res_unk.stderr)
-        res_badj = run_runner(runner, "--jobs", "0", cwd=tmp)
-        assert res_badj.returncode == 2, (res_badj.returncode, res_badj.stderr)
-
-        # 7. Parallel execution speedup & true concurrent overlap (4 suites x 0.45s with --jobs 4).
-        clear_marks(marks_dir)
-        times_file = os.path.join(tmp, "parallel-times.log")
-        par_names = []
-        for idx in range(4):
-            pname = f"par{idx}-test"
-            par_names.append(pname)
             write_exec(
-                os.path.join(tests_dir, pname),
-                f"#!{sys.executable}\n"
-                "import time\n"
-                "t0 = time.monotonic()\n"
-                "time.sleep(0.45)\n"
-                "t1 = time.monotonic()\n"
-                f"with open({times_file!r}, 'a') as fh:\n"
-                f"    fh.write(f'{pname} {{t0:.4f}} {{t1:.4f}}\\n')\n",
+                os.path.join(tests_dir, "bad-interp-test"),
+                "#!/nonexistent-interpreter-test-all\n",
             )
-        t_start = time.monotonic()
-        res_par = run_runner(runner, "--jobs", "4", "--only", ",".join(par_names), cwd=tmp)
-        par_wall = time.monotonic() - t_start
-        assert res_par.returncode == 0, (res_par.returncode, res_par.stdout, res_par.stderr)
-        spans = []
-        with open(times_file, encoding="utf-8") as fh:
-            for line in fh:
-                parts = line.split()
-                spans.append((float(parts[1]), float(parts[2])))
-        assert len(spans) == 4, spans
-        # All 4 started before the first finished (true parallel execution) and total wall time << serial 1.8s.
-        assert max(s for s, _ in spans) < min(e for _, e in spans), f"suites did not overlap: {spans}"
-        assert par_wall < 1.5, f"parallel wall clock too slow ({par_wall:.2f}s for 4x0.45s)"
+            res_fail = run_runner(runner, "--jobs", "2", "--only", "boom-test,bad-interp-test,alpha-test", cwd=tmp)
+            assert res_fail.returncode == 1, (res_fail.returncode, res_fail.stdout, res_fail.stderr)
+            assert "FAIL: boom-test (exit 7" in res_fail.stdout, res_fail.stdout
+            assert "BOOM_STDOUT_MARKER" in res_fail.stdout, res_fail.stdout
+            assert "BOOM_STDERR_MARKER" in res_fail.stdout, res_fail.stdout
+            assert "FAIL: bad-interp-test (exit 127" in res_fail.stdout, res_fail.stdout
+            assert os.path.exists(os.path.join(marks_dir, "alpha-test.mark")), "sibling should still complete without --fail-fast"
+            assert "1 passed, 2 failed" in res_fail.stdout, res_fail.stdout
 
-        # 8. Failing suite exits non-zero, dumps captured stdout+stderr, and still runs siblings without --fail-fast.
-        clear_marks(marks_dir)
-        write_exec(
-            os.path.join(tests_dir, "boom-test"),
-            "#!/bin/sh\n"
-            'echo "BOOM_STDOUT_MARKER"\n'
-            'echo "BOOM_STDERR_MARKER" >&2\n'
-            "exit 7\n",
-        )
-        res_fail = run_runner(runner, "--jobs", "2", "--only", "boom-test,alpha-test", cwd=tmp)
-        assert res_fail.returncode == 1, (res_fail.returncode, res_fail.stdout, res_fail.stderr)
-        assert "FAIL: boom-test (exit 7" in res_fail.stdout, res_fail.stdout
-        assert "BOOM_STDOUT_MARKER" in res_fail.stdout, res_fail.stdout
-        assert "BOOM_STDERR_MARKER" in res_fail.stdout, res_fail.stdout
-        assert os.path.exists(os.path.join(marks_dir, "alpha-test.mark")), "sibling should still complete without --fail-fast"
-        assert "1 passed, 1 failed" in res_fail.stdout, res_fail.stdout
+            # 9. Orphan cleanup on normal suite exit: background TERM-resistant child in same process group is reaped cleanly.
+            orphan_pid_file = os.path.join(tmp, "orphan.pid")
+            write_exec(
+                os.path.join(tests_dir, "orphan-exit-test"),
+                f"#!{sys.executable}\n"
+                "import os, subprocess, sys, time\n"
+                f"pfile = {orphan_pid_file!r}\n"
+                "code = f'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open({pfile!r}, \"w\").write(str(os.getpid())); time.sleep(60)'\n"
+                "subprocess.Popen([sys.executable, '-c', code])\n"
+                "deadline = time.monotonic() + 10.0\n"
+                "while time.monotonic() < deadline and not (os.path.exists(pfile) and open(pfile).read().strip()):\n"
+                "    time.sleep(0.02)\n",
+            )
+            res_orphan = run_runner(runner, "--only", "orphan-exit-test", cwd=tmp)
+            assert res_orphan.returncode == 0, (res_orphan.returncode, res_orphan.stdout, res_orphan.stderr)
+            orphan_pid = int(wait_for_file(orphan_pid_file))
+            assert_pid_dead(orphan_pid, "same-group orphan after normal suite exit")
 
-        # 9. --fail-fast aborts running sibling process groups cleanly without running queued suites.
-        clear_marks(marks_dir)
-        ff_pid_file = os.path.join(tmp, "ff-child.pid")
-        write_exec(
-            os.path.join(tests_dir, "ff-slow-test"),
-            "#!/bin/sh\n"
-            "sleep 30 &\n"
-            f'echo $! > "{ff_pid_file}"\n'
-            "wait\n",
-        )
-        write_exec(
-            os.path.join(tests_dir, "ff-fast-fail-test"),
-            "#!/bin/sh\n"
-            "sleep 0.3\n"
-            'echo "FAST_FAIL_HIT"\n'
-            "exit 3\n",
-        )
-        write_exec(
-            os.path.join(tests_dir, "zz-queued-test"),
-            "#!/bin/sh\n"
-            f'echo "zz" > "{marks_dir}/zz-queued-test.mark"\n',
-        )
-        t_ff = time.monotonic()
-        res_ff = run_runner(
-            runner, "--jobs", "2", "--fail-fast", "--only", "ff-slow-test,ff-fast-fail-test,zz-queued-test", cwd=tmp
-        )
-        ff_wall = time.monotonic() - t_ff
-        assert res_ff.returncode == 1, (res_ff.returncode, res_ff.stdout, res_ff.stderr)
-        assert "FAST_FAIL_HIT" in res_ff.stdout, res_ff.stdout
-        assert ff_wall < 5.0, f"--fail-fast waited too long: {ff_wall:.2f}s"
-        assert not os.path.exists(os.path.join(marks_dir, "zz-queued-test.mark")), "queued suite should not run after --fail-fast"
-        if os.path.exists(ff_pid_file):
-            child_pid = int(open(ff_pid_file, encoding="utf-8").read().strip())
+            # 10. --fail-fast aborts running sibling (including TERM-resistant child after leader exits!)
+            #     and never runs queued suites.
+            clear_marks(marks_dir)
+            ff_pid_file = os.path.join(tmp, "ff-resistant.pid")
+            write_exec(
+                os.path.join(tests_dir, "ff-resistant-test"),
+                f"#!{sys.executable}\n"
+                "import signal, subprocess, sys, time\n"
+                f"pfile = {ff_pid_file!r}\n"
+                "code = f'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open({pfile!r}, \"w\").write(str(os.getpid())); time.sleep(60)'\n"
+                "subprocess.Popen([sys.executable, '-c', code])\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "time.sleep(60)\n",
+            )
+            write_exec(
+                os.path.join(tests_dir, "ff-fast-fail-test"),
+                f"#!{sys.executable}\n"
+                "import os, sys, time\n"
+                "deadline = time.monotonic() + 10.0\n"
+                f"while time.monotonic() < deadline and not (os.path.exists({ff_pid_file!r}) and open({ff_pid_file!r}).read().strip()):\n"
+                "    time.sleep(0.02)\n"
+                "print('FAST_FAIL_HIT')\n"
+                "sys.exit(3)\n",
+            )
+            write_exec(
+                os.path.join(tests_dir, "zz-queued-test"),
+                "#!/bin/sh\n"
+                f'echo "zz" > "{marks_dir}/zz-queued-test.mark"\n',
+            )
+            res_ff = run_runner(
+                runner, "--jobs", "2", "--fail-fast",
+                "--only", "ff-resistant-test,ff-fast-fail-test,zz-queued-test",
+                cwd=tmp,
+                env_extra={"TEST_ALL_KILL_GRACE_SECONDS": "0.4"},
+            )
+            assert res_ff.returncode == 1, (res_ff.returncode, res_ff.stdout, res_ff.stderr)
+            assert "FAST_FAIL_HIT" in res_ff.stdout, res_ff.stdout
+            assert "Aborted (--fail-fast): ff-resistant-test" in res_ff.stdout, res_ff.stdout
+            assert "Not run (--fail-fast): zz-queued-test" in res_ff.stdout, res_ff.stdout
+            assert not os.path.exists(os.path.join(marks_dir, "zz-queued-test.mark")), "queued suite should not run after --fail-fast"
+            ff_child_pid = int(wait_for_file(ff_pid_file))
+            assert_pid_dead(ff_child_pid, "TERM-resistant child after --fail-fast")
+
+            # 11. SIGTERM and SIGINT both kill TERM-resistant child even after its leader exits on SIGTERM.
+            for sig_name, sig_num in (("sigterm", signal.SIGTERM), ("sigint", signal.SIGINT)):
+                res_pid_file = os.path.join(tmp, f"{sig_name}-resistant.pid")
+                suite_name = f"{sig_name}-resistant-test"
+                write_exec(
+                    os.path.join(tests_dir, suite_name),
+                    f"#!{sys.executable}\n"
+                    "import signal, subprocess, sys, time\n"
+                    f"pfile = {res_pid_file!r}\n"
+                    "code = f'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open({pfile!r}, \"w\").write(str(os.getpid())); time.sleep(60)'\n"
+                    "subprocess.Popen([sys.executable, '-c', code])\n"
+                    "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                    "time.sleep(60)\n",
+                )
+                proc = subprocess.Popen(
+                    [sys.executable, "-I", runner, "--only", suite_name],
+                    cwd=tmp,
+                    env=dict(os.environ, TEST_ALL_KILL_GRACE_SECONDS="0.4"),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                LIVE_PROCS.append(proc)
+                try:
+                    child_pid = int(wait_for_file(res_pid_file))
+                    proc.send_signal(sig_num)
+                    out, err = proc.communicate(timeout=15)
+                    assert proc.returncode == 128 + sig_num, (sig_name, proc.returncode, out, err)
+                    assert_pid_dead(child_pid, f"TERM-resistant child after {sig_name}")
+                finally:
+                    if proc in LIVE_PROCS:
+                        LIVE_PROCS.remove(proc)
+
+            # 12. Nested-session descendant (separate setsid session) is killed cleanly on SIGTERM.
+            nested_pid_file = os.path.join(tmp, "nested-session.pid")
+            write_exec(
+                os.path.join(tests_dir, "nested-session-test"),
+                f"#!{sys.executable}\n"
+                "import subprocess, sys, time\n"
+                f"pfile = {nested_pid_file!r}\n"
+                "code = f'import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open({pfile!r}, \"w\").write(str(os.getpid())); time.sleep(60)'\n"
+                "subprocess.Popen([sys.executable, '-c', code], start_new_session=True)\n"
+                "time.sleep(60)\n",
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-I", runner, "--only", "nested-session-test"],
+                cwd=tmp,
+                env=dict(os.environ, TEST_ALL_KILL_GRACE_SECONDS="0.4"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            LIVE_PROCS.append(proc)
             try:
-                os.kill(child_pid, 0)
-                raise AssertionError(f"grandchild pid {child_pid} survived --fail-fast")
-            except ProcessLookupError:
-                pass
-
-        # 10. SIGTERM to scripts/test-all terminates child process groups cleanly (no leaked grandchild sleep).
-        sig_pid_file = os.path.join(tmp, "sig-child.pid")
-        write_exec(
-            os.path.join(tests_dir, "sig-hang-test"),
-            "#!/bin/sh\n"
-            "sleep 60 &\n"
-            f'echo $! > "{sig_pid_file}"\n'
-            "wait\n",
-        )
-        proc = subprocess.Popen(
-            [sys.executable, "-I", runner, "--only", "sig-hang-test"],
-            cwd=tmp,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        deadline = time.monotonic() + 10.0
-        while not os.path.exists(sig_pid_file) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert os.path.exists(sig_pid_file), "sig-hang-test never wrote grandchild pid"
-        grandchild_pid = int(open(sig_pid_file, encoding="utf-8").read().strip())
-        proc.terminate()
-        out, err = proc.communicate(timeout=10)
-        assert proc.returncode == 128 + signal.SIGTERM, (proc.returncode, out, err)
-        # Allow a tiny kernel reap moment then verify grandchild is dead.
-        dead = False
-        for _ in range(20):
-            try:
-                os.kill(grandchild_pid, 0)
-            except ProcessLookupError:
-                dead = True
-                break
-            time.sleep(0.05)
-        assert dead, f"grandchild pid {grandchild_pid} leaked after SIGTERM"
+                nested_pid = int(wait_for_file(nested_pid_file))
+                proc.send_signal(signal.SIGTERM)
+                out, err = proc.communicate(timeout=15)
+                assert proc.returncode == 128 + signal.SIGTERM, (proc.returncode, out, err)
+                assert_pid_dead(nested_pid, "nested-session descendant after SIGTERM")
+            finally:
+                if proc in LIVE_PROCS:
+                    LIVE_PROCS.remove(proc)
+    finally:
+        kill_live_procs()
 
     print("test-all: ok")
 

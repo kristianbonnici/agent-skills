@@ -48,11 +48,11 @@ Treat this repo as the source of truth. Tool-specific paths under `~/.codex`, `~
 
 ## Verification
 
-To run every verification check in parallel without running `run-watch-test` and `run-watch-ssh-test` twice (both are already covered by `orchestrator-scripts-test`), run:
+To run `scripts/doctor --all` plus every executable `tests/*-test` in parallel while skipping suites an umbrella suite already runs (`run-watch-test` and `run-watch-ssh-test` under `orchestrator-scripts-test`), run:
 
 ```bash
 ./scripts/test-all                    # runs scripts/doctor --all plus every executable tests/*-test in parallel
-./scripts/test-all --skip-doctor      # same without doctor (useful in worktrees or CI)
+./scripts/test-all --skip-doctor      # same without doctor (useful in worktrees)
 ```
 
 Before saying a skill is installed, run `./scripts/test-all` (or the individual checks below):
@@ -60,7 +60,7 @@ Before saying a skill is installed, run `./scripts/test-all` (or the individual 
 ```bash
 ./scripts/doctor --all
 ./tests/bootstrap-test
-./tests/test-all-test                 # scripts/test-all in a fake temp repo: dynamic discovery, deduplication under orchestrator-scripts-test vs --only, --skip-doctor, parallel execution, failure output, --fail-fast, SIGTERM cleanup, and --list
+./tests/test-all-test                 # scripts/test-all in a fake temp repo: dynamic discovery, heaviest-first ordering, deduplication under orchestrator-scripts-test vs --only, --skip-doctor, parallel barrier, failure output, --fail-fast, SIGINT/SIGTERM and nested-session cleanup, and --list
 ./tests/vendor-test                   # scripts/vendor pins a folder of a made-up upstream byte for byte, catches a changed copy, and updates the pin without committing
 ./tests/install-manifest-test         # the tables in install/ expand to the expected links and refuse a contradiction, and the README's table of skills says what they say
 ./tests/instructions-test             # instruction files built for two made-up computers from shared and variant sections, the owner's own file left alone and then adopted with a backup, a stale file rebuilt, a change made during the rebuild kept, a file whose row is gone removed or kept, Antigravity rule files linked into T3 Code's provider folders, checked, and removed, uninstall, no table, and the rows manifest refuses
