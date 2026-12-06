@@ -838,6 +838,16 @@ Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers
 
 → *review-gate 8.19.0 (owner, 2026-12-06, `L-Z8BF`).*
 
+## Retiring the 4th free slot on 3-paid Deep and scoping rare-input data-loss blockers (2026-12-07, L-3MGS, L-2TLU)
+
+- **Retiring the optional 4th free-slot reviewer on 3-paid Deep (`L-3MGS`):** both `reviewer-benchmark` Set 1.10 (16 changes, 224 known defects, 27 blockers) and 140 historical 3-paid Deep Round 1 gates show the 4th free slot adds near-zero blocker value while causing high failure/skip and tail-latency overhead:
+  - **Benchmark (Set 1.10):** `Sol (medium) + Neon (xhigh) + Opus (high)` catches 173/224 defects and 26/27 blockers, and every free-slot model (`DeepSeek V4.1 Flash max`, `GLM-5.3 Flash max`, `Claude Haiku 5.5 high`, and `Kimi K3.1 Pro high`) adds **+0 blockers** on top of it (`DeepSeek max`, `GLM max`, and `Haiku` also add **+0 blockers** on top of `Opus + Sonnet + Neon`).
+  - **Production 3-paid Deep gates:** across 133 normal 3-paid Deep Round 1 gates (excluding 5 Codex-short Kimi runs), the 4th free slot caught only **4 unique blockers (3.0% of gates)** against **53 unique rejected false positives** (~13× more false positives than unique blockers), hit a free-tier failure or skip on **56.4% of all 140 gates**, and extended Round 1 wall-clock time beyond the slowest paid reviewer on **17% of timed gates** (up to +10.5 minutes on one round).
+  - Removing `+ one free if one answers` from every 3-paid Deep row (normal Claude, Codex, Gemini, and Free Deep, plus Codex-short Gemini Deep when fresh Neon runs) eliminates that overhead while keeping free reviewers everywhere they fill a missing paid or cross-family slot (Light, Standard fallbacks / `Codex is reserved for Deep`, and 2-paid Deep fallbacks, including Codex-short Gemini Deep if Neon can't review).
+- **Scoping rare-input data-loss blockers to realistic or in-contract inputs (`L-2TLU`):** the earlier unqualified §4 rule ("Data loss, a security or privacy hole and a build or test that fails are blockers even when they need rare timing or input") drove multi-round convergence spirals on synthetic, artificially stacked or arbitrarily padded inputs outside an internal tool's documented input contract. Scoping rare-timing and rare-input data-loss and security/privacy blockers to realistic or in-contract inputs and timing — while explicitly keeping adversarial input as a blocker on untrusted external or security boundaries, and tagging synthetic or out-of-contract inputs on internal components as `follow-up` (or `rejected` when explicitly out of contract) — preserves strict protection at real trust boundaries without blocking merges on contrived out-of-contract edge cases (`SKILL.md` §4, `references/reviewer-brief.md`).
+
+→ *review-gate 8.20.0 (owner, 2026-12-07, `L-3MGS` and `L-2TLU`).*
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change:
