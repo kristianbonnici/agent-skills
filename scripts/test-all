@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Run repository verification checks in parallel without duplicate suites.
+
+Discovers every executable tests/*-test dynamically, runs ./scripts/doctor --all
+unless --skip-doctor (or --only without doctor) is given, skips standalone suites
+already covered by an included umbrella suite (e.g. run-watch-test and
+run-watch-ssh-test when orchestrator-scripts-test is selected), starts the slowest
+suites first, captures output per suite, and cleans up child process groups on
+SIGINT/SIGTERM.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+# Umbrella suite -> standalone suites it already executes internally.
+COVERED_BY = {
+    "orchestrator-scripts-test": ("run-watch-test", "run-watch-ssh-test"),
+}
+
+# Slowest / heaviest suites first so the long tail overlaps with faster suites.
+HEAVY_FIRST = (
+    "sync-schedule-test",
+    "orchestrator-scripts-test",
+    "bootstrap-test",
+    "instructions-test",
+    "excalidraw-drawing-test",
+    "reviewer-benchmark-test",
+    "sync-test",
+    "computer-use-benchmark-test",
+    "disk-cleanup-test",
+    "skill-evolution-test",
+    "review-gate-test",
+    "run-watch-test",
+    "run-watch-ssh-test",
+)
+
+
+def repo_root() -> str:
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def discover_suites(root: str) -> dict[str, list[str]]:
+    tests_dir = os.path.join(root, "tests")
+    suites: dict[str, list[str]] = {}
+    if not os.path.isdir(tests_dir):
+        return suites
+    for name in sorted(os.listdir(tests_dir)):
+        if name.startswith(".") or not name.endswith("-test"):
+            continue
+        path = os.path.join(tests_dir, name)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            suites[name] = [path]
+    return suites
+
+
+def normalize_target(raw: str) -> str:
+    token = raw.strip()
+    while token.startswith("./"):
+        token = token[2:]
+    if token.startswith("tests/"):
+        token = token[len("tests/"):]
+    elif token.startswith("scripts/"):
+        token = token[len("scripts/"):]
+    return token
+
+
+def parse_positive_int(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid positive integer: {raw!r}") from exc
+    if val < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {val}")
+    return val
+
+
+def build_parser() -> argparse.ArgumentParser:
+    default_jobs = min(4, os.cpu_count() or 2)
+    parser = argparse.ArgumentParser(
+        prog="test-all",
+        description="Run repository test suites (and scripts/doctor --all) in parallel without duplicates.",
+    )
+    parser.add_argument(
+        "-j", "--jobs",
+        type=parse_positive_int,
+        default=default_jobs,
+        metavar="N",
+        help=f"maximum suites to run concurrently (default: {default_jobs})",
+    )
+    parser.add_argument(
+        "--skip-doctor",
+        action="store_true",
+        help="skip ./scripts/doctor --all (useful in worktrees or CI)",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        dest="list_only",
+        help="print selected suites and skipped duplicates, then exit",
+    )
+    parser.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        metavar="SUITE[,SUITE...]",
+        help="run only the named suite(s); may be comma-separated or repeated (excludes doctor unless named)",
+    )
+    parser.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="stop launching new suites and terminate running ones on the first failure",
+    )
+    return parser
+
+
+def sort_key(name: str) -> tuple[int, str]:
+    try:
+        return (HEAVY_FIRST.index(name), name)
+    except ValueError:
+        return (len(HEAVY_FIRST), name)
+
+
+def resolve_selection(
+    root: str,
+    discovered: dict[str, list[str]],
+    only_args: list[str],
+    skip_doctor: bool,
+) -> tuple[list[tuple[str, list[str], str]], list[tuple[str, str]]]:
+    doctor_path = os.path.join(root, "scripts", "doctor")
+    all_targets: dict[str, tuple[list[str], str]] = {
+        name: (cmd, f"tests/{name}") for name, cmd in discovered.items()
+    }
+    all_targets["doctor"] = ([doctor_path, "--all"], "scripts/doctor --all")
+
+    if only_args:
+        requested: list[str] = []
+        seen: set[str] = set()
+        for arg in only_args:
+            parts = [p for p in arg.split(",") if p.strip()]
+            if not parts:
+                print("test-all: --only requires at least one suite name", file=sys.stderr)
+                sys.exit(2)
+            for part in parts:
+                norm = normalize_target(part)
+                if norm not in seen:
+                    seen.add(norm)
+                    requested.append(norm)
+        unknown = [name for name in requested if name not in all_targets]
+        if unknown:
+            valid = ", ".join(sorted(all_targets))
+            print(
+                f"test-all: unknown suite(s): {', '.join(unknown)}\n"
+                f"Available: {valid}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        selected_names = [name for name in requested if not (skip_doctor and name == "doctor")]
+    else:
+        selected_names = list(discovered.keys())
+        if not skip_doctor:
+            selected_names.append("doctor")
+
+    selected_set = set(selected_names)
+    deduped: list[tuple[str, str]] = []
+    for umbrella, covered in COVERED_BY.items():
+        if umbrella in selected_set:
+            for sub in covered:
+                if sub in selected_set:
+                    selected_set.remove(sub)
+                    deduped.append((sub, umbrella))
+
+    if "doctor" in selected_set:
+        if not (os.path.isfile(doctor_path) and os.access(doctor_path, os.X_OK)):
+            print(f"test-all: missing or non-executable {doctor_path}", file=sys.stderr)
+            sys.exit(2)
+
+    ordered = sorted(selected_set, key=sort_key)
+    selected = [(name, all_targets[name][0], all_targets[name][1]) for name in ordered]
+    deduped.sort(key=lambda item: item[0])
+    return selected, deduped
+
+
+def terminate_group(proc: subprocess.Popen[bytes], sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        try:
+            proc.send_signal(sig)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
+def terminate_all(active: dict[str, dict]) -> None:
+    if not active:
+        return
+    for info in active.values():
+        proc = info["proc"]
+        if proc.poll() is None:
+            terminate_group(proc, signal.SIGTERM)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if all(info["proc"].poll() is not None for info in active.values()):
+            break
+        time.sleep(0.05)
+    for info in active.values():
+        proc = info["proc"]
+        if proc.poll() is None:
+            terminate_group(proc, signal.SIGKILL)
+    for info in active.values():
+        proc = info["proc"]
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        fh = info.get("fh")
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+            info["fh"] = None
+
+
+def read_log(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError as exc:
+        return f"<unable to read captured output: {exc}>\n"
+
+
+def main(argv: list[str]) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    root = repo_root()
+    discovered = discover_suites(root)
+    selected, deduped = resolve_selection(root, discovered, args.only, args.skip_doctor)
+
+    if args.list_only:
+        print(f"Selected suites ({len(selected)}, jobs={args.jobs}):")
+        width = max((len(name) for name, _, _ in selected), default=0)
+        for name, _, display in selected:
+            print(f"  {name:<{width}}  {display}")
+        if deduped:
+            print("Skipped (deduplicated):")
+            for sub, umbrella in deduped:
+                print(f"  {sub} (covered by {umbrella})")
+        return 0
+
+    if not selected:
+        print("test-all: no suites selected to run", file=sys.stderr)
+        return 2
+
+    interrupted_sig = 0
+
+    def handle_signal(signum: int, _frame: object) -> None:
+        nonlocal interrupted_sig
+        if not interrupted_sig:
+            interrupted_sig = signum
+
+    prev_sigint = signal.signal(signal.SIGINT, handle_signal)
+    prev_sigterm = signal.signal(signal.SIGTERM, handle_signal)
+
+    wall_start = time.monotonic()
+    total = len(selected)
+    queue = list(selected)
+    active: dict[str, dict] = {}
+    results: list[dict] = []
+    aborted: list[str] = []
+    done_count = 0
+    stop_launching = False
+
+    print(f"Running {total} suite(s) with jobs={args.jobs}" + (
+        f" (deduplicated: {', '.join(s for s, _ in deduped)})" if deduped else ""
+    ), flush=True)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="test-all.") as log_dir:
+            while (queue and not stop_launching) or active:
+                if interrupted_sig:
+                    break
+
+                while queue and not stop_launching and len(active) < args.jobs and not interrupted_sig:
+                    name, cmd, display = queue.pop(0)
+                    log_path = os.path.join(log_dir, f"{name}.log")
+                    fh = open(log_path, "wb")
+                    started = time.monotonic()
+                    try:
+                        proc = subprocess.Popen(
+                            cmd,
+                            cwd=root,
+                            stdin=subprocess.DEVNULL,
+                            stdout=fh,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                        )
+                    except OSError as exc:
+                        fh.write(f"failed to start {display}: {exc}\n".encode("utf-8", "replace"))
+                        fh.close()
+                        dur = time.monotonic() - started
+                        done_count += 1
+                        results.append({
+                            "name": name,
+                            "display": display,
+                            "rc": 127,
+                            "duration": dur,
+                            "log_path": log_path,
+                        })
+                        print(f"[{done_count}/{total}] FAIL {name} ({dur:.1f}s, exit 127)", flush=True)
+                        if args.fail_fast:
+                            stop_launching = True
+                            break
+                        continue
+                    active[name] = {
+                        "proc": proc,
+                        "cmd": cmd,
+                        "display": display,
+                        "started": started,
+                        "log_path": log_path,
+                        "fh": fh,
+                    }
+
+                if interrupted_sig:
+                    break
+
+                finished_names: list[str] = []
+                for name, info in list(active.items()):
+                    rc = info["proc"].poll()
+                    if rc is not None:
+                        finished_names.append(name)
+                        dur = time.monotonic() - info["started"]
+                        fh = info.get("fh")
+                        if fh is not None:
+                            fh.close()
+                            info["fh"] = None
+                        done_count += 1
+                        results.append({
+                            "name": name,
+                            "display": info["display"],
+                            "rc": rc,
+                            "duration": dur,
+                            "log_path": info["log_path"],
+                        })
+                        if rc == 0:
+                            print(f"[{done_count}/{total}] PASS {name} ({dur:.1f}s)", flush=True)
+                        else:
+                            print(f"[{done_count}/{total}] FAIL {name} ({dur:.1f}s, exit {rc})", flush=True)
+                            if args.fail_fast:
+                                stop_launching = True
+
+                for name in finished_names:
+                    active.pop(name, None)
+
+                if stop_launching and active:
+                    aborted.extend(sorted(active.keys()))
+                    terminate_all(active)
+                    active.clear()
+                    break
+
+                if active and not finished_names and not interrupted_sig:
+                    time.sleep(0.025)
+
+            if interrupted_sig:
+                terminate_all(active)
+                active.clear()
+                sig_name = signal.Signals(interrupted_sig).name
+                print(f"\ntest-all: interrupted by {sig_name}; terminated running suites.", file=sys.stderr, flush=True)
+                return 128 + interrupted_sig
+
+            failed = [r for r in results if r["rc"] != 0]
+            if failed:
+                print("", flush=True)
+                for r in failed:
+                    print("=" * 72, flush=True)
+                    print(f"FAIL: {r['name']} (exit {r['rc']}, {r['duration']:.1f}s)", flush=True)
+                    print("=" * 72, flush=True)
+                    output = read_log(r["log_path"])
+                    if output:
+                        sys.stdout.write(output)
+                        if not output.endswith("\n"):
+                            sys.stdout.write("\n")
+                    else:
+                        print("(no output)", flush=True)
+                    sys.stdout.flush()
+
+            wall_total = time.monotonic() - wall_start
+            print("\n--- Timing summary (slowest first) ---", flush=True)
+            for r in sorted(results, key=lambda item: (-item["duration"], item["name"])):
+                status = "PASS" if r["rc"] == 0 else f"FAIL({r['rc']})"
+                print(f"  {r['duration']:6.1f}s  {status:<9} {r['name']}", flush=True)
+            if aborted:
+                print(f"Aborted (--fail-fast): {', '.join(aborted)}", flush=True)
+            if queue:
+                print(f"Not run (--fail-fast): {', '.join(name for name, _, _ in queue)}", flush=True)
+            if deduped:
+                by_umb: dict[str, list[str]] = {}
+                for sub, umb in deduped:
+                    by_umb.setdefault(umb, []).append(sub)
+                for umb, subs in sorted(by_umb.items()):
+                    print(f"Skipped (covered by {umb}): {', '.join(subs)}", flush=True)
+            passed_count = len(results) - len(failed)
+            print(
+                f"Total: {passed_count} passed, {len(failed)} failed"
+                + (f", {len(aborted) + len(queue)} skipped" if (aborted or queue) else "")
+                + f" in {wall_total:.1f}s wall clock (jobs={args.jobs})",
+                flush=True,
+            )
+            return 1 if failed else 0
+    finally:
+        terminate_all(active)
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

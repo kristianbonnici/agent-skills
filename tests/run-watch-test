@@ -9,20 +9,24 @@ process another call started doesn't hide a hang, a call idle now that worked ea
 network connection gets a look rather than a kill, and calls started together get no kill. Also: quiet tasks, a blind harness (once), a task on another computer (blind once, read not at all), a hog that isn't the
 run's (once, and never the run's own busy process), the disk, swap, a password dialog, a stopped
 keep-awake and sampler, exact commit, merge and report-back times (once), a missing watch.json, a
-usage error, and that it writes nothing in the run folder but its state file. Thresholds are
-shrunk through its environment variables, and CPU use is made up by a stand-in ps (no core is
-burned), so the whole check takes about ten seconds."""
+usage error, and that it writes nothing in the run folder but its state file. Independent scenarios
+run in parallel in isolated temporary folders so the full suite finishes quickly with zero cross-talk."""
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
-import re
+import math
 import os
+import plistlib
+import re
 import shutil
 import signal
+import socket
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -30,22 +34,37 @@ here = os.path.dirname(os.path.abspath(__file__))
 script = os.path.join(here, "..", "skills", "long-horizon-orchestrator", "scripts", "run-watch")
 SYSTEM_DIALOG = "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent"
 work = os.path.realpath(tempfile.mkdtemp(prefix="run-watch-test."))
-started = []
+started_lock = threading.Lock()
+all_started = []
 
 
-def spawn(cmd, cwd, **kw):
+def spawn(cmd, cwd, tracked, **kw):
     p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True, **kw)
-    started.append(p)
+    tracked.append(p)
+    with started_lock:
+        all_started.append(p)
     return p
+
+
+def stop_procs(procs_list):
+    for p in procs_list:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            pass
 
 
 def stamp(t):
     return datetime.fromtimestamp(t, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def claude_log(worktree, session, entries):
-    folder = os.path.join(work, "claude", "projects", "".join(c if c.isalnum() else "-" for c in worktree))
+def claude_log(claude_root, worktree, session, entries):
+    folder = os.path.join(claude_root, "projects", "".join(c if c.isalnum() else "-" for c in worktree))
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, session + ".jsonl")
     with open(path, "w") as f:
@@ -69,9 +88,9 @@ def git(*args, cwd):
                    check=True, capture_output=True)
 
 
-def watch(env, *extra):
-    done = subprocess.run([sys.executable, "-I", script, run_dir, *extra], capture_output=True, text=True, env=env, timeout=120)
-    assert done.returncode == 0, done.stderr
+def run_watch(run_dir, env, *extra, timeout=120):
+    done = subprocess.run([sys.executable, "-I", script, run_dir, *extra], capture_output=True, text=True, env=env, timeout=timeout)
+    assert done.returncode == 0, (done.returncode, done.stderr, done.stdout)
     return done.stdout.splitlines()
 
 
@@ -79,656 +98,900 @@ def lines_for(lines, word, task):
     return [line for line in lines if re.match(rf"^{re.escape(word)} {re.escape(task)}(?:[: ]|$)", line)]
 
 
-try:
-    t_launch = time.time() - 30
-    run_dir = os.path.join(work, "run")
-    os.makedirs(os.path.join(run_dir, "usage"))
-    bin_dir = os.path.join(work, "bin")
-    os.makedirs(bin_dir)
-    elsewhere = os.path.join(work, "elsewhere")
-    os.makedirs(elsewhere)
-    # A reviewer's CLI and the lease script, each one idle process as the real ones are while they
-    # wait; "lease run … -- <command>" holds its turn and runs the command as its child, as lease does.
-    for name in ("codex", "lease"):
-        path = os.path.join(bin_dir, name)
-        open(path, "w").write(f"#!{sys.executable}\nimport subprocess, sys, time\n"
-                              "if 'run' in sys.argv and '--' in sys.argv:\n"
-                              "    subprocess.run(sys.argv[sys.argv.index('--') + 1:])\n"
-                              "time.sleep(600)\n")
-        os.chmod(path, 0o755)
-    os.symlink("/bin/sleep", os.path.join(bin_dir, "SecurityAgent"))   # a copy of a system binary won't run
-    gpu_pids = os.path.join(work, "gpu-pids")
-    ioreg = os.path.join(bin_dir, "fake-ioreg")
-    open(ioreg, "w").write(
-        "#!/bin/sh\n# GPU time that keeps rising, for each pid listed in the file\n"
-        f"for pid in $(cat {gpu_pids} 2>/dev/null); do\n"
-        "  n=$(python3 -c 'import time; print(time.time_ns())')\n"
-        "  printf '+-o AGXDeviceUserClient\\n  {\\n    \"IOUserClientCreator\" = \"pid %s, bench\"\\n"
-        "    \"AppUsage\" = ({\"API\"=\"Metal\",\"accumulatedGPUTime\"=%s})\\n  }\\n' \"$pid\" \"$n\"\n"
-        "done\n")
-    os.chmod(ioreg, 0o755)
-    # CPU use is made up, so no core is burned: the real ps, with the CPU time of each pid listed in
-    # the file set to its share of a core since it started ("fixed:<seconds>": that much CPU, all of it
-    # earlier, and none now). A pid listed in the dialog file shows as the system's own SecurityAgent.
-    cpu_shares = os.path.join(work, "cpu-shares")
-    real_dialog = os.path.join(work, "real-dialog-pids")
-    open(real_dialog, "w").close()
+def base_env(sub_work, **extra):
+    env = dict(
+        os.environ,
+        CLAUDE_CONFIG_DIR=os.path.join(sub_work, "claude"),
+        CODEX_HOME=os.path.join(sub_work, "codex"),
+        T3_USERDATA=os.path.join(sub_work, "t3"),
+        CLAUDE_CODE_TMPDIR=os.path.join(sub_work, "tmp"),
+        RUN_WATCH_PS="/bin/ps",
+        RUN_WATCH_IOREG="true",
+        RUN_WATCH_PMSET="true",
+        RUN_WATCH_DISK_FREE_GB="150",
+        RUN_WATCH_SWAP_GB="0",
+        RUN_WATCH_SAMPLE_SECONDS="0",
+    )
+    env.update(extra)
+    return env
+
+
+def make_fake_ps(bin_dir, cpu_shares, real_dialog):
     fake_ps = os.path.join(bin_dir, "fake-ps")
-    open(fake_ps, "w").write(
-        f"#!{sys.executable}\n"
-        "import subprocess, sys, time\n"
-        f"shares = dict(l.split() for l in open({cpu_shares!r}) if l.strip())\n"
-        "out = subprocess.run(['/bin/ps'] + sys.argv[1:], capture_output=True, text=True).stdout\n"
-        "for line in out.splitlines():\n"
-        "    f = line.split(None, 9)\n"
-        "    if 'time=' in ' '.join(sys.argv) and len(f) >= 9 and f[0] in shares:\n"
-        "        age = time.time() - time.mktime(time.strptime(' '.join(f[4:9]), '%a %b %d %H:%M:%S %Y'))\n"
-        "        fixed = shares[f[0]].startswith('fixed:')\n"
-        "        share = 0.0 if fixed else float(shares[f[0]])\n"
-        "        cpu = float(shares[f[0]][6:]) if fixed else share * age\n"
-        "        f[2], f[3] = f'{share * 100:.1f}', f'{int(cpu // 60)}:{cpu % 60:05.2f}'\n"
-        "        line = ' '.join(f)\n"
-        f"    if 'comm=' in ' '.join(sys.argv) and f and f[0] in open({real_dialog!r}).read().split():\n"
-        f"        line = f[0] + ' ' + {SYSTEM_DIALOG!r}\n"
-        "    print(line)\n")
+    with open(fake_ps, "w") as f:
+        f.write(
+            f"#!{sys.executable}\n"
+            "import subprocess, sys, time\n"
+            f"shares = dict(l.split() for l in open({cpu_shares!r}) if l.strip())\n"
+            "out = subprocess.run(['/bin/ps'] + sys.argv[1:], capture_output=True, text=True).stdout\n"
+            "for line in out.splitlines():\n"
+            "    f = line.split(None, 9)\n"
+            "    if 'time=' in ' '.join(sys.argv) and len(f) >= 9 and f[0] in shares:\n"
+            "        age = time.time() - time.mktime(time.strptime(' '.join(f[4:9]), '%a %b %d %H:%M:%S %Y'))\n"
+            "        fixed = shares[f[0]].startswith('fixed:')\n"
+            "        share = 0.0 if fixed else float(shares[f[0]])\n"
+            "        cpu = float(shares[f[0]][6:]) if fixed else share * age\n"
+            "        f[2], f[3] = f'{share * 100:.1f}', f'{int(cpu // 60)}:{cpu % 60:05.2f}'\n"
+            "        line = ' '.join(f)\n"
+            f"    if 'comm=' in ' '.join(sys.argv) and f and f[0] in open({real_dialog!r}).read().split():\n"
+            f"        line = f[0] + ' ' + {SYSTEM_DIALOG!r}\n"
+            "    print(line)\n"
+        )
     os.chmod(fake_ps, 0o755)
+    return fake_ps
 
-    # The integration checkout and task A's worktree, with a commit merged into main.
-    repo = os.path.join(work, "repo")
-    os.makedirs(repo)
-    git("init", "-q", "-b", "main", cwd=repo)
-    open(os.path.join(repo, "f"), "w").write("1\n")
-    git("add", "f", cwd=repo)
-    git("commit", "-q", "-m", "start", cwd=repo)
-    wt = {t: os.path.join(work, "wt", t) for t in "ABCDEFGHIJKLMNOPQRSTUVWX"}
-    git("worktree", "add", "-q", "-b", "task/a", wt["A"], cwd=repo)
-    for t, path in wt.items():
-        os.makedirs(path, exist_ok=True)
-        os.makedirs(os.path.join(run_dir, t), exist_ok=True)
-    open(os.path.join(wt["A"], "f"), "w").write("2\n")
-    git("commit", "-q", "-am", "the change", cwd=wt["A"])
-    git("merge", "-q", "--ff-only", "task/a", cwd=repo)
-    # a sibling task's branch whose name starts with A's, merged too: not A's merge
-    sib = os.path.join(work, "wt-sibling")
-    git("worktree", "add", "-q", "-b", "task/a-tests", sib, cwd=repo)
-    open(os.path.join(sib, "f"), "w").write("3\n")
-    git("commit", "-q", "-am", "a sibling's change", cwd=sib)
-    git("merge", "-q", "--ff-only", "task/a-tests", cwd=repo)
-    # A's own milestone branch, and another task's (Z's) branch that only looks like one of A's milestones
-    branch_heads = {}
-    for name, text in (("task/a-m3", "4\n"), ("task/a-m2", "5\n")):
-        other = os.path.join(work, "wt-" + name.replace("/", "-"))
-        git("worktree", "add", "-q", "-b", name, other, cwd=repo)
-        open(os.path.join(other, "f"), "w").write(text)
-        git("commit", "-q", "-am", name, cwd=other)
-        git("merge", "-q", "--ff-only", name, cwd=repo)
-        branch_heads[name] = subprocess.run(["git", "-C", other, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 
-    # Processes, each started by a "harness" working in the task's worktree.
-    t_call = time.time() - 1
-    procs = {
-        "A": spawn(["sh", "-c", "sleep 600"], wt["A"]),                                 # a sleeping child
-        "B": spawn(["cat"], wt["B"], stdin=subprocess.PIPE),                           # a blocked stdin read
-        "D": spawn([os.path.join(bin_dir, "codex"), "exec", "review"], wt["D"]),        # a reviewer's CLI
-        "E": spawn([os.path.join(bin_dir, "lease"), "acquire", "cpu", "--owner", "E"], wt["E"]),
-        "F": spawn(["sleep", "600"], wt["F"]),                                        # a CPU benchmark (made-up CPU)
-        "G": spawn(["sleep", "600"], wt["G"]),                                        # a GPU benchmark
-        "H": spawn(["sh", "-c", "sleep 600 & bg=$!; while kill -0 $bg; do sleep 0.5; done"], wt["H"]),
-        "I": spawn(["sleep", "600"], wt["I"]),
-        "K": spawn(["sleep", "600"], wt["K"]),                                        # moved to the background
-        "L": spawn(["sleep", "600"], wt["L"]),                                        # a deliberate server
-        "M": spawn(["sh", "-c", "sleep 600"], wt["M"]),                                # Codex
-        "V": spawn(["sleep", "600"], wt["V"]),                                        # a task that isn't running
-        "O": spawn([os.path.join(bin_dir, "lease"), "run", "cpu", "--owner", "O", "--", "sleep", "600"], wt["O"]),
-        "P": spawn(["sleep", "600"], wt["P"]),                                        # worked earlier, idle now
-        "T": spawn([sys.executable, "-c", "import socket, time; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); "
-                    "c = socket.create_connection(s.getsockname()); a, _ = s.accept(); time.sleep(600)"], wt["T"]),
-        "U": spawn(["sleep", "600"], wt["U"]),                                        # two calls started together
-        "W": spawn(["sleep", "600"], wt["W"]),                                        # 6 s of work, then a wait
-        "X": spawn(["sleep", "600"], wt["X"]),                                        # stuck, beside a finished call
-    }
-    writer = spawn(["sh", "-c", f"while true; do date >> {os.path.join(run_dir, 'I', 'build.log')}; sleep 0.5; done"], elsewhere)
-    open(gpu_pids, "w").write(str(procs["G"].pid))
-    hog = spawn(["sleep", "600"], elsewhere)                                          # not the run's (made-up CPU)
-    open(cpu_shares, "w").write(f"{procs['F'].pid} 1.0\n{hog.pid} 2.0\n{procs['P'].pid} fixed:30\n{procs['W'].pid} fixed:6\n")
-    standin = spawn([os.path.join(bin_dir, "SecurityAgent"), "600"], elsewhere)   # a test's stand-in: no dialog
-    dialog = spawn(["sleep", "600"], elsewhere)                                       # shown as the system's own
-    open(real_dialog, "w").write(str(dialog.pid))
-    dead = subprocess.Popen(["true"])
-    dead.wait()
-    sampler = spawn(["sh", "-c", "sleep 600; :", "usage-sampler"], elsewhere)   # sh stays, with the name
+def make_fake_ioreg(bin_dir, gpu_pids):
+    ioreg = os.path.join(bin_dir, "fake-ioreg")
+    with open(ioreg, "w") as f:
+        f.write(
+            f"#!{sys.executable}\n"
+            "import time\n"
+            "try:\n"
+            f"    pids = open({gpu_pids!r}).read().split()\n"
+            "except OSError:\n"
+            "    pids = []\n"
+            "for pid in pids:\n"
+            "    n = time.time_ns()\n"
+            "    print('+-o AGXDeviceUserClient')\n"
+            "    print('  {')\n"
+            "    print(f'    \"IOUserClientCreator\" = \"pid {pid}, bench\"')\n"
+            "    print(f'    \"AppUsage\" = ({{\"API\"=\"Metal\",\"accumulatedGPUTime\"={n}}})')\n"
+            "    print('  }')\n"
+        )
+    os.chmod(ioreg, 0o755)
+    return ioreg
 
-    tasks = {}
-    for t in wt:
-        tasks[t] = {"worktree": wt[t], "harness": "claude-code", "session": f"00000000-0000-4000-8000-0000000000{ord(t):02x}",
-                    "branch": f"task/{t.lower()}", "launched": stamp(t_launch), "status": "running", "thread": f"thread-{t}"}
-    tasks["N"].update(harness="opencode")
-    tasks["M"].update(harness="codex")
-    del tasks["M"]["session"]
-    tasks["V"].update(status="ready")
-    bash = lambda cid, cmd, **kw: use(cid, "Bash", t_call, command=cmd, **kw)
-    logs = {
-        "A": [bash("a1", "sleep 600")],
-        "B": [bash("b1", "cat > /dev/null")],
-        "C": [use("c1", "mcp__t3-code__t3_thread_wait", t_call, threadId="reviewer")],
-        "D": [bash("d1", "codex exec review")],
-        "E": [bash("e1", "lease acquire cpu --owner E && swift build")],
-        "F": [bash("f1", "python3 bench.py")],
-        "G": [bash("g1", "python3 gpu-bench.py")],
-        "H": [bash("h1", "until ! kill -0 $bg; do sleep 5; done")],
-        "I": [bash("i1", "sleep 600 # waits on a build that writes its log")],
-        "J": [bash("j1", "rm -rf \"$DIR/$name\"")],
-        "K": [bash("k1", "eval frames"), result("k1", t_call + 1, "Command running in background with ID: kk1. Output is "
-                                                f"being written to: {work}/claude-tmp/kk1.output. You will be notified.")],
-        "L": [bash("l1", "server", run_in_background=True), result("l1", t_call + 1, "Command running in background with ID: ll1. "
-                                                                    "Output is being written to: /nowhere/ll1.output.")],
-        "Q": [bash("q1", "ls"), result("q1", t_call)],
-        "R": [use("r1", "mcp__t3-code__t3_thread_send", t_call, message="[long-horizon-orchestrator] run=x task=R status=merged\nbranch=task/r"),
-              result("r1", t_call)],
-        "S": [use("s1", "mcp__cua-driver__click", t_call, x=1)],
-        "V": [bash("v1", "sleep 600")],
-        "O": [bash("o1", "lease run cpu --owner O -- trove-sort-eval frames")],
-        "P": [bash("p1", "python3 eval.py")],
-        "T": [bash("t1", "curl -O https://slow.example/model.bin")],
-        "U": [bash("u1", "sleep 600"), bash("u2", "sleep 600 # in parallel")],
-        "W": [bash("w1", "python3 fetch.py")],
-        "X": [bash("x1", "sleep 600"), use("x2", "Bash", t_call + 1, command="server &"), result("x2", t_call + 2)],
-    }
-    for t, entries in logs.items():
-        claude_log(wt[t], tasks[t]["session"], entries)
-    day = time.strftime("%Y/%m/%d", time.localtime())
-    codex_dir = os.path.join(work, "codex", "sessions", day)
-    os.makedirs(codex_dir)
-    with open(os.path.join(codex_dir, "rollout-review.jsonl"), "w") as f:    # a `codex exec` reviewer there first
-        f.write(json.dumps({"timestamp": stamp(t_launch - 10), "type": "session_meta",
-                            "payload": {"cwd": wt["M"], "originator": "codex_exec", "timestamp": stamp(t_launch - 10)}}) + "\n")
-    with open(os.path.join(codex_dir, "rollout-task.jsonl"), "w") as f:
-        f.write(json.dumps({"timestamp": stamp(t_launch), "type": "session_meta",
-                            "payload": {"cwd": wt["M"], "originator": "T3 Code", "timestamp": stamp(t_launch)}}) + "\n")
-        f.write(json.dumps({"timestamp": stamp(t_call), "type": "response_item",
-                            "payload": {"type": "function_call", "name": "exec_command", "call_id": "m1",
-                                        "arguments": json.dumps({"cmd": "sleep 600"})}}) + "\n")
-    # Q: nothing changed for an hour, and nothing of its own runs.
-    old = time.time() - 3600
-    for path in (wt["Q"], os.path.join(run_dir, "Q"), os.path.dirname(claude_log(wt["Q"], tasks["Q"]["session"], logs["Q"]))):
-        for root, dirs, files in os.walk(path):
-            for name in files + dirs:
-                os.utime(os.path.join(root, name), (old, old))
-        os.utime(path, (old, old))
 
+def make_ag_db(path, mtime, wal_mtime=None):
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)")
+    con.execute("INSERT INTO steps VALUES (1, 132, 2, ?)", (b"\x08\x01",))
+    con.commit()
+    con.close()
+    os.utime(path, (mtime, mtime))
+    if wal_mtime is not None:
+        wal_path = path + "-wal"
+        with open(wal_path, "wb") as f:
+            f.write(b"WAL-placeholder")
+        os.utime(wal_path, (wal_mtime, wal_mtime))
+
+
+def init_repo(path):
+    os.makedirs(path, exist_ok=True)
+    git("init", "-q", "-b", "main", cwd=path)
+    with open(os.path.join(path, "f"), "w") as f:
+        f.write("1\n")
+    git("add", "f", cwd=path)
+    git("commit", "-q", "-m", "start", cwd=path)
+    return path
+
+
+def sc_vm_pmset():
+    """Run before the parallel pool so the temporary qemu-system-aarch64 process never overlaps with other scenarios."""
+    sub = os.path.join(work, "sc-vm-pmset")
+    vm_run = os.path.join(sub, "vm-run")
+    bin_dir = os.path.join(sub, "bin")
+    os.makedirs(vm_run)
+    os.makedirs(bin_dir)
+    tracked = []
+    try:
+        with open(os.path.join(vm_run, "watch.json"), "w") as f:
+            json.dump({"started": stamp(time.time() - 3 * 3600), "tasks": {}}, f)
+        # a stand-in VM: a program named like QEMU (a copy of /bin/sleep is stopped by macOS, so it is built)
+        qemu = os.path.join(bin_dir, "qemu-system-aarch64")
+        has_cc = shutil.which("cc") is not None
+        if has_cc:
+            with open(qemu + ".c", "w") as f:
+                f.write("#include <unistd.h>\nint main(void) { sleep(60); return 0; }\n")
+            has_cc = subprocess.run(["cc", "-o", qemu, qemu + ".c"], capture_output=True).returncode == 0
+        if has_cc:
+            qp = spawn([qemu], sub, tracked)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(qp.pid)], capture_output=True, text=True).stdout.strip():
+                    break
+                time.sleep(0.05)
+
+        def pm(t):
+            return datetime.fromtimestamp(t).astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+
+        t_sleep = time.time() - 2 * 3600
+        pmset = os.path.join(bin_dir, "fake-pmset")
+        log_lines = [
+            f"{pm(t_sleep)} Sleep               \tEntering Sleep state due to 'Software Sleep pid=419':TCPKeepAlive=active",
+            f"{pm(t_sleep + 900)} DarkWake            \tDarkWake from Deep Idle [CDNP] : due to rtc",
+            f"{pm(t_sleep + 960)} Sleep               \tEntering Sleep state due to 'Maintenance Sleep'",
+            f"{pm(t_sleep + 900)} Wake Requests       \t[process=powerd request=UserWake]",
+            f"{pm(t_sleep + 5400)} Wake                \tWake from Normal Sleep [CDNVA] : due to UserActivity",
+        ]
+        pmset_log = os.path.join(sub, "pmset.log")
+        with open(pmset_log, "w") as f:
+            f.write("\n".join(log_lines) + "\n")
+        with open(pmset, "w") as f:
+            f.write(f"#!/bin/sh\ncat {pmset_log}\n")
+        os.chmod(pmset, 0o755)
+        vm_env = base_env(sub, RUN_WATCH_PMSET=pmset)
+
+        first = run_watch(vm_run, vm_env)
+        assert not has_cc or any(l.startswith("vm ") and "qemu-system-aarc" in l and "GB" in l for l in first), first
+        slept = [l for l in first if l.startswith("slept ")]
+        assert len(slept) == 1 and "(Software Sleep pid=419): 90 min" in slept[0], first
+        logged = open(os.path.join(vm_run, "times.log")).read().splitlines()
+        assert len(logged) == 1 and re.fullmatch(r"slept \S+T\d\d:\d\d:\d\d\S* \S+T\d\d:\d\d:\d\d\S* \(Software Sleep pid=419\)", logged[0]), logged
+
+        again = run_watch(vm_run, vm_env)
+        assert (not has_cc or any(l.startswith("vm ") and "still running" in l for l in again)) and not any(l.startswith("slept ") for l in again), again
+
+        with open(pmset_log, "a") as f:
+            f.write(f"{pm(time.time() - 600)} Sleep               \tEntering Sleep state due to 'Clamshell Sleep'\n")
+        dark = run_watch(vm_run, vm_env)
+        assert any(l.startswith("slept ") and " - (Clamshell Sleep)" in l and "dark wake" in l for l in dark), dark
+
+        # a second sleep whose times.log append fails is told again next time, and only it, not the first
+        log_lines.append(f"{pm(t_sleep + 6000)} Sleep               \tEntering Sleep state due to 'Maintenance Sleep'")
+        log_lines.append(f"{pm(t_sleep + 6600)} Wake                \tWake from Normal Sleep [CDNVA] : due to UserActivity")
+        with open(pmset_log, "w") as f:
+            f.write("\n".join(log_lines) + "\n")
+        os.rename(os.path.join(vm_run, "times.log"), os.path.join(vm_run, "times.kept"))
+        os.mkdir(os.path.join(vm_run, "times.log"))
+        failed = run_watch(vm_run, vm_env)
+        assert any(l.startswith("note: couldn't add the sleeps") for l in failed), failed
+        os.rmdir(os.path.join(vm_run, "times.log"))
+        retold = [l for l in run_watch(vm_run, vm_env) if l.startswith("slept ") and " - (" not in l]
+        assert len(retold) == 1 and "(Maintenance Sleep)" in retold[0], retold
+    finally:
+        stop_procs(tracked)
+
+
+def sc_core_hangs():
+    """Core hangs/idle/approval/quiet/hog/disk/swap/dialog/keep-awake/sampler/times/samples scenario."""
+    sub = os.path.join(work, "sc-core")
+    run_dir = os.path.join(sub, "run")
+    bin_dir = os.path.join(sub, "bin")
+    elsewhere = os.path.join(sub, "elsewhere")
+    claude_dir = os.path.join(sub, "claude")
+    os.makedirs(os.path.join(run_dir, "usage"))
+    os.makedirs(bin_dir)
+    os.makedirs(elsewhere)
+    tracked = []
+    try:
+        t_launch = time.time() - 120
+        for name in ("codex", "lease"):
+            path = os.path.join(bin_dir, name)
+            with open(path, "w") as f:
+                f.write(
+                    f"#!{sys.executable}\nimport subprocess, sys, time\n"
+                    "if 'run' in sys.argv and '--' in sys.argv:\n"
+                    "    subprocess.run(sys.argv[sys.argv.index('--') + 1:])\n"
+                    "time.sleep(600)\n"
+                )
+            os.chmod(path, 0o755)
+        os.symlink("/bin/sleep", os.path.join(bin_dir, "SecurityAgent"))
+        gpu_pids = os.path.join(sub, "gpu-pids")
+        ioreg = make_fake_ioreg(bin_dir, gpu_pids)
+        cpu_shares = os.path.join(sub, "cpu-shares")
+        real_dialog = os.path.join(sub, "real-dialog-pids")
+        open(real_dialog, "w").close()
+        fake_ps = make_fake_ps(bin_dir, cpu_shares, real_dialog)
+
+        repo = init_repo(os.path.join(sub, "repo"))
+        wt = {t: os.path.join(sub, "wt", t) for t in "ABCDEFGHIJKLMNOPQRSTUVWX"}
+        git("worktree", "add", "-q", "-b", "task/a", wt["A"], cwd=repo)
+        for t, path in wt.items():
+            os.makedirs(path, exist_ok=True)
+            os.makedirs(os.path.join(run_dir, t), exist_ok=True)
+        with open(os.path.join(wt["A"], "f"), "w") as f:
+            f.write("2\n")
+        git("commit", "-q", "-am", "the change", cwd=wt["A"])
+        git("merge", "-q", "--ff-only", "task/a", cwd=repo)
+
+        sib = os.path.join(sub, "wt-sibling")
+        git("worktree", "add", "-q", "-b", "task/a-tests", sib, cwd=repo)
+        with open(os.path.join(sib, "f"), "w") as f:
+            f.write("3\n")
+        git("commit", "-q", "-am", "a sibling's change", cwd=sib)
+        git("merge", "-q", "--ff-only", "task/a-tests", cwd=repo)
+
+        branch_heads = {}
+        for name, text in (("task/a-m3", "4\n"), ("task/a-m2", "5\n")):
+            other = os.path.join(sub, "wt-" + name.replace("/", "-"))
+            git("worktree", "add", "-q", "-b", name, other, cwd=repo)
+            with open(os.path.join(other, "f"), "w") as f:
+                f.write(text)
+            git("commit", "-q", "-am", name, cwd=other)
+            git("merge", "-q", "--ff-only", name, cwd=repo)
+            branch_heads[name] = subprocess.run(["git", "-C", other, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+        t_ready_file = os.path.join(elsewhere, "t-sock-ready")
+        t_call = time.time()
+        procs = {
+            "A": spawn(["sh", "-c", "sleep 600"], wt["A"], tracked),
+            "B": spawn(["cat"], wt["B"], tracked, stdin=subprocess.PIPE),
+            "D": spawn([os.path.join(bin_dir, "codex"), "exec", "review"], wt["D"], tracked),
+            "E": spawn([os.path.join(bin_dir, "lease"), "acquire", "cpu", "--owner", "E"], wt["E"], tracked),
+            "F": spawn(["sleep", "600"], wt["F"], tracked),
+            "G": spawn(["sleep", "600"], wt["G"], tracked),
+            "H": spawn(["sh", "-c", "sleep 600 & bg=$!; while kill -0 $bg; do sleep 0.5; done"], wt["H"], tracked),
+            "I": spawn(["sleep", "600"], wt["I"], tracked),
+            "K": spawn(["sleep", "600"], wt["K"], tracked),
+            "L": spawn(["sleep", "600"], wt["L"], tracked),
+            "M": spawn(["sh", "-c", "sleep 600"], wt["M"], tracked),
+            "V": spawn(["sleep", "600"], wt["V"], tracked),
+            "O": spawn([os.path.join(bin_dir, "lease"), "run", "cpu", "--owner", "O", "--", "sleep", "600"], wt["O"], tracked),
+            "P": spawn(["sleep", "600"], wt["P"], tracked),
+            "T": spawn([sys.executable, "-c",
+                        "import socket, time; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); "
+                        f"c = socket.create_connection(s.getsockname()); a, _ = s.accept(); open({t_ready_file!r}, 'w').close(); time.sleep(600)"],
+                       wt["T"], tracked),
+            "U": spawn(["sleep", "600"], wt["U"], tracked),
+            "W": spawn(["sleep", "600"], wt["W"], tracked),
+            "X": spawn(["sleep", "600"], wt["X"], tracked),
+        }
+        spawn(["sh", "-c", f"while true; do date >> {os.path.join(run_dir, 'I', 'build.log')}; sleep 0.5; done"], elsewhere, tracked)
+        with open(gpu_pids, "w") as f:
+            f.write(str(procs["G"].pid))
+        hog = spawn(["sleep", "600"], elsewhere, tracked)
+        with open(cpu_shares, "w") as f:
+            f.write(f"{procs['F'].pid} 1.0\n{hog.pid} 2.0\n{procs['P'].pid} fixed:30\n{procs['W'].pid} fixed:6\n")
+        standin = spawn([os.path.join(bin_dir, "SecurityAgent"), "600"], elsewhere, tracked)
+        dialog = spawn(["sleep", "600"], elsewhere, tracked)
+        with open(real_dialog, "w") as f:
+            f.write(str(dialog.pid))
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        sampler = spawn(["sh", "-c", "sleep 600; :", "usage-sampler"], elsewhere, tracked)
+
+        # Wait for O's child (sleep 600) and T's loopback TCP socket so we know exact readiness time.
+        ready_deadline = time.monotonic() + 10.0
+        while time.monotonic() < ready_deadline:
+            o_kids = subprocess.run(["pgrep", "-P", str(procs["O"].pid)], capture_output=True, text=True).stdout.split()
+            if o_kids and os.path.exists(t_ready_file):
+                break
+            time.sleep(0.05)
+        t_children_ready = time.time()
+        call_start_s = max(2, int(math.ceil(t_children_ready - t_call)) + 1)
+
+        tasks = {}
+        for t in wt:
+            tasks[t] = {
+                "worktree": wt[t],
+                "harness": "claude-code",
+                "session": f"00000000-0000-4000-8000-0000000000{ord(t):02x}",
+                "branch": f"task/{t.lower()}",
+                "launched": stamp(t_launch),
+                "status": "running",
+                "thread": f"thread-{t}",
+            }
+        tasks["N"].update(harness="opencode")
+        tasks["M"].update(harness="codex")
+        del tasks["M"]["session"]
+        tasks["V"].update(status="ready")
+        bash = lambda cid, cmd, **kw: use(cid, "Bash", t_call, command=cmd, **kw)
+        logs = {
+            "A": [bash("a1", "sleep 600")],
+            "B": [bash("b1", "cat > /dev/null")],
+            "C": [use("c1", "mcp__t3-code__t3_thread_wait", t_call, threadId="reviewer")],
+            "D": [bash("d1", "codex exec review")],
+            "E": [bash("e1", "lease acquire cpu --owner E && swift build")],
+            "F": [bash("f1", "python3 bench.py")],
+            "G": [bash("g1", "python3 gpu-bench.py")],
+            "H": [bash("h1", "until ! kill -0 $bg; do sleep 5; done")],
+            "I": [bash("i1", "sleep 600 # waits on a build that writes its log")],
+            "J": [bash("j1", "rm -rf \"$DIR/$name\"")],
+            "K": [bash("k1", "eval frames"), result("k1", t_call + 1, "Command running in background with ID: kk1. Output is "
+                                                    f"being written to: {sub}/claude-tmp/kk1.output. You will be notified.")],
+            "L": [bash("l1", "server", run_in_background=True), result("l1", t_call + 1, "Command running in background with ID: ll1. "
+                                                                        "Output is being written to: /nowhere/ll1.output.")],
+            "Q": [bash("q1", "ls"), result("q1", t_call)],
+            "R": [use("r1", "mcp__t3-code__t3_thread_send", t_call, message="[long-horizon-orchestrator] run=x task=R status=merged\nbranch=task/r"),
+                  result("r1", t_call)],
+            "S": [use("s1", "mcp__cua-driver__click", t_call, x=1)],
+            "V": [bash("v1", "sleep 600")],
+            "O": [bash("o1", "lease run cpu --owner O -- trove-sort-eval frames")],
+            "P": [bash("p1", "python3 eval.py")],
+            "T": [bash("t1", "curl -O https://slow.example/model.bin")],
+            "U": [bash("u1", "sleep 600"), bash("u2", "sleep 600 # in parallel")],
+            "W": [bash("w1", "python3 fetch.py")],
+            "X": [bash("x1", "sleep 600"), use("x2", "Bash", t_call + 1, command="server &"), result("x2", t_call + 2)],
+        }
+        for t, entries in logs.items():
+            claude_log(claude_dir, wt[t], tasks[t]["session"], entries)
+        day = time.strftime("%Y/%m/%d", time.localtime())
+        codex_dir = os.path.join(sub, "codex", "sessions", day)
+        os.makedirs(codex_dir)
+        with open(os.path.join(codex_dir, "rollout-review.jsonl"), "w") as f:
+            f.write(json.dumps({"timestamp": stamp(t_launch - 10), "type": "session_meta",
+                                "payload": {"cwd": wt["M"], "originator": "codex_exec", "timestamp": stamp(t_launch - 10)}}) + "\n")
+        with open(os.path.join(codex_dir, "rollout-task.jsonl"), "w") as f:
+            f.write(json.dumps({"timestamp": stamp(t_launch), "type": "session_meta",
+                                "payload": {"cwd": wt["M"], "originator": "T3 Code", "timestamp": stamp(t_launch)}}) + "\n")
+            f.write(json.dumps({"timestamp": stamp(t_call), "type": "response_item",
+                                "payload": {"type": "function_call", "name": "exec_command", "call_id": "m1",
+                                            "arguments": json.dumps({"cmd": "sleep 600"})}}) + "\n")
+
+        old = time.time() - 3600
+        for path in (wt["Q"], os.path.join(run_dir, "Q"), os.path.dirname(claude_log(claude_dir, wt["Q"], tasks["Q"]["session"], logs["Q"]))):
+            for root_p, dirs, files in os.walk(path):
+                for name in files + dirs:
+                    os.utime(os.path.join(root_p, name), (old, old))
+            os.utime(path, (old, old))
+
+        with open(os.path.join(run_dir, "watch.json"), "w") as f:
+            json.dump({"started": stamp(t_launch - 60), "repo": repo, "integration_branch": "main",
+                       "keep_awake_pid": dead.pid, "sampler_pid": sampler.pid,
+                       "tasks": dict(tasks, Z={"branch": "task/a-m2", "status": "merged"})}, f)
+        now_t = time.time()
+        with open(os.path.join(run_dir, "usage", "machine.jsonl"), "w") as f:
+            for dt, free in ((-400, 151.0), (-120, 150.0), (-60, 138.0)):
+                f.write(json.dumps({"t": datetime.fromtimestamp(now_t + dt).astimezone().isoformat(), "disk_free_gb": free}) + "\n")
+
+        env = base_env(
+            sub,
+            RUN_WATCH_HANG_MINUTES="0.05",
+            RUN_WATCH_QUIET_MINUTES="0.5",
+            RUN_WATCH_HOG_MINUTES="0.05",
+            RUN_WATCH_SAMPLE_SECONDS="0.2",
+            RUN_WATCH_CALL_START_SECONDS=str(call_start_s),
+            RUN_WATCH_IOREG=ioreg,
+            RUN_WATCH_PS=fake_ps,
+            RUN_WATCH_DISK_FREE_GB="138",
+            RUN_WATCH_SWAP_GB="25",
+            RUN_WATCH_GROWTH_MB="2",
+            RUN_WATCH_RESIZE_SECONDS="0",
+        )
+
+        a_temp = os.path.join(sub, "tmp", f"claude-{os.getuid()}", "".join(c if c.isalnum() else "-" for c in wt["A"]))
+        os.makedirs(os.path.join(a_temp, "s1", "scratchpad"))
+
+        def fill(name, mb):
+            with open(os.path.join(a_temp, "s1", "scratchpad", name), "wb") as f:
+                f.write(b"x" * (mb << 20))
+
+        fill("model.bin", 6)
+        a_scratch = os.path.join(sub, "tmp", f"claude-{os.getuid()}",
+                                 "".join(c if c.isalnum() else "-" for c in os.path.join(run_dir, "A", "scratch", "e2e")))
+        os.makedirs(os.path.join(a_scratch, "s2", "scratchpad"))
+        with open(os.path.join(a_scratch, "s2", "scratchpad", "lib.bin"), "wb") as f:
+            f.write(b"x" * (1 << 20))
+        before = sorted(os.listdir(run_dir))
+
+        # Wait until both: (1) ps's integer lstart for `server` will be strictly past t_call + CALL_START_S,
+        # and (2) every initial process (including O's child) is past the 3.0s hang/hog window.
+        target_t = max(math.floor(t_call + call_start_s) + 1.15, t_children_ready + 3.25)
+        rem = target_t - time.time()
+        if rem > 0:
+            time.sleep(rem)
+        server = spawn(["sleep", "600"], wt["A"], tracked)
+        with open(cpu_shares, "a") as f:
+            f.write(f"{server.pid} 1.0\n")
+        time.sleep(0.1)
+
+        out = run_watch(run_dir, env)
+        t_first_watch_done = time.time()
+        text = "\n".join(out)
+
+        # the two hangs, with their process IDs and the kill that stops them
+        a = lines_for(out, "hang", "A")
+        assert len(a) == 1 and str(procs["A"].pid) in a[0] and f"kill {procs['A'].pid}" in a[0] and "sleep 600" in a[0], text
+        assert str(server.pid) not in a[0], text
+        # a lease that holds its turn is judged by its command: the stuck command is named, not the lease
+        o = lines_for(out, "hang", "O")
+        held = subprocess.run(["pgrep", "-P", str(procs["O"].pid)], capture_output=True, text=True).stdout.split()
+        assert len(o) == 1 and held and f"kill {held[0]}" in o[0] and f"kill {procs['O'].pid}" not in o[0], (held, text)
+        # idle now but busy earlier, or holding a network connection: a look, not a kill
+        p = lines_for(out, "idle", "P")
+        assert len(p) == 1 and "isn't shown to have used no CPU" in p[0] and "kill" not in p[0] and not lines_for(out, "hang", "P"), text
+        w = lines_for(out, "idle", "W")
+        assert len(w) == 1 and "kill" not in w[0] and not lines_for(out, "hang", "W"), text
+        tn = lines_for(out, "idle", "T")
+        assert len(tn) == 1 and "network connection" in tn[0] and not lines_for(out, "hang", "T"), text
+        # two calls started together, or a stuck call beside another (finished) call: no kill offered
+        u = lines_for(out, "hang", "U")
+        assert len(u) == 2 and all("another call started within a minute" in line and "kill" not in line for line in u), text
+        x = lines_for(out, "hang", "X")
+        assert len(x) == 1 and "another call started within a minute" in x[0] and "kill" not in x[0], text
+        b = lines_for(out, "hang", "B")
+        assert len(b) == 1 and str(procs["B"].pid) in b[0] and "cat > /dev/null" in b[0], text
+        # an approval wait, backgrounded call, Codex task, stuck non-shell call
+        assert len(lines_for(out, "approval", "J")) == 1, text
+        assert len(lines_for(out, "hang", "K")) == 1 and str(procs["K"].pid) in lines_for(out, "hang", "K")[0], text
+        assert len(lines_for(out, "hang", "M")) == 1 and str(procs["M"].pid) in lines_for(out, "hang", "M")[0], text
+        assert len(lines_for(out, "hang", "S")) == 1 and "mcp__cua-driver__click" in lines_for(out, "hang", "S")[0], text
+        # benign long calls
+        for t in "CDEFGHILRV":
+            assert not [line for line in out if line.split(":")[0].split(" ")[:2] in (["hang", t], ["approval", t], ["quiet", t])], (t, text)
+        # quiet, blind once, hog once (and never the run's own busy benchmark)
+        assert len(lines_for(out, "quiet", "Q")) == 1, text
+        assert len(lines_for(out, "blind", "N")) == 1, text
+        assert [line for line in out if line.startswith(f"hog {hog.pid} ")], text
+        assert not [line for line in out if line.startswith(f"hog {procs['F'].pid} ")], text
+        # the machine
+        assert any(line.startswith("disk: free disk fell 12.0 GB") and f"largest of the tasks' folders: {a_temp} 6 MB" in line
+                   for line in out), text
+        assert any(line.startswith("swap: 25.0 GB") for line in out), text
+        assert any(line.startswith("dialog:") and str(dialog.pid) in line for line in out), text
+        assert not any(line.startswith("dialog:") and str(standin.pid) in line for line in out), text
+        assert any(line.startswith(f"keep-awake: caffeinate pid {dead.pid}") for line in out), text
+        assert not any(line.startswith("sampler:") for line in out), text
+        # exact times, once
+        head = subprocess.run(["git", "-C", wt["A"], "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        assert any(line.startswith("commit A ") and head[:10] in line and "the change" in line for line in out), text
+        assert any(line.startswith("merged A ") and head[:10] in line and "into main" in line for line in out), text
+        sibling = subprocess.run(["git", "-C", sib, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        assert not any(line.startswith("merged A ") and sibling[:10] in line for line in out), text
+        assert any(line.startswith("merged A ") and branch_heads["task/a-m3"][:10] in line for line in out), text
+        assert not any(line.startswith("merged A ") and branch_heads["task/a-m2"][:10] in line for line in out), text
+        assert any(line.startswith("report R ") and "status=merged" in line for line in out), text
+        # it writes only its state file, and adds the time lines to times.log
+        assert sorted(os.listdir(run_dir)) == sorted(before + ["run-watch.lock", "run-watch.state.json", "times.log"]), os.listdir(run_dir)
+        times = open(os.path.join(run_dir, "times.log")).read().splitlines()
+        assert times == [line for line in out if line.split(" ")[0] in ("commit", "merged", "report")] and len(times) >= 3, times
+
+        # The second run: hangs are said again; what was told once (blind, hog, a fall, times) isn't.
+        out2 = run_watch(run_dir, env)
+        text2 = "\n".join(out2)
+        assert len(lines_for(out2, "hang", "A")) == 1 and len(lines_for(out2, "hang", "B")) == 1, text2
+        for word in ("blind", f"hog {hog.pid} ", "commit", "merged", "report", "disk: free disk fell"):
+            assert not [line for line in out2 if line.startswith(word)], (word, text2)
+        assert open(os.path.join(run_dir, "times.log")).read().splitlines() == times
+
+        # the sampler stops: its line; a stdin read that ended: no hang; scratchpad grew +3 MB
+        os.killpg(sampler.pid, signal.SIGTERM)
+        procs["B"].stdin.close()
+        procs["B"].wait()
+        fill("build.bin", 3)
+        # Ensure at least 3.1s elapsed since the first sample so A's anchor sample retention (>= 3s) holds deterministically.
+        first_samples = [v for k, v in json.load(open(os.path.join(run_dir, "run-watch.state.json")))["samples"].items()
+                         if k.startswith(f"{procs['A'].pid}@")]
+        first_ts = first_samples[0][0][0] if first_samples else t_first_watch_done
+        rem3 = (first_ts + 3.2) - time.time()
+        if rem3 > 0:
+            time.sleep(rem3)
+        out3 = run_watch(run_dir, dict(env, RUN_WATCH_DISK_FREE_GB="15"))
+        assert any(line.startswith("disk: 15.0 GB free, below 20 GB") and f"grew most: {a_temp} +3 MB since" in line
+                   and "now 9 MB" in line for line in out3), out3
+        sized = json.load(open(os.path.join(run_dir, "run-watch.state.json")))["folders"]
+        assert sized.get(a_scratch, [0, 0])[1] >= 1024, sized
+        assert any(line.startswith(f"sampler: the usage sampler (pid {sampler.pid})") for line in out3), out3
+        assert not lines_for(out3, "hang", "B"), out3
+        kept = [v for k, v in json.load(open(os.path.join(run_dir, "run-watch.state.json")))["samples"].items()
+                if k.startswith(f"{procs['A'].pid}@")]
+        assert kept and kept[0][-1][0] - kept[0][0][0] >= 3, kept
+    finally:
+        stop_procs(tracked)
+
+
+def sc_times_retry():
+    """times.log unwritable: emits note and retries on the next wake."""
+    sub = os.path.join(work, "sc-times-retry")
+    run_dir = os.path.join(sub, "run")
+    os.makedirs(os.path.join(run_dir, "A"))
+    repo = init_repo(os.path.join(sub, "repo"))
+    wt_a = os.path.join(sub, "wt-A")
+    git("worktree", "add", "-q", "-b", "task/a", wt_a, cwd=repo)
+    with open(os.path.join(wt_a, "f"), "w") as f:
+        f.write("2\n")
+    git("commit", "-q", "-am", "first change", cwd=wt_a)
+    t_launch = time.time() - 30
     with open(os.path.join(run_dir, "watch.json"), "w") as f:
-        json.dump({"started": stamp(t_launch - 60), "repo": repo, "integration_branch": "main",
-                   "keep_awake_pid": dead.pid, "sampler_pid": sampler.pid,
-                   "tasks": dict(tasks, Z={"branch": "task/a-m2", "status": "merged"})}, f)
-    now = time.time()
-    with open(os.path.join(run_dir, "usage", "machine.jsonl"), "w") as f:
-        for dt, free in ((-400, 151.0), (-120, 150.0), (-60, 138.0)):
-            f.write(json.dumps({"t": datetime.fromtimestamp(now + dt).astimezone().isoformat(), "disk_free_gb": free}) + "\n")
+        json.dump({
+            "started": stamp(t_launch - 60),
+            "repo": repo,
+            "integration_branch": "main",
+            "tasks": {"A": {"worktree": wt_a, "harness": "other", "branch": "task/a",
+                            "launched": stamp(t_launch), "status": "running"}},
+        }, f)
+    env = base_env(sub)
+    out1 = run_watch(run_dir, env)
+    assert any(l.startswith("commit A ") and "first change" in l for l in out1), out1
 
-    env = dict(os.environ, CLAUDE_CONFIG_DIR=os.path.join(work, "claude"), CODEX_HOME=os.path.join(work, "codex"),
-               T3_USERDATA=os.path.join(work, "t3"),
-               RUN_WATCH_HANG_MINUTES="0.05", RUN_WATCH_QUIET_MINUTES="0.5", RUN_WATCH_HOG_MINUTES="0.05",
-               RUN_WATCH_SAMPLE_SECONDS="0.5", RUN_WATCH_CALL_START_SECONDS="4", RUN_WATCH_IOREG=ioreg, RUN_WATCH_PS=fake_ps, RUN_WATCH_PMSET="true", RUN_WATCH_DISK_FREE_GB="138", RUN_WATCH_SWAP_GB="25",
-               CLAUDE_CODE_TMPDIR=os.path.join(work, "tmp"), RUN_WATCH_GROWTH_MB="2", RUN_WATCH_RESIZE_SECONDS="0")
-    # task A's Claude Code temp folder, where a session's scratchpad fills up (the disk line names it)
-    a_temp = os.path.join(work, "tmp", f"claude-{os.getuid()}", "".join(c if c.isalnum() else "-" for c in wt["A"]))
-    os.makedirs(os.path.join(a_temp, "s1", "scratchpad"))
-    def fill(name, mb):
-        with open(os.path.join(a_temp, "s1", "scratchpad", name), "wb") as f:
-            f.write(b"x" * (mb << 20))
-    fill("model.bin", 6)
-    # a session task A started in its scratch folder: sized too
-    a_scratch = os.path.join(work, "tmp", f"claude-{os.getuid()}", "".join(c if c.isalnum() else "-" for c in os.path.join(run_dir, "A", "scratch", "e2e")))
-    os.makedirs(os.path.join(a_scratch, "s2", "scratchpad"))
-    with open(os.path.join(a_scratch, "s2", "scratchpad", "lib.bin"), "wb") as f:
-        f.write(b"x" * (1 << 20))
-    before = sorted(os.listdir(run_dir))
-    # A's busy server, started by a later call: not A's stuck call's, so its CPU hides nothing.
-    time.sleep(5)                                           # past the 4-second "minute" a call's processes start in
-    server = spawn(["sleep", "600"], wt["A"])
-    with open(cpu_shares, "a") as f:
-        f.write(f"{server.pid} 1.0\n")
-    time.sleep(3.5)                                         # A's call is past the 3-second "6 minutes"
-    out = watch(env)
-    text = "\n".join(out)
-
-    # the two hangs, with their process IDs and the kill that stops them
-    a = lines_for(out, "hang", "A")
-    assert len(a) == 1 and str(procs["A"].pid) in a[0] and f"kill {procs['A'].pid}" in a[0] and "sleep 600" in a[0], text
-    assert str(server.pid) not in a[0], text
-    # a lease that holds its turn is judged by its command: the stuck command is named, not the lease
-    o = lines_for(out, "hang", "O")
-    held = subprocess.run(["pgrep", "-P", str(procs["O"].pid)], capture_output=True, text=True).stdout.split()
-    assert len(o) == 1 and held and f"kill {held[0]}" in o[0] and f"kill {procs['O'].pid}" not in o[0], (held, text)
-    # idle now but busy earlier, or holding a network connection: a look, not a kill
-    p = lines_for(out, "idle", "P")
-    assert len(p) == 1 and "isn't shown to have used no CPU" in p[0] and "kill" not in p[0] and not lines_for(out, "hang", "P"), text
-    w = lines_for(out, "idle", "W")                         # 6 s of CPU earlier: not shown idle, though its average is low
-    assert len(w) == 1 and "kill" not in w[0] and not lines_for(out, "hang", "W"), text
-    tn = lines_for(out, "idle", "T")
-    assert len(tn) == 1 and "network connection" in tn[0] and not lines_for(out, "hang", "T"), text
-    # two calls started together, or a stuck call beside another (finished) call: no kill offered
-    u = lines_for(out, "hang", "U")
-    assert len(u) == 2 and all("another call started within a minute" in line and "kill" not in line for line in u), text
-    x = lines_for(out, "hang", "X")
-    assert len(x) == 1 and "another call started within a minute" in x[0] and "kill" not in x[0], text
-    b = lines_for(out, "hang", "B")
-    assert len(b) == 1 and str(procs["B"].pid) in b[0] and "cat > /dev/null" in b[0], text
-    # an approval wait: a shell call with no process; a call moved to the background on its timeout;
-    # a Codex task's command; a stuck non-shell call
-    assert len(lines_for(out, "approval", "J")) == 1, text
-    assert len(lines_for(out, "hang", "K")) == 1 and str(procs["K"].pid) in lines_for(out, "hang", "K")[0], text
-    assert len(lines_for(out, "hang", "M")) == 1 and str(procs["M"].pid) in lines_for(out, "hang", "M")[0], text
-    assert len(lines_for(out, "hang", "S")) == 1 and "mcp__cua-driver__click" in lines_for(out, "hang", "S")[0], text
-    # the benign long calls: reviewer waits, a lease queue, CPU and GPU benchmarks, a sleep loop, a
-    # job writing its log, a deliberate background server, a task that isn't running
-    for t in "CDEFGHILRV":
-        assert not [line for line in out if line.split(":")[0].split(" ")[:2] in (["hang", t], ["approval", t], ["quiet", t])], (t, text)
-    # quiet, blind once, hog once (and never the run's own busy benchmark)
-    assert len(lines_for(out, "quiet", "Q")) == 1, text
-    assert len(lines_for(out, "blind", "N")) == 1, text
-    assert [line for line in out if line.startswith(f"hog {hog.pid} ")], text
-    assert not [line for line in out if line.startswith(f"hog {procs['F'].pid} ")], text
-    # the machine
-    assert any(line.startswith("disk: free disk fell 12.0 GB") and f"largest of the tasks' folders: {a_temp} 6 MB" in line
-               for line in out), text
-    assert any(line.startswith("swap: 25.0 GB") for line in out), text
-    assert any(line.startswith("dialog:") and str(dialog.pid) in line for line in out), text
-    assert not any(line.startswith("dialog:") and str(standin.pid) in line for line in out), text
-    assert any(line.startswith(f"keep-awake: caffeinate pid {dead.pid}") for line in out), text
-    assert not any(line.startswith("sampler:") for line in out), text
-    # exact times, once
-    head = subprocess.run(["git", "-C", wt["A"], "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    assert any(line.startswith("commit A ") and head[:10] in line and "the change" in line for line in out), text
-    assert any(line.startswith("merged A ") and head[:10] in line and "into main" in line for line in out), text
-    sibling = subprocess.run(["git", "-C", sib, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    assert not any(line.startswith("merged A ") and sibling[:10] in line for line in out), text
-    assert any(line.startswith("merged A ") and branch_heads["task/a-m3"][:10] in line for line in out), text
-    assert not any(line.startswith("merged A ") and branch_heads["task/a-m2"][:10] in line for line in out), text
-    assert any(line.startswith("report R ") and "status=merged" in line for line in out), text
-    # it writes only its state file, and adds the time lines to times.log
-    assert sorted(os.listdir(run_dir)) == sorted(before + ["run-watch.lock", "run-watch.state.json", "times.log"]), os.listdir(run_dir)
-    times = open(os.path.join(run_dir, "times.log")).read().splitlines()
-    assert times == [line for line in out if line.split(" ")[0] in ("commit", "merged", "report")] and len(times) >= 3, times
-
-    # The second run: hangs are said again; what was told once (blind, hog, a fall, times) isn't.
-    out2 = watch(env)
-    text2 = "\n".join(out2)
-    assert len(lines_for(out2, "hang", "A")) == 1 and len(lines_for(out2, "hang", "B")) == 1, text2
-    for word in ("blind", f"hog {hog.pid} ", "commit", "merged", "report", "disk: free disk fell"):
-        assert not [line for line in out2 if line.startswith(word)], (word, text2)
-    assert open(os.path.join(run_dir, "times.log")).read().splitlines() == times   # nothing new to add
-    # times.log can't be written: a note, and the time is printed (and tried) again on the next wake
     times_path = os.path.join(run_dir, "times.log")
     os.rename(times_path, times_path + ".kept")
     os.makedirs(times_path)
-    git("commit", "-q", "--allow-empty", "-m", "another change", cwd=wt["A"])
-    failed = watch(env)
+    git("commit", "-q", "--allow-empty", "-m", "another change", cwd=wt_a)
+    failed = run_watch(run_dir, env)
     assert [l for l in failed if l.startswith("commit A ") and "another change" in l], failed
     assert [l for l in failed if l.startswith("note: couldn't add the times")], failed
     os.rmdir(times_path)
     os.rename(times_path + ".kept", times_path)
-    retried = watch(env)
+    retried = run_watch(run_dir, env)
     assert [l for l in retried if l.startswith("commit A ") and "another change" in l], retried
     assert "another change" in open(times_path).read().splitlines()[-1]
 
-    # the sampler stops: its line; a stdin read that ended: no hang
-    os.killpg(sampler.pid, signal.SIGTERM)
-    procs["B"].stdin.close()
-    procs["B"].wait()
-    fill("build.bin", 3)                                   # the scratchpad grew by 3 MB since the last disk line
-    out3 = watch(dict(env, RUN_WATCH_DISK_FREE_GB="15"))
-    assert any(line.startswith("disk: 15.0 GB free, below 20 GB") and f"grew most: {a_temp} +3 MB since" in line
-               and "now 9 MB" in line for line in out3), out3
-    sized = json.load(open(os.path.join(run_dir, "run-watch.state.json")))["folders"]
-    assert sized.get(a_scratch, [0, 0])[1] >= 1024, sized
+
+def sc_disk_resize():
+    """Low-disk folder resize throttling (RESIZE_S) and malformed folder state resilience."""
+    sub = os.path.join(work, "sc-disk-resize")
+    run_dir = os.path.join(sub, "run")
+    wt_a = os.path.join(sub, "wt-A")
+    os.makedirs(os.path.join(run_dir, "A"))
+    os.makedirs(wt_a)
+    a_temp = os.path.join(sub, "tmp", f"claude-{os.getuid()}", "".join(c if c.isalnum() else "-" for c in wt_a))
+    os.makedirs(os.path.join(a_temp, "s1", "scratchpad"))
+    with open(os.path.join(a_temp, "s1", "scratchpad", "model.bin"), "wb") as f:
+        f.write(b"x" * (6 << 20))
+    with open(os.path.join(run_dir, "watch.json"), "w") as f:
+        json.dump({
+            "started": stamp(time.time() - 60),
+            "tasks": {"A": {"worktree": wt_a, "harness": "other", "launched": stamp(time.time() - 30), "status": "running"}},
+        }, f)
+    env_init = base_env(sub, RUN_WATCH_DISK_FREE_GB="15", RUN_WATCH_GROWTH_MB="2", RUN_WATCH_RESIZE_SECONDS="0")
+    out1 = run_watch(run_dir, env_init)
+    assert any(l.startswith("disk: 15.0 GB free, below 20 GB") and a_temp in l for l in out1), out1
+
     # while disk only stays low, the folders aren't sized again within 10 minutes (the real interval)
-    low = dict(env, RUN_WATCH_DISK_FREE_GB="15")
-    del low["RUN_WATCH_RESIZE_SECONDS"]
-    again = [l for l in watch(low) if l.startswith("disk:")]
+    low = base_env(sub, RUN_WATCH_DISK_FREE_GB="15", RUN_WATCH_GROWTH_MB="2")
+    again = [l for l in run_watch(run_dir, low) if l.startswith("disk:")]
     assert again and not any("grew most" in l or "largest" in l for l in again), again
+
     # a malformed folder record in the state is ignored, not a crash
     state_path = os.path.join(run_dir, "run-watch.state.json")
     for bad in ("x", {"p": [1]}, None):
         st = json.load(open(state_path))
         st["folders"], st["folders_sized"] = bad, 0
-        json.dump(st, open(state_path, "w"))
-        assert any(l.startswith("disk:") and "tasks' folders" in l or "grew most" in l for l in watch(low))
-    assert any(line.startswith(f"sampler: the usage sampler (pid {sampler.pid})") for line in out3), out3
-    assert not lines_for(out3, "hang", "B"), out3
-    # after three runs, A's process still has its first sample (older than the 3-second window) in the state
-    kept = [v for k, v in json.load(open(os.path.join(run_dir, "run-watch.state.json")))["samples"].items()
-            if k.startswith(f"{procs['A'].pid}@")]
-    assert kept and kept[0][-1][0] - kept[0][0][0] >= 3, kept
+        with open(state_path, "w") as f:
+            json.dump(st, f)
+        assert any(l.startswith("disk:") and ("tasks' folders" in l or "grew most" in l) for l in run_watch(run_dir, low))
 
-    # no watch.json: a note, and the machine checks still run; a usage error
-    os.remove(os.path.join(run_dir, "watch.json"))
-    out4 = watch(env)
-    assert out4[0].startswith("note: no readable") and any(line.startswith("swap:") for line in out4), out4
-    # runs far more often than the window (here 30 s) keep the first sample until one is that old
-    state_path = os.path.join(run_dir, "run-watch.state.json")
-    def a_samples():
-        return next(v for k, v in json.load(open(state_path))["samples"].items() if k.startswith(f"{procs['A'].pid}@"))
-    often = dict(env, RUN_WATCH_HANG_MINUTES="0.5", RUN_WATCH_HOG_MINUTES="0.5")
-    watch(often)
-    first = a_samples()[0]
-    for _ in range(8):
-        watch(often)
-    assert a_samples()[0] == first and len(a_samples()) <= 9, a_samples()
-    bad = subprocess.run([sys.executable, "-I", script], capture_output=True, text=True)
-    assert bad.returncode == 2 and "Usage" in bad.stderr, bad.stderr
-    bad = subprocess.run([sys.executable, "-I", script, os.path.join(work, "missing")], capture_output=True, text=True)
-    assert bad.returncode == 2, bad.stderr
 
-    # A virtual machine started since the run began is named on every wake; a sleep from pmset's log once,
-    # into times.log too; a sleep with no full wake after it says this wake is a dark wake.
-    vm_run = os.path.join(work, "vm-run")
+def sc_no_watch_and_often():
+    """Missing watch.json note + machine checks, sample anchor retention over frequent runs, and usage errors."""
+    sub = os.path.join(work, "sc-no-watch")
+    run_dir = os.path.join(sub, "run")
+    os.makedirs(run_dir)
+    tracked = []
+    try:
+        proc_a = spawn(["sleep", "600"], sub, tracked)
+        env = base_env(sub, RUN_WATCH_SWAP_GB="25")
+        out4 = run_watch(run_dir, env)
+        assert out4[0].startswith("note: no readable") and any(line.startswith("swap:") for line in out4), out4
+
+        state_path = os.path.join(run_dir, "run-watch.state.json")
+
+        def a_samples():
+            return next(v for k, v in json.load(open(state_path))["samples"].items() if k.startswith(f"{proc_a.pid}@"))
+
+        often = base_env(sub, RUN_WATCH_HANG_MINUTES="0.5", RUN_WATCH_HOG_MINUTES="0.5")
+        run_watch(run_dir, often)
+        first = a_samples()[0]
+        for _ in range(8):
+            run_watch(run_dir, often)
+        assert a_samples()[0] == first and len(a_samples()) <= 9, a_samples()
+
+        bad = subprocess.run([sys.executable, "-I", script], capture_output=True, text=True)
+        assert bad.returncode == 2 and "Usage" in bad.stderr, bad.stderr
+        bad = subprocess.run([sys.executable, "-I", script, os.path.join(sub, "missing")], capture_output=True, text=True)
+        assert bad.returncode == 2, bad.stderr
+    finally:
+        stop_procs(tracked)
+
+
+def sc_blind_and_other_computer():
+    """Blind transitions, unparseable harness logs, and other-computer task isolation."""
+    sub = os.path.join(work, "sc-blind")
+    vm_run = os.path.join(sub, "run")
+    wt_g = os.path.join(sub, "wt-g")
+    claude_dir = os.path.join(sub, "claude")
     os.makedirs(vm_run)
-    json.dump({"started": stamp(time.time() - 3 * 3600), "tasks": {}}, open(os.path.join(vm_run, "watch.json"), "w"))
-    # a stand-in VM: a program named like QEMU (a copy of /bin/sleep is stopped by macOS, so it is built)
-    qemu = os.path.join(bin_dir, "qemu-system-aarch64")
-    has_cc = shutil.which("cc") is not None
-    if has_cc:
-        open(qemu + ".c", "w").write("#include <unistd.h>\nint main(void) { sleep(60); return 0; }\n")
-        has_cc = subprocess.run(["cc", "-o", qemu, qemu + ".c"], capture_output=True).returncode == 0
-    if has_cc:
-        spawn([qemu], work)
-        time.sleep(0.5)
-    def pm(t):
-        return datetime.fromtimestamp(t).astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
-    t_sleep = time.time() - 2 * 3600
-    pmset = os.path.join(bin_dir, "fake-pmset")
-    log_lines = [f"{pm(t_sleep)} Sleep               \tEntering Sleep state due to 'Software Sleep pid=419':TCPKeepAlive=active",
-                 f"{pm(t_sleep + 900)} DarkWake            \tDarkWake from Deep Idle [CDNP] : due to rtc",
-                 f"{pm(t_sleep + 960)} Sleep               \tEntering Sleep state due to 'Maintenance Sleep'",
-                 f"{pm(t_sleep + 900)} Wake Requests       \t[process=powerd request=UserWake]",
-                 f"{pm(t_sleep + 5400)} Wake                \tWake from Normal Sleep [CDNVA] : due to UserActivity"]
-    open(os.path.join(work, "pmset.log"), "w").write("\n".join(log_lines) + "\n")
-    open(pmset, "w").write(f"#!/bin/sh\ncat {os.path.join(work, 'pmset.log')}\n")
-    os.chmod(pmset, 0o755)
-    vm_env = dict(env, RUN_WATCH_PMSET=pmset)
-    first = subprocess.run([sys.executable, "-I", script, vm_run], capture_output=True, text=True, env=vm_env).stdout.splitlines()
-    assert not has_cc or any(l.startswith("vm ") and "qemu-system-aarc" in l and "GB" in l for l in first), first
-    slept = [l for l in first if l.startswith("slept ")]
-    assert len(slept) == 1 and "(Software Sleep pid=419): 90 min" in slept[0], first
-    logged = open(os.path.join(vm_run, "times.log")).read().splitlines()
-    assert len(logged) == 1 and re.fullmatch(r"slept \S+T\d\d:\d\d:\d\d\S* \S+T\d\d:\d\d:\d\d\S* \(Software Sleep pid=419\)", logged[0]), logged
-    again = subprocess.run([sys.executable, "-I", script, vm_run], capture_output=True, text=True, env=vm_env).stdout.splitlines()
-    assert (not has_cc or any(l.startswith("vm ") and "still running" in l for l in again)) and not any(l.startswith("slept ") for l in again), again
-    with open(os.path.join(work, "pmset.log"), "a") as f:
-        f.write(f"{pm(time.time() - 600)} Sleep               \tEntering Sleep state due to 'Clamshell Sleep'\n")
-    dark = subprocess.run([sys.executable, "-I", script, vm_run], capture_output=True, text=True, env=vm_env).stdout.splitlines()
-    assert any(l.startswith("slept ") and " - (Clamshell Sleep)" in l and "dark wake" in l for l in dark), dark
-    # a second sleep whose times.log append fails is told again next time, and only it, not the first
-    log_lines.append(f"{pm(t_sleep + 6000)} Sleep               \tEntering Sleep state due to 'Maintenance Sleep'")
-    log_lines.append(f"{pm(t_sleep + 6600)} Wake                \tWake from Normal Sleep [CDNVA] : due to UserActivity")
-    open(os.path.join(work, "pmset.log"), "w").write("\n".join(log_lines) + "\n")
-    os.rename(os.path.join(vm_run, "times.log"), os.path.join(vm_run, "times.kept"))
-    os.mkdir(os.path.join(vm_run, "times.log"))
-    failed = subprocess.run([sys.executable, "-I", script, vm_run], capture_output=True, text=True, env=vm_env).stdout.splitlines()
-    assert any(l.startswith("note: couldn't add the sleeps") for l in failed), failed
-    os.rmdir(os.path.join(vm_run, "times.log"))
-    retold = [l for l in subprocess.run([sys.executable, "-I", script, vm_run], capture_output=True, text=True, env=vm_env).stdout.splitlines()
-              if l.startswith("slept ") and " - (" not in l]
-    assert len(retold) == 1 and "(Maintenance Sleep)" in retold[0], retold
-    # a blind task leaves the blind list once it has a log of a harness run-watch reads
+    os.makedirs(wt_g)
+    env = base_env(sub)
     watch_json = os.path.join(vm_run, "watch.json")
-    wt_g = os.path.join(work, "wt-g")
-    os.makedirs(wt_g, exist_ok=True)
-    w = json.load(open(watch_json))
-    w["tasks"] = {"G": {"worktree": wt_g, "harness": "opencode", "status": "running", "launched": stamp(time.time() - 60)}}
-    json.dump(w, open(watch_json, "w"))
-    subprocess.run([sys.executable, "-I", script, vm_run], capture_output=True, text=True, env=vm_env)
     state_file = os.path.join(vm_run, "run-watch.state.json")
+
+    w = {
+        "started": stamp(time.time() - 3 * 3600),
+        "tasks": {"G": {"worktree": wt_g, "harness": "opencode", "status": "running", "launched": stamp(time.time() - 60)}},
+    }
+    with open(watch_json, "w") as f:
+        json.dump(w, f)
+    run_watch(vm_run, env)
     assert "G" in json.load(open(state_file))["blind"]
-    w["tasks"]["G"].update(harness="claude-code", session_log=claude_log(wt_g, "g1", [use("x1", "Read", time.time() - 30), result("x1", time.time() - 29)]))
-    json.dump(w, open(watch_json, "w"))
-    subprocess.run([sys.executable, "-I", script, vm_run], capture_output=True, text=True, env=vm_env)
+
+    w["tasks"]["G"].update(
+        harness="claude-code",
+        session_log=claude_log(claude_dir, wt_g, "g1", [use("x1", "Read", time.time() - 30), result("x1", time.time() - 29)]),
+    )
+    with open(watch_json, "w") as f:
+        json.dump(w, f)
+    run_watch(vm_run, env)
     assert "G" not in json.load(open(state_file))["blind"], json.load(open(state_file))["blind"]
+
     # a task whose log run-watch can't parse (another harness) is blind from the start, even with a log
     w["tasks"]["H"] = {"worktree": wt_g, "harness": "opencode", "status": "running", "launched": stamp(time.time() - 60),
                        "session_log": w["tasks"]["G"]["session_log"]}
-    json.dump(w, open(watch_json, "w"))
-    out_h = subprocess.run([sys.executable, "-I", script, vm_run], capture_output=True, text=True, env=vm_env).stdout.splitlines()
+    with open(watch_json, "w") as f:
+        json.dump(w, f)
+    out_h = run_watch(vm_run, env)
     assert any(l.startswith("blind H") for l in out_h) and "H" in json.load(open(state_file))["blind"], out_h
-    # a task on another computer (watch.json's "computer" differs from the run's) is read not at all, even
-    # where a folder of its worktree's path and a log it could parse exist here: blind once, saying where it runs
+
+    # a task on another computer (watch.json's "computer" differs from the run's) is read not at all
     w["computer"] = "studio-mac"
     w["tasks"]["R"] = {"worktree": wt_g, "harness": "claude-code", "status": "running", "launched": stamp(time.time() - 3600),
                        "session_log": w["tasks"]["G"]["session_log"], "computer": "den-mac", "branch": "lho/test-R"}
-    w["tasks"]["S"] = dict(w["tasks"]["R"], computer="Studio-Mac", branch="lho/test-S")   # this computer, by another case
-    json.dump(w, open(watch_json, "w"))
-    out_r = subprocess.run([sys.executable, "-I", script, vm_run], capture_output=True, text=True, env=vm_env).stdout.splitlines()
+    w["tasks"]["S"] = dict(w["tasks"]["R"], computer="Studio-Mac", branch="lho/test-S")
+    with open(watch_json, "w") as f:
+        json.dump(w, f)
+    out_r = run_watch(vm_run, env)
     blind_r = [l for l in out_r if l.startswith("blind R ")]
     assert len(blind_r) == 1 and "(claude-code, on den-mac)" in blind_r[0] and "environmentId" in blind_r[0], out_r
     assert not [l for l in out_r if l.split()[1:2] == ["R"] and not l.startswith("blind ")], out_r
     blind_now = json.load(open(state_file))["blind"]
     assert "R" in blind_now and "S" not in blind_now, blind_now
-    again_r = subprocess.run([sys.executable, "-I", script, vm_run], capture_output=True, text=True, env=vm_env).stdout.splitlines()
+    again_r = run_watch(vm_run, env)
     assert not any(l.startswith("blind R") for l in again_r) and "R" in json.load(open(state_file))["blind"], again_r
+
     # without the run's own "computer", this computer's name decides: a task on it is read as usual
-    here = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True).stdout.strip() \
+    local_name = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True).stdout.strip() \
         if shutil.which("scutil") else ""
-    here = here or __import__("socket").gethostname().split(".")[0]
+    local_name = local_name or socket.gethostname().split(".")[0]
     del w["computer"]
-    w["tasks"]["S"]["computer"] = here
-    w["tasks"]["T"] = dict(w["tasks"]["S"], computer=here + "-elsewhere", branch="lho/test-T")
-    json.dump(w, open(watch_json, "w"))
-    subprocess.run([sys.executable, "-I", script, vm_run], capture_output=True, text=True, env=vm_env)
+    w["tasks"]["S"]["computer"] = local_name
+    w["tasks"]["T"] = dict(w["tasks"]["S"], computer=local_name + "-elsewhere", branch="lho/test-T")
+    with open(watch_json, "w") as f:
+        json.dump(w, f)
+    run_watch(vm_run, env)
     blind_now = json.load(open(state_file))["blind"]
     assert "S" not in blind_now and "T" in blind_now, blind_now
     for t in ("R", "S", "T"):
         del w["tasks"][t]
-    # and its log isn't parsed by another harness's parser: a line that would trip the Codex parser is harmless
+
+    # its log isn't parsed by another harness's parser: a line that would trip the Codex parser is harmless
     with open(w["tasks"]["G"]["session_log"], "a") as f:
         f.write(json.dumps({"payload": "call"}) + "\n")
     w["tasks"]["G"]["harness"] = "opencode"
-    json.dump(w, open(watch_json, "w"))
-    rc = subprocess.run([sys.executable, "-I", script, vm_run], capture_output=True, text=True, env=vm_env).returncode
-    assert rc == 0, rc
+    with open(watch_json, "w") as f:
+        json.dump(w, f)
+    run_watch(vm_run, env)
 
-    # Antigravity sessions: mapped via statev2.sqlite (nativeThreadRef.nativeId), watch.json session, or
-    # explicit session_log (.db); tracks .db and .db-wal for quiet and leaves blind once found, stays
-    # honest about not emitting hang/approval, and rejects missing DBs, missing statev2, or traversal IDs.
-    ag_run = os.path.join(work, "ag-run")
-    ag_t3 = os.path.join(work, "ag-t3")
+
+def sc_antigravity_main():
+    """Antigravity sessions: statev2.sqlite lookup, WAL mtime, symlink/traversal rejection, locked DB, missing DB."""
+    sub = os.path.join(work, "sc-ag-main")
+    ag_run = os.path.join(sub, "ag-run")
+    ag_t3 = os.path.join(sub, "ag-t3")
+    bin_dir = os.path.join(sub, "bin")
     ag_conv = os.path.join(ag_t3, "providers", "antigravity", "prof-test-hash", "antigravity-acp", "conversations")
     os.makedirs(ag_run)
     os.makedirs(ag_conv)
-    ag_env = dict(vm_env, T3_USERDATA=ag_t3, RUN_WATCH_QUIET_MINUTES="0.5", RUN_WATCH_HANG_MINUTES="0.05")
-    old_ag = time.time() - 3600
+    os.makedirs(bin_dir)
+    tracked = []
+    try:
+        cpu_shares = os.path.join(sub, "cpu-shares")
+        real_dialog = os.path.join(sub, "real-dialog-pids")
+        open(cpu_shares, "w").close()
+        open(real_dialog, "w").close()
+        fake_ps = make_fake_ps(bin_dir, cpu_shares, real_dialog)
+        ag_env = base_env(
+            sub,
+            T3_USERDATA=ag_t3,
+            RUN_WATCH_PS=fake_ps,
+            RUN_WATCH_QUIET_MINUTES="0.5",
+            RUN_WATCH_HANG_MINUTES="0.05",
+            RUN_WATCH_SAMPLE_SECONDS="0.1",
+        )
+        old_ag = time.time() - 3600
 
-    def make_ag_db(path, mtime, wal_mtime=None):
-        con = sqlite3.connect(path)
-        con.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)")
-        con.execute("INSERT INTO steps VALUES (1, 132, 2, ?)", (b"\x08\x01",))
+        make_ag_db(os.path.join(ag_conv, "ag1-old-uuid.db"), old_ag)
+        make_ag_db(os.path.join(ag_conv, "ag1-active-uuid.db"), old_ag, wal_mtime=time.time())
+        make_ag_db(os.path.join(ag_conv, "ag2-stale-uuid.db"), old_ag, wal_mtime=old_ag)
+        make_ag_db(os.path.join(ag_conv, "ag3-busy-uuid.db"), old_ag)
+        make_ag_db(os.path.join(ag_conv, "ag4-direct-uuid.db"), time.time())
+        custom_db = os.path.join(sub, "custom-ag5.db")
+        make_ag_db(custom_db, time.time())
+        make_ag_db(os.path.join(ag_t3, "providers", "antigravity", "prof-test-hash", "antigravity-acp", "evil.db"), time.time())
+        make_ag_db(os.path.join(sub, "outside-ag9.db"), time.time())
+        os.symlink(os.path.join(sub, "outside-ag9.db"), os.path.join(ag_conv, "ag9-symlink.db"))
+        make_ag_db(os.path.join(ag_conv, "ag11-old-uuid.db"), old_ag)
+        make_ag_db(os.path.join(ag_conv, "ag15-old-uuid.db"), old_ag)
+        outside_prof = os.path.join(sub, "outside-prof")
+        os.makedirs(os.path.join(outside_prof, "antigravity-acp", "conversations"))
+        make_ag_db(os.path.join(outside_prof, "antigravity-acp", "conversations", "ag12-uuid.db"), time.time())
+        os.symlink(outside_prof, os.path.join(ag_t3, "providers", "antigravity", "prof-symlink"))
+        make_ag_db(os.path.join(ag_conv, "ag13-uuid.db"), old_ag)
+        outside_wal = os.path.join(sub, "outside-ag13.wal")
+        with open(outside_wal, "wb") as f:
+            f.write(b"fresh-wal")
+        os.symlink(outside_wal, os.path.join(ag_conv, "ag13-uuid.db-wal"))
+
+        state_db = os.path.join(ag_t3, "statev2.sqlite")
+        con = sqlite3.connect(state_db)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute(
+            "CREATE TABLE orchestration_v2_projection_provider_threads ("
+            "provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, owner_node_id TEXT, provider TEXT NOT NULL, "
+            "provider_session_id TEXT, status TEXT NOT NULL, first_run_ordinal INTEGER, last_run_ordinal INTEGER, "
+            "updated_at TEXT NOT NULL, payload_json TEXT NOT NULL, driver TEXT, provider_instance_id TEXT)"
+        )
+        rows = [
+            ("pt-1-old", "mcp:launch:ag1", "antigravity", "idle", "2026-11-22T10:00:00Z",
+             {"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag1-old-uuid"}}, "antigravity", "antigravity"),
+            ("pt-1-act", "mcp:launch:ag1", "antigravity", "active", "2026-11-22T10:05:00Z",
+             {"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag1-active-uuid"}}, "antigravity", "antigravity"),
+            ("pt-1-other", "mcp:launch:ag1", "claudeAgent", "active", "2026-11-22T10:10:00Z",
+             {"nativeThreadRef": {"driver": "claudeAgent", "nativeId": "ag1-claude-uuid"}}, "claudeAgent", "claudeAgent"),
+            ("pt-2", "mcp:launch:ag2", "antigravity", "active", "2026-11-22T10:05:00Z",
+             {"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag2-stale-uuid"}}, "antigravity", "antigravity"),
+            ("pt-3", "mcp:launch:ag3", "antigravity", "active", "2026-11-22T10:05:00Z",
+             {"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag3-busy-uuid"}}, "antigravity", "antigravity"),
+            ("pt-6", "mcp:launch:ag6", "antigravity", "active", "2026-11-22T10:05:00Z",
+             {"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag6-missing-uuid"}}, "antigravity", "antigravity"),
+            ("pt-7", "mcp:launch:ag7", "antigravity", "active", "2026-11-22T10:05:00Z",
+             {"nativeThreadRef": {"driver": "antigravity", "nativeId": "../evil"}}, "antigravity", "antigravity"),
+            ("pt-11-old", "mcp:launch:ag11", "antigravity", "idle", "2026-11-22T10:00:00Z",
+             {"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag11-old-uuid"}}, "antigravity", "antigravity"),
+            ("pt-11-act", "mcp:launch:ag11", "antigravity", "active", "2026-11-22T10:05:00Z",
+             {"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag11-new-uuid"}}, "antigravity", "antigravity"),
+            ("pt-15-old", "mcp:launch:ag15", "antigravity", "idle", "2026-11-22T10:00:00Z",
+             {"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag15-old-uuid"}}, "antigravity", "antigravity"),
+            ("pt-15-act", "mcp:launch:ag15", "antigravity", "active", "2026-11-22T10:05:00Z",
+             {"driver": None, "nativeThreadRef": None}, None, "antigravity"),
+        ]
+        for ptid, tid, prov, st, upd, payload, drv, inst in rows:
+            con.execute(
+                "INSERT INTO orchestration_v2_projection_provider_threads "
+                "(provider_thread_id, thread_id, provider, status, updated_at, payload_json, driver, provider_instance_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (ptid, tid, prov, st, upd, json.dumps(payload), drv, inst),
+            )
         con.commit()
         con.close()
-        os.utime(path, (mtime, mtime))
-        if wal_mtime is not None:
-            wal_path = path + "-wal"
-            open(wal_path, "wb").write(b"WAL-placeholder")
-            os.utime(wal_path, (wal_mtime, wal_mtime))
 
-    make_ag_db(os.path.join(ag_conv, "ag1-old-uuid.db"), old_ag)
-    make_ag_db(os.path.join(ag_conv, "ag1-active-uuid.db"), old_ag, wal_mtime=time.time())
-    make_ag_db(os.path.join(ag_conv, "ag2-stale-uuid.db"), old_ag, wal_mtime=old_ag)
-    make_ag_db(os.path.join(ag_conv, "ag3-busy-uuid.db"), old_ag)
-    make_ag_db(os.path.join(ag_conv, "ag4-direct-uuid.db"), time.time())
-    custom_db = os.path.join(work, "custom-ag5.db")
-    make_ag_db(custom_db, time.time())
-    # Evil target in parent dir + outside symlink targets (DB, profile dir, WAL): none may be accepted.
-    make_ag_db(os.path.join(ag_t3, "providers", "antigravity", "prof-test-hash", "antigravity-acp", "evil.db"), time.time())
-    make_ag_db(os.path.join(work, "outside-ag9.db"), time.time())
-    os.symlink(os.path.join(work, "outside-ag9.db"), os.path.join(ag_conv, "ag9-symlink.db"))
-    make_ag_db(os.path.join(ag_conv, "ag11-old-uuid.db"), old_ag)
-    make_ag_db(os.path.join(ag_conv, "ag15-old-uuid.db"), old_ag)
-    outside_prof = os.path.join(work, "outside-prof")
-    os.makedirs(os.path.join(outside_prof, "antigravity-acp", "conversations"))
-    make_ag_db(os.path.join(outside_prof, "antigravity-acp", "conversations", "ag12-uuid.db"), time.time())
-    os.symlink(outside_prof, os.path.join(ag_t3, "providers", "antigravity", "prof-symlink"))
-    make_ag_db(os.path.join(ag_conv, "ag13-uuid.db"), old_ag)
-    outside_wal = os.path.join(work, "outside-ag13.wal")
-    open(outside_wal, "wb").write(b"fresh-wal")
-    os.symlink(outside_wal, os.path.join(ag_conv, "ag13-uuid.db-wal"))
+        ag_wt = {k: os.path.join(sub, "wt-ag", k) for k in ("AG1", "AG2", "AG3", "AG4", "AG5", "AG6", "AG7", "AG8", "AG9", "AG11", "AG12", "AG13", "AG15")}
+        for k, path in ag_wt.items():
+            os.makedirs(path, exist_ok=True)
+            os.makedirs(os.path.join(ag_run, k), exist_ok=True)
+            for folder in (path, os.path.join(ag_run, k)):
+                os.utime(folder, (old_ag, old_ag))
+        ag3_proc = spawn(["sleep", "600"], ag_wt["AG3"], tracked)
+        with open(cpu_shares, "a") as f:
+            f.write(f"{ag3_proc.pid} 0.5\n")
+        ag_tasks = {
+            "AG1": {"worktree": ag_wt["AG1"], "harness": "antigravity", "thread": "mcp:launch:ag1", "status": "running", "launched": stamp(old_ag)},
+            "AG2": {"worktree": ag_wt["AG2"], "harness": "antigravity", "thread": "mcp:launch:ag2", "status": "running", "launched": stamp(old_ag)},
+            "AG3": {"worktree": ag_wt["AG3"], "harness": "antigravity", "thread": "mcp:launch:ag3", "status": "running", "launched": stamp(old_ag)},
+            "AG4": {"worktree": ag_wt["AG4"], "harness": "antigravity", "session": "ag4-direct-uuid", "status": "running", "launched": stamp(old_ag)},
+            "AG5": {"worktree": ag_wt["AG5"], "harness": None, "session_log": custom_db, "status": "running", "launched": stamp(old_ag)},
+            "AG6": {"worktree": ag_wt["AG6"], "harness": "antigravity", "thread": "mcp:launch:ag6", "status": "running", "launched": stamp(old_ag)},
+            "AG7": {"worktree": ag_wt["AG7"], "harness": "antigravity", "thread": "mcp:launch:ag7", "status": "running", "launched": stamp(old_ag)},
+            "AG8": {"worktree": ag_wt["AG8"], "harness": "antigravity", "session": "../evil", "status": "running", "launched": stamp(old_ag)},
+            "AG9": {"worktree": ag_wt["AG9"], "harness": "antigravity", "session": "ag9-symlink", "status": "running", "launched": stamp(old_ag)},
+            "AG11": {"worktree": ag_wt["AG11"], "harness": "antigravity", "thread": "mcp:launch:ag11", "status": "running", "launched": stamp(old_ag)},
+            "AG12": {"worktree": ag_wt["AG12"], "harness": "antigravity", "session": "ag12-uuid", "status": "running", "launched": stamp(old_ag)},
+            "AG13": {"worktree": ag_wt["AG13"], "harness": "antigravity", "session": "ag13-uuid", "status": "running", "launched": stamp(old_ag)},
+            "AG15": {"worktree": ag_wt["AG15"], "harness": "antigravity", "thread": "mcp:launch:ag15", "status": "running", "launched": stamp(old_ag)},
+        }
+        ag_watch = os.path.join(ag_run, "watch.json")
+        with open(ag_watch, "w") as f:
+            json.dump({"started": stamp(old_ag), "tasks": ag_tasks}, f)
+        ag_out1 = subprocess.run([sys.executable, "-I", script, ag_run], capture_output=True, text=True, env=ag_env, timeout=120)
+        assert ag_out1.returncode == 0 and "Traceback" not in ag_out1.stderr, (ag_out1.returncode, ag_out1.stderr)
+        ag_lines1 = ag_out1.stdout.splitlines()
+        ag_text1 = "\n".join(ag_lines1)
+        ag_state1 = json.load(open(os.path.join(ag_run, "run-watch.state.json")))
+        assert not lines_for(ag_lines1, "quiet", "AG1") and not lines_for(ag_lines1, "blind", "AG1"), ag_text1
+        assert len(lines_for(ag_lines1, "quiet", "AG2")) == 1 and "log last written" in lines_for(ag_lines1, "quiet", "AG2")[0], ag_text1
+        assert not lines_for(ag_lines1, "quiet", "AG3") and not lines_for(ag_lines1, "blind", "AG3"), ag_text1
+        assert len(lines_for(ag_lines1, "quiet", "AG11")) == 1 and "log last written" not in lines_for(ag_lines1, "quiet", "AG11")[0], ag_text1
+        assert len(lines_for(ag_lines1, "quiet", "AG15")) == 1 and "log last written" not in lines_for(ag_lines1, "quiet", "AG15")[0], ag_text1
+        assert len(lines_for(ag_lines1, "quiet", "AG13")) == 1 and "log last written" in lines_for(ag_lines1, "quiet", "AG13")[0], ag_text1
+        assert sorted(ag_state1["blind"]) == ["AG11", "AG12", "AG15", "AG6", "AG7", "AG8", "AG9"], ag_state1
+        for t in ("AG1", "AG2", "AG3", "AG4", "AG5", "AG13"):
+            assert not any(lines_for(ag_lines1, w, t) for w in ("hang", "idle", "approval", "blind")), (t, ag_text1)
+        for t in ("AG6", "AG7", "AG8", "AG9", "AG11", "AG12", "AG15"):
+            assert len(lines_for(ag_lines1, "blind", t)) == 1, (t, ag_text1)
+            assert t not in ag_state1["sessions"], (t, ag_state1["sessions"])
+        assert ag_state1["sessions"]["AG1"].endswith("ag1-active-uuid.db"), ag_state1["sessions"]
+        assert ag_state1["sessions"]["AG5"] == custom_db, ag_state1["sessions"]
 
-    state_db = os.path.join(ag_t3, "statev2.sqlite")
-    con = sqlite3.connect(state_db)
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute(
-        "CREATE TABLE orchestration_v2_projection_provider_threads ("
-        "provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, owner_node_id TEXT, provider TEXT NOT NULL, "
-        "provider_session_id TEXT, status TEXT NOT NULL, first_run_ordinal INTEGER, last_run_ordinal INTEGER, "
-        "updated_at TEXT NOT NULL, payload_json TEXT NOT NULL, driver TEXT, provider_instance_id TEXT)"
-    )
-    rows = [
-        ("pt-1-old", "mcp:launch:ag1", "antigravity", "idle", "2026-11-22T10:00:00Z",
-         {"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag1-old-uuid"}}, "antigravity", "antigravity"),
-        ("pt-1-act", "mcp:launch:ag1", "antigravity", "active", "2026-11-22T10:05:00Z",
-         {"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag1-active-uuid"}}, "antigravity", "antigravity"),
-        ("pt-1-other", "mcp:launch:ag1", "claudeAgent", "active", "2026-11-22T10:10:00Z",
-         {"nativeThreadRef": {"driver": "claudeAgent", "nativeId": "ag1-claude-uuid"}}, "claudeAgent", "claudeAgent"),
-        ("pt-2", "mcp:launch:ag2", "antigravity", "active", "2026-11-22T10:05:00Z",
-         {"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag2-stale-uuid"}}, "antigravity", "antigravity"),
-        ("pt-3", "mcp:launch:ag3", "antigravity", "active", "2026-11-22T10:05:00Z",
-         {"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag3-busy-uuid"}}, "antigravity", "antigravity"),
-        ("pt-6", "mcp:launch:ag6", "antigravity", "active", "2026-11-22T10:05:00Z",
-         {"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag6-missing-uuid"}}, "antigravity", "antigravity"),
-        ("pt-7", "mcp:launch:ag7", "antigravity", "active", "2026-11-22T10:05:00Z",
-         {"nativeThreadRef": {"driver": "antigravity", "nativeId": "../evil"}}, "antigravity", "antigravity"),
-        ("pt-11-old", "mcp:launch:ag11", "antigravity", "idle", "2026-11-22T10:00:00Z",
-         {"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag11-old-uuid"}}, "antigravity", "antigravity"),
-        ("pt-11-act", "mcp:launch:ag11", "antigravity", "active", "2026-11-22T10:05:00Z",
-         {"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag11-new-uuid"}}, "antigravity", "antigravity"),
-        ("pt-15-old", "mcp:launch:ag15", "antigravity", "idle", "2026-11-22T10:00:00Z",
-         {"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag15-old-uuid"}}, "antigravity", "antigravity"),
-        ("pt-15-act", "mcp:launch:ag15", "antigravity", "active", "2026-11-22T10:05:00Z",
-         {"driver": None, "nativeThreadRef": None}, None, "antigravity"),
-    ]
-    for ptid, tid, prov, st, upd, payload, drv, inst in rows:
+        # Once AG6's DB appears on a later wake, AG6 leaves blind cleanly
+        make_ag_db(os.path.join(ag_conv, "ag6-missing-uuid.db"), time.time())
+        run_watch(ag_run, ag_env)
+        ag_state2 = json.load(open(os.path.join(ag_run, "run-watch.state.json")))
+        assert sorted(ag_state2["blind"]) == ["AG11", "AG12", "AG15", "AG7", "AG8", "AG9"], ag_state2
+
+        # Truly locked statev2.sqlite (rollback journal + BEGIN EXCLUSIVE blocking readers)
+        make_ag_db(os.path.join(ag_conv, "ag14-uuid.db"), time.time())
+        con = sqlite3.connect(state_db)
         con.execute(
             "INSERT INTO orchestration_v2_projection_provider_threads "
             "(provider_thread_id, thread_id, provider, status, updated_at, payload_json, driver, provider_instance_id) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (ptid, tid, prov, st, upd, json.dumps(payload), drv, inst),
+            ("pt-14", "mcp:launch:ag14", "antigravity", "active", "2026-11-22T10:05:00Z",
+             json.dumps({"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag14-uuid"}}), "antigravity", "antigravity"),
         )
-    con.commit()
-    con.close()
+        con.commit()
+        con.close()
+        os.makedirs(os.path.join(sub, "wt-ag", "AG14"), exist_ok=True)
+        os.makedirs(os.path.join(ag_run, "AG14"), exist_ok=True)
+        ag_tasks["AG14"] = {"worktree": os.path.join(sub, "wt-ag", "AG14"), "harness": "antigravity",
+                            "thread": "mcp:launch:ag14", "status": "running", "launched": stamp(time.time())}
+        with open(ag_watch, "w") as f:
+            json.dump({"started": stamp(old_ag), "tasks": ag_tasks}, f)
+        ag_state_path = os.path.join(ag_run, "run-watch.state.json")
+        poison = json.load(open(ag_state_path))
+        poison["sessions"]["AG2"] = os.path.join(ag_conv, "ag9-symlink.db")
+        with open(ag_state_path, "w") as f:
+            json.dump(poison, f)
 
-    ag_wt = {k: os.path.join(work, "wt-ag", k) for k in ("AG1", "AG2", "AG3", "AG4", "AG5", "AG6", "AG7", "AG8", "AG9", "AG11", "AG12", "AG13", "AG15")}
-    for k, path in ag_wt.items():
-        os.makedirs(path, exist_ok=True)
-        os.makedirs(os.path.join(ag_run, k), exist_ok=True)
-        for folder in (path, os.path.join(ag_run, k)):
-            os.utime(folder, (old_ag, old_ag))
-    ag3_proc = spawn(["sleep", "600"], ag_wt["AG3"])
-    with open(cpu_shares, "a") as f:
-        f.write(f"{ag3_proc.pid} 0.5\n")
-    ag_tasks = {
-        "AG1": {"worktree": ag_wt["AG1"], "harness": "antigravity", "thread": "mcp:launch:ag1", "status": "running", "launched": stamp(old_ag)},
-        "AG2": {"worktree": ag_wt["AG2"], "harness": "antigravity", "thread": "mcp:launch:ag2", "status": "running", "launched": stamp(old_ag)},
-        "AG3": {"worktree": ag_wt["AG3"], "harness": "antigravity", "thread": "mcp:launch:ag3", "status": "running", "launched": stamp(old_ag)},
-        "AG4": {"worktree": ag_wt["AG4"], "harness": "antigravity", "session": "ag4-direct-uuid", "status": "running", "launched": stamp(old_ag)},
-        "AG5": {"worktree": ag_wt["AG5"], "harness": None, "session_log": custom_db, "status": "running", "launched": stamp(old_ag)},
-        "AG6": {"worktree": ag_wt["AG6"], "harness": "antigravity", "thread": "mcp:launch:ag6", "status": "running", "launched": stamp(old_ag)},
-        "AG7": {"worktree": ag_wt["AG7"], "harness": "antigravity", "thread": "mcp:launch:ag7", "status": "running", "launched": stamp(old_ag)},
-        "AG8": {"worktree": ag_wt["AG8"], "harness": "antigravity", "session": "../evil", "status": "running", "launched": stamp(old_ag)},
-        "AG9": {"worktree": ag_wt["AG9"], "harness": "antigravity", "session": "ag9-symlink", "status": "running", "launched": stamp(old_ag)},
-        "AG11": {"worktree": ag_wt["AG11"], "harness": "antigravity", "thread": "mcp:launch:ag11", "status": "running", "launched": stamp(old_ag)},
-        "AG12": {"worktree": ag_wt["AG12"], "harness": "antigravity", "session": "ag12-uuid", "status": "running", "launched": stamp(old_ag)},
-        "AG13": {"worktree": ag_wt["AG13"], "harness": "antigravity", "session": "ag13-uuid", "status": "running", "launched": stamp(old_ag)},
-        "AG15": {"worktree": ag_wt["AG15"], "harness": "antigravity", "thread": "mcp:launch:ag15", "status": "running", "launched": stamp(old_ag)},
-    }
-    ag_watch = os.path.join(ag_run, "watch.json")
-    json.dump({"started": stamp(old_ag), "tasks": ag_tasks}, open(ag_watch, "w"))
-    ag_out1 = subprocess.run([sys.executable, "-I", script, ag_run], capture_output=True, text=True, env=ag_env, timeout=120)
-    assert ag_out1.returncode == 0 and "Traceback" not in ag_out1.stderr, (ag_out1.returncode, ag_out1.stderr)
-    ag_lines1 = ag_out1.stdout.splitlines()
-    ag_text1 = "\n".join(ag_lines1)
-    ag_state1 = json.load(open(os.path.join(ag_run, "run-watch.state.json")))
-    # Active WAL prevents false quiet on AG1; stale DB+WAL emits quiet on AG2; busy process prevents quiet on AG3;
-    # missing active DB (AG11) and driver-null/provider-only active row (AG15) stay blind rather than attaching to old idle DB;
-    # symlinked -wal (AG13) does not suppress quiet.
-    assert not lines_for(ag_lines1, "quiet", "AG1") and not lines_for(ag_lines1, "blind", "AG1"), ag_text1
-    assert len(lines_for(ag_lines1, "quiet", "AG2")) == 1 and "log last written" in lines_for(ag_lines1, "quiet", "AG2")[0], ag_text1
-    assert not lines_for(ag_lines1, "quiet", "AG3") and not lines_for(ag_lines1, "blind", "AG3"), ag_text1
-    assert len(lines_for(ag_lines1, "quiet", "AG11")) == 1 and "log last written" not in lines_for(ag_lines1, "quiet", "AG11")[0], ag_text1
-    assert len(lines_for(ag_lines1, "quiet", "AG15")) == 1 and "log last written" not in lines_for(ag_lines1, "quiet", "AG15")[0], ag_text1
-    assert len(lines_for(ag_lines1, "quiet", "AG13")) == 1 and "log last written" in lines_for(ag_lines1, "quiet", "AG13")[0], ag_text1
-    assert sorted(ag_state1["blind"]) == ["AG11", "AG12", "AG15", "AG6", "AG7", "AG8", "AG9"], ag_state1
-    for t in ("AG1", "AG2", "AG3", "AG4", "AG5", "AG13"):
-        assert not any(lines_for(ag_lines1, w, t) for w in ("hang", "idle", "approval", "blind")), (t, ag_text1)
-    for t in ("AG6", "AG7", "AG8", "AG9", "AG11", "AG12", "AG15"):
-        assert len(lines_for(ag_lines1, "blind", t)) == 1, (t, ag_text1)
-        assert t not in ag_state1["sessions"], (t, ag_state1["sessions"])
-    assert ag_state1["sessions"]["AG1"].endswith("ag1-active-uuid.db"), ag_state1["sessions"]
-    assert ag_state1["sessions"]["AG5"] == custom_db, ag_state1["sessions"]
-
-    # Once AG6's DB appears on a later wake, AG6 leaves blind cleanly
-    make_ag_db(os.path.join(ag_conv, "ag6-missing-uuid.db"), time.time())
-    ag_out2 = subprocess.run([sys.executable, "-I", script, ag_run], capture_output=True, text=True, env=ag_env, timeout=120)
-    assert ag_out2.returncode == 0, ag_out2.stderr
-    ag_state2 = json.load(open(os.path.join(ag_run, "run-watch.state.json")))
-    assert sorted(ag_state2["blind"]) == ["AG11", "AG12", "AG15", "AG7", "AG8", "AG9"], ag_state2
-
-    # Truly locked statev2.sqlite (rollback journal + BEGIN EXCLUSIVE blocking readers):
-    # - un-remembered AG14 (with existing DB committed in statev2) fails read and goes blind;
-    # - valid remembered AG1 stays tracked via fallback;
-    # - poisoned symlink path in remembered AG2 is rejected by valid_antigravity_discovered_db.
-    make_ag_db(os.path.join(ag_conv, "ag14-uuid.db"), time.time())
-    con = sqlite3.connect(state_db)
-    con.execute(
-        "INSERT INTO orchestration_v2_projection_provider_threads "
-        "(provider_thread_id, thread_id, provider, status, updated_at, payload_json, driver, provider_instance_id) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        ("pt-14", "mcp:launch:ag14", "antigravity", "active", "2026-11-22T10:05:00Z",
-         json.dumps({"nativeThreadRef": {"driver": "antigravity", "nativeId": "ag14-uuid"}}), "antigravity", "antigravity"),
-    )
-    con.commit()
-    con.close()
-    os.makedirs(os.path.join(work, "wt-ag", "AG14"), exist_ok=True)
-    os.makedirs(os.path.join(ag_run, "AG14"), exist_ok=True)
-    ag_tasks["AG14"] = {"worktree": os.path.join(work, "wt-ag", "AG14"), "harness": "antigravity",
-                        "thread": "mcp:launch:ag14", "status": "running", "launched": stamp(time.time())}
-    json.dump({"started": stamp(old_ag), "tasks": ag_tasks}, open(ag_watch, "w"))
-    ag_state_path = os.path.join(ag_run, "run-watch.state.json")
-    poison = json.load(open(ag_state_path))
-    poison["sessions"]["AG2"] = os.path.join(ag_conv, "ag9-symlink.db")
-    json.dump(poison, open(ag_state_path, "w"))
-
-    lock_con = sqlite3.connect(state_db, isolation_level=None)
-    lock_con.execute("PRAGMA journal_mode=DELETE")
-    lock_con.execute("BEGIN EXCLUSIVE")
-    try:
-        probe = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True, timeout=0.05)
+        lock_con = sqlite3.connect(state_db, isolation_level=None)
+        lock_con.execute("PRAGMA journal_mode=DELETE")
+        lock_con.execute("BEGIN EXCLUSIVE")
         try:
+            probe = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True, timeout=0.05)
             try:
-                probe.execute("SELECT 1 FROM orchestration_v2_projection_provider_threads LIMIT 1").fetchall()
-                raise AssertionError("read-only probe succeeded under EXCLUSIVE rollback lock")
-            except sqlite3.OperationalError:
-                pass
+                try:
+                    probe.execute("SELECT 1 FROM orchestration_v2_projection_provider_threads LIMIT 1").fetchall()
+                    raise AssertionError("read-only probe succeeded under EXCLUSIVE rollback lock")
+                except sqlite3.OperationalError:
+                    pass
+            finally:
+                probe.close()
+            ag_locked = subprocess.run([sys.executable, "-I", script, ag_run], capture_output=True, text=True, env=ag_env, timeout=120)
+            assert ag_locked.returncode == 0 and "Traceback" not in ag_locked.stderr, (ag_locked.returncode, ag_locked.stderr)
+            ag_locked_state = json.load(open(ag_state_path))
+            assert "AG1" not in ag_locked_state["blind"] and ag_locked_state["sessions"]["AG1"].endswith("ag1-active-uuid.db"), ag_locked_state
+            assert "AG14" in ag_locked_state["blind"] and "AG14" not in ag_locked_state["sessions"], ag_locked_state
+            assert "AG2" in ag_locked_state["blind"] and "AG2" not in ag_locked_state["sessions"], ag_locked_state
         finally:
-            probe.close()
-        ag_locked = subprocess.run([sys.executable, "-I", script, ag_run], capture_output=True, text=True, env=ag_env, timeout=120)
-        assert ag_locked.returncode == 0 and "Traceback" not in ag_locked.stderr, (ag_locked.returncode, ag_locked.stderr)
-        ag_locked_state = json.load(open(ag_state_path))
-        assert "AG1" not in ag_locked_state["blind"] and ag_locked_state["sessions"]["AG1"].endswith("ag1-active-uuid.db"), ag_locked_state
-        assert "AG14" in ag_locked_state["blind"] and "AG14" not in ag_locked_state["sessions"], ag_locked_state
-        assert "AG2" in ag_locked_state["blind"] and "AG2" not in ag_locked_state["sessions"], ag_locked_state
-    finally:
-        lock_con.rollback()
-        lock_con.close()
-    del ag_tasks["AG14"]
+            lock_con.rollback()
+            lock_con.close()
+        del ag_tasks["AG14"]
 
-    # Read-only T3_USERDATA &immutable=1 fallback: when mode=ro fails without -shm in a 0o555 dir and the
-    # checkpointed main DB only has an active row lacking nativeThreadRef, a valid remembered DB is preserved.
-    ro_t3 = os.path.join(work, "ro-t3")
-    ro_run = os.path.join(work, "ro-run")
+        # Missing statev2.sqlite falls back cleanly to blind for thread-mapped tasks without creating the database
+        for suffix in ("", "-wal", "-shm"):
+            if os.path.exists(state_db + suffix):
+                os.remove(state_db + suffix)
+        os.makedirs(os.path.join(sub, "wt-ag", "AG10"), exist_ok=True)
+        os.makedirs(os.path.join(ag_run, "AG10"), exist_ok=True)
+        ag_tasks["AG10"] = {"worktree": os.path.join(sub, "wt-ag", "AG10"), "harness": "antigravity",
+                            "thread": "mcp:launch:ag10", "status": "running", "launched": stamp(time.time())}
+        with open(ag_watch, "w") as f:
+            json.dump({"started": stamp(old_ag), "tasks": ag_tasks}, f)
+        ag_out3 = subprocess.run([sys.executable, "-I", script, ag_run], capture_output=True, text=True, env=ag_env, timeout=120)
+        assert ag_out3.returncode == 0 and "Traceback" not in ag_out3.stderr, (ag_out3.returncode, ag_out3.stderr)
+        assert len(lines_for(ag_out3.stdout.splitlines(), "blind", "AG10")) == 1, ag_out3.stdout
+        ag_state3 = json.load(open(os.path.join(ag_run, "run-watch.state.json")))
+        for t in ("AG1", "AG2", "AG3", "AG10"):
+            assert t in ag_state3["blind"], (t, ag_state3["blind"])
+        for t in ("AG4", "AG5"):
+            assert t not in ag_state3["blind"], (t, ag_state3["blind"])
+        assert not os.path.exists(state_db), "run-watch created statev2.sqlite"
+    finally:
+        stop_procs(tracked)
+
+
+def sc_antigravity_ro():
+    """Read-only T3_USERDATA &immutable=1 fallback preserves valid remembered DB."""
+    sub = os.path.join(work, "sc-ag-ro")
+    ro_t3 = os.path.join(sub, "ro-t3")
+    ro_run = os.path.join(sub, "ro-run")
     ro_conv = os.path.join(ro_t3, "providers", "antigravity", "prof-ro", "antigravity-acp", "conversations")
-    ro_wt = os.path.join(work, "wt-ag", "RO1")
+    ro_wt = os.path.join(sub, "wt-RO1")
     os.makedirs(ro_conv)
     os.makedirs(os.path.join(ro_run, "RO1"))
-    os.makedirs(ro_wt, exist_ok=True)
+    os.makedirs(ro_wt)
+    old_ag = time.time() - 3600
     make_ag_db(os.path.join(ro_conv, "ro1-remembered-uuid.db"), time.time())
     ro_db = os.path.join(ro_t3, "statev2.sqlite")
     ro_con = sqlite3.connect(ro_db)
@@ -745,10 +1008,11 @@ try:
     )
     ro_con.commit()
     ro_con.close()
-    ro_env = dict(ag_env, T3_USERDATA=ro_t3)
-    json.dump({"started": stamp(old_ag), "tasks": {
-        "RO1": {"worktree": ro_wt, "harness": "antigravity", "thread": "mcp:launch:ro1", "status": "running", "launched": stamp(old_ag)},
-    }}, open(os.path.join(ro_run, "watch.json"), "w"))
+    ro_env = base_env(sub, T3_USERDATA=ro_t3, RUN_WATCH_QUIET_MINUTES="0.5", RUN_WATCH_HANG_MINUTES="0.05")
+    with open(os.path.join(ro_run, "watch.json"), "w") as f:
+        json.dump({"started": stamp(old_ag), "tasks": {
+            "RO1": {"worktree": ro_wt, "harness": "antigravity", "thread": "mcp:launch:ro1", "status": "running", "launched": stamp(old_ag)},
+        }}, f)
     ro_seed = subprocess.run([sys.executable, "-I", script, ro_run], capture_output=True, text=True, env=ro_env, timeout=120)
     assert ro_seed.returncode == 0 and "RO1" not in json.load(open(os.path.join(ro_run, "run-watch.state.json")))["blind"], ro_seed.stderr
     ro_con = sqlite3.connect(ro_db)
@@ -780,46 +1044,41 @@ try:
     finally:
         os.chmod(ro_t3, 0o755)
 
-    # Missing statev2.sqlite falls back cleanly to blind for thread-mapped tasks without creating the database
-    for suffix in ("", "-wal", "-shm"):
-        if os.path.exists(state_db + suffix):
-            os.remove(state_db + suffix)
-    os.makedirs(os.path.join(work, "wt-ag", "AG10"), exist_ok=True)
-    os.makedirs(os.path.join(ag_run, "AG10"), exist_ok=True)
-    ag_tasks["AG10"] = {"worktree": os.path.join(work, "wt-ag", "AG10"), "harness": "antigravity",
-                        "thread": "mcp:launch:ag10", "status": "running", "launched": stamp(time.time())}
-    json.dump({"started": stamp(old_ag), "tasks": ag_tasks}, open(ag_watch, "w"))
-    ag_out3 = subprocess.run([sys.executable, "-I", script, ag_run], capture_output=True, text=True, env=ag_env, timeout=120)
-    assert ag_out3.returncode == 0 and "Traceback" not in ag_out3.stderr, (ag_out3.returncode, ag_out3.stderr)
-    assert len(lines_for(ag_out3.stdout.splitlines(), "blind", "AG10")) == 1, ag_out3.stdout
-    ag_state3 = json.load(open(os.path.join(ag_run, "run-watch.state.json")))
-    for t in ("AG1", "AG2", "AG3", "AG10"):
-        assert t in ag_state3["blind"], (t, ag_state3["blind"])
-    for t in ("AG4", "AG5"):
-        assert t not in ag_state3["blind"], (t, ag_state3["blind"])
-    assert not os.path.exists(state_db), "run-watch created statev2.sqlite"
-    # The orchestrator's own checks (L-4FVR, L-XAYK, the watcher): the owner's settings against their snapshot,
-    # once for each new value, a long, structured or secret-looking value as <changed>, a snapshot that can't be
-    # read; the next-run line only once nothing is queued and no running task works in the waiting run's
-    # repository or holds a lease it needs, at the finish whatever runs, and never once "started"; a watcher
-    # that isn't running.
-    import plistlib
-    o_run = os.path.join(work, "own-run")
+
+def sc_owner_settings_forget_ack():
+    """Owner settings drift, concurrency lock, --forget-session, and RUN_WATCH_DEFER_ACK / --ack-once."""
+    sub = os.path.join(work, "sc-owner-settings")
+    o_run = os.path.join(sub, "own-run")
+    bin_dir = os.path.join(sub, "bin")
     os.makedirs(os.path.join(o_run, "owner"))
-    plistlib.dump({"readingSpeed": 1.4, "windowSection": "appearance", "notch": {"x": 1}, "apiToken": "a",
-                   "long": "x" * 10, "same": True}, open(os.path.join(o_run, "owner", "app.plist"), "wb"))
-    current = os.path.join(work, "own-defaults.plist")
-    plistlib.dump({"readingSpeed": 1, "windowSection": "highlight", "notch": {"x": 2}, "apiToken": "b",
-                   "long": "y" * 60, "same": True, "added": "k3Jd8sLq0Zp2Xv7Rt5Yw9"}, open(current, "wb"), fmt=plistlib.FMT_XML)
+    os.makedirs(bin_dir)
+    repo = init_repo(os.path.join(sub, "repo"))
+    with open(os.path.join(o_run, "owner", "app.plist"), "wb") as f:
+        plistlib.dump({"readingSpeed": 1.4, "windowSection": "appearance", "notch": {"x": 1}, "apiToken": "a",
+                       "long": "x" * 10, "same": True}, f)
+    current = os.path.join(sub, "own-defaults.plist")
+    with open(current, "wb") as f:
+        plistlib.dump({"readingSpeed": 1, "windowSection": "highlight", "notch": {"x": 2}, "apiToken": "b",
+                       "long": "y" * 60, "same": True, "added": "k3Jd8sLq0Zp2Xv7Rt5Yw9"}, f, fmt=plistlib.FMT_XML)
     fake_defaults = os.path.join(bin_dir, "fake-defaults")
-    open(fake_defaults, "w").write(f"#!/bin/sh\n[ \"$2\" = com.example.app ] || {{ echo \"Domain $2 does not exist\" >&2; exit 1; }}\ncat {current}\n")
+    good_defaults_script = f"#!/bin/sh\n[ \"$2\" = com.example.app ] || {{ echo \"Domain $2 does not exist\" >&2; exit 1; }}\ncat {current}\n"
+    with open(fake_defaults, "w") as f:
+        f.write(good_defaults_script)
     os.chmod(fake_defaults, 0o755)
-    o_env = dict(env, RUN_WATCH_DEFAULTS=fake_defaults)
-    o_watch = {"started": stamp(time.time() - 60), "repo": repo, "integration_branch": "main", "tasks": {},
-               "owner_defaults": [{"domain": "com.example.app", "snapshot": "owner/app.plist"},
-                                  {"domain": "com.example.app", "snapshot": "owner/app.plist", "keys": ["same", "readingSpeed"]},
-                                  {"domain": "com.example.gone", "snapshot": "owner/missing.plist"}]}
-    json.dump(o_watch, open(os.path.join(o_run, "watch.json"), "w"))
+    o_env = base_env(sub, RUN_WATCH_DEFAULTS=fake_defaults)
+    o_watch = {
+        "started": stamp(time.time() - 60),
+        "repo": repo,
+        "integration_branch": "main",
+        "tasks": {},
+        "owner_defaults": [
+            {"domain": "com.example.app", "snapshot": "owner/app.plist"},
+            {"domain": "com.example.app", "snapshot": "owner/app.plist", "keys": ["same", "readingSpeed"]},
+            {"domain": "com.example.gone", "snapshot": "owner/missing.plist"},
+        ],
+    }
+    with open(os.path.join(o_run, "watch.json"), "w") as f:
+        json.dump(o_watch, f)
 
     def own(**kw):
         done = subprocess.run([sys.executable, "-I", script, o_run], capture_output=True, text=True, env=dict(o_env, **kw), timeout=120)
@@ -829,7 +1088,7 @@ try:
     first = own()
     s = sorted(l for l in first if l.startswith("settings "))
     assert "settings com.example.app: readingSpeed 1.4→1" in s, s
-    assert s.count("settings com.example.app: readingSpeed 1.4→1") == 1, s      # two entries name it, one line
+    assert s.count("settings com.example.app: readingSpeed 1.4→1") == 1, s
     for want in ("windowSection appearance→highlight", "notch <changed>→<changed>", "apiToken <changed>→<changed>",
                  "long xxxxxxxxxx→<changed>", "added (none)→<changed>"):
         assert f"settings com.example.app: {want}" in s, (want, s)
@@ -837,500 +1096,632 @@ try:
     assert any(l.startswith("settings com.example.gone: not compared: its snapshot") for l in s), s
     assert not any(l.startswith(("next-run", "watcher")) for l in first), first
     again = own()
-    assert not any(l.startswith("settings ") for l in again), again                  # once each
+    assert not any(l.startswith("settings ") for l in again), again
     saved = open(os.path.join(o_run, "run-watch.state.json")).read()
-    assert "k3Jd8sLq0Zp2Xv7Rt5Yw9" not in saved and "yyyyyyyyyy" not in saved, saved   # digests, never the values
+    assert "k3Jd8sLq0Zp2Xv7Rt5Yw9" not in saved and "yyyyyyyyyy" not in saved, saved
+
     # an export it can't read, then one that works: nothing told is told again
-    open(fake_defaults, "w").write("#!/bin/sh\necho 'not a plist <'\n")
+    with open(fake_defaults, "w") as f:
+        f.write("#!/bin/sh\necho 'not a plist <'\n")
     bad = [l for l in own() if l.startswith("settings com.example.app")]
     assert bad == ["settings com.example.app: not compared: defaults export com.example.app gave no settings file it can read"], bad
-    open(fake_defaults, "w").write("#!/bin/sh\nprintf '<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>d</key><date>bad</date></dict></plist>'\n")
-    bad = [l for l in own() if l.startswith("settings com.example.app")]   # a damaged date: no crash, and said once already
+    with open(fake_defaults, "w") as f:
+        f.write("#!/bin/sh\nprintf '<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>d</key><date>bad</date></dict></plist>'\n")
+    bad = [l for l in own() if l.startswith("settings com.example.app")]
     assert bad == [], bad
-    open(fake_defaults, "w").write("#!/bin/sh\nprintf '<?xml version=\"1.0\"?><plist version=\"1.0\"><key>a</key></plist>'\n")
-    assert not any(l.startswith("settings com.example.app") for l in own())   # a key outside a dictionary: no crash
-    open(fake_defaults, "w").write(f"#!/bin/sh\n[ \"$2\" = com.example.app ] || {{ echo \"Domain $2 does not exist\" >&2; exit 1; }}\ncat {current}\n")
+    with open(fake_defaults, "w") as f:
+        f.write("#!/bin/sh\nprintf '<?xml version=\"1.0\"?><plist version=\"1.0\"><key>a</key></plist>'\n")
     assert not any(l.startswith("settings com.example.app") for l in own())
-    # two run-watches at once (a wake's own and the watcher's): each new value is still said once, and the state stays whole
-    plistlib.dump({"readingSpeed": 1.2, "windowSection": "highlight", "notch": {"x": 2}, "apiToken": "b",
-                   "long": "y" * 60, "same": True, "added": "k3Jd8sLq0Zp2Xv7Rt5Yw9"}, open(current, "wb"))
+    with open(fake_defaults, "w") as f:
+        f.write(good_defaults_script)
+    assert not any(l.startswith("settings com.example.app") for l in own())
+
+    # two run-watches at once: each new value is still said once, and the state stays whole
+    with open(current, "wb") as f:
+        plistlib.dump({"readingSpeed": 1.2, "windowSection": "highlight", "notch": {"x": 2}, "apiToken": "b",
+                       "long": "y" * 60, "same": True, "added": "k3Jd8sLq0Zp2Xv7Rt5Yw9"}, f)
     both = [subprocess.Popen([sys.executable, "-I", script, o_run], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                              env=o_env) for _ in range(2)]
     ran = [p.communicate(timeout=120) for p in both]
     assert all(p.returncode == 0 for p in both) and not any("Traceback" in err for _, err in ran), ran
-    said = [l for out, _ in ran for l in out.splitlines() if l.startswith("settings com.example.app: readingSpeed")]
+    said = [l for out_s, _ in ran for l in out_s.splitlines() if l.startswith("settings com.example.app: readingSpeed")]
     assert said == ["settings com.example.app: readingSpeed 1.4→1.2"], said
-    # a task moved to a new thread: its remembered log is forgotten under the lock
-    st = json.load(open(os.path.join(o_run, "run-watch.state.json")))
+
+    # --forget-session under the lock
+    st_path = os.path.join(o_run, "run-watch.state.json")
+    st = json.load(open(st_path))
     st["sessions"] = {"B": "/old/log.jsonl", "C": "/c.jsonl"}
-    json.dump(st, open(os.path.join(o_run, "run-watch.state.json"), "w"))
+    with open(st_path, "w") as f:
+        json.dump(st, f)
     forgot = subprocess.run([sys.executable, "-I", script, o_run, "--forget-session", "B"], capture_output=True, text=True, env=o_env)
     assert forgot.returncode == 0 and forgot.stdout.strip() == "forgot B's session", forgot
-    assert json.load(open(os.path.join(o_run, "run-watch.state.json")))["sessions"] == {"C": "/c.jsonl"}
-    before_forget = open(os.path.join(o_run, "run-watch.state.json")).read()
+    assert json.load(open(st_path))["sessions"] == {"C": "/c.jsonl"}
+    before_forget = open(st_path).read()
     again = subprocess.run([sys.executable, "-I", script, o_run, "--forget-session", "B"], capture_output=True, text=True, env=o_env)
     assert again.returncode == 0 and "none was remembered" in again.stdout, again
-    assert open(os.path.join(o_run, "run-watch.state.json")).read() == before_forget   # nothing to forget: nothing written
+    assert open(st_path).read() == before_forget
     for extra in (["--as", "den-mac"], ["--as", ""], ["--watch", "-"], ["--watch", ""], ["--ack-once", "1-1"], []):
         bad_use = subprocess.run([sys.executable, "-I", script, o_run, *extra, "--forget-session", "" if not extra else "C"],
                                  capture_output=True, text=True, env=o_env)
         assert bad_use.returncode == 2, (extra, bad_use)
-    assert json.load(open(os.path.join(o_run, "run-watch.state.json")))["sessions"] == {"C": "/c.jsonl"}
-    # deferred ack for local one-time lines (id 34): unacknowledged settings drift replays until --ack-once removes its ID
-    ack_file = os.path.join(work, "rw-ack.json")
-    plistlib.dump({"readingSpeed": 1.5, "windowSection": "highlight", "notch": {"x": 2}, "apiToken": "b",
-                   "long": "y" * 60, "same": True, "added": "k3Jd8sLq0Zp2Xv7Rt5Yw9"}, open(current, "wb"))
+    assert json.load(open(st_path))["sessions"] == {"C": "/c.jsonl"}
+
+    # deferred ack for local one-time lines
+    ack_file = os.path.join(sub, "rw-ack.json")
+    with open(current, "wb") as f:
+        plistlib.dump({"readingSpeed": 1.5, "windowSection": "highlight", "notch": {"x": 2}, "apiToken": "b",
+                       "long": "y" * 60, "same": True, "added": "k3Jd8sLq0Zp2Xv7Rt5Yw9"}, f)
     def1 = [l for l in own(RUN_WATCH_DEFER_ACK=ack_file) if l.startswith("settings ")]
     assert def1 == ["settings com.example.app: readingSpeed 1.4→1.5"], def1
     pending_ids = [p[0] for p in json.load(open(ack_file))]
     assert len(pending_ids) == 1, pending_ids
-    # Without acking, the next run replays the same settings line (even though settings_told already has the digest).
     def2 = [l for l in own(RUN_WATCH_DEFER_ACK=ack_file) if l.startswith("settings ")]
     assert def2 == ["settings com.example.app: readingSpeed 1.4→1.5"], def2
-    # Bad --ack-once invocations exit 2 without touching state.
     for bad_ack in ([o_run, "--ack-once", ""], [o_run, "--ack-once", "bad-id"], [o_run, "--as", "", "--ack-once", pending_ids[0]]):
         res_bad = subprocess.run([sys.executable, "-I", script, *bad_ack], capture_output=True, text=True, env=o_env)
         assert res_bad.returncode == 2, (bad_ack, res_bad)
-    # Acknowledging the pending ID clears local_once so the next run stays quiet.
     ack_ok = subprocess.run([sys.executable, "-I", script, o_run, "--ack-once", ",".join(pending_ids)],
                             capture_output=True, text=True, env=o_env)
     assert ack_ok.returncode == 0, ack_ok
     assert not any(l.startswith("settings ") for l in own(RUN_WATCH_DEFER_ACK=ack_file))
-    # Standalone run-watch (without RUN_WATCH_DEFER_ACK) also delivers any leftover pending one-time line and clears it.
-    plistlib.dump({"readingSpeed": 1.55, "windowSection": "highlight", "notch": {"x": 2}, "apiToken": "b",
-                   "long": "y" * 60, "same": True, "added": "k3Jd8sLq0Zp2Xv7Rt5Yw9"}, open(current, "wb"))
+
+    with open(current, "wb") as f:
+        plistlib.dump({"readingSpeed": 1.55, "windowSection": "highlight", "notch": {"x": 2}, "apiToken": "b",
+                       "long": "y" * 60, "same": True, "added": "k3Jd8sLq0Zp2Xv7Rt5Yw9"}, f)
     assert [l for l in own(RUN_WATCH_DEFER_ACK=ack_file) if l.startswith("settings ")] == ["settings com.example.app: readingSpeed 1.4→1.55"]
     assert [l for l in own() if l.startswith("settings ")] == ["settings com.example.app: readingSpeed 1.4→1.55"]
     assert not any(l.startswith("settings ") for l in own())
-    before_forget = open(os.path.join(o_run, "run-watch.state.json")).read()
-    open(os.path.join(o_run, "run-watch.state.json"), "w").write("[1]")
+
+    before_forget = open(st_path).read()
+    with open(st_path, "w") as f:
+        f.write("[1]")
     broken = subprocess.run([sys.executable, "-I", script, o_run, "--forget-session", "C"], capture_output=True, text=True, env=o_env)
     assert broken.returncode == 1 and "can't be read" in broken.stderr, broken
-    assert open(os.path.join(o_run, "run-watch.state.json")).read() == "[1]"
-    open(os.path.join(o_run, "run-watch.state.json"), "w").write(before_forget)
-    json.load(open(os.path.join(o_run, "run-watch.state.json")))
-    plistlib.dump({"readingSpeed": 1.6, "windowSection": "highlight", "notch": {"x": 2}, "apiToken": "b",
-                   "long": "y" * 60, "same": True, "added": "k3Jd8sLq0Zp2Xv7Rt5Yw9"}, open(current, "wb"))
+    assert open(st_path).read() == "[1]"
+    with open(st_path, "w") as f:
+        f.write(before_forget)
+    json.load(open(st_path))
+
+    with open(current, "wb") as f:
+        plistlib.dump({"readingSpeed": 1.6, "windowSection": "highlight", "notch": {"x": 2}, "apiToken": "b",
+                       "long": "y" * 60, "same": True, "added": "k3Jd8sLq0Zp2Xv7Rt5Yw9"}, f)
     third = [l for l in own() if l.startswith("settings ")]
-    assert third == ["settings com.example.app: readingSpeed 1.4→1.6"], third        # a new value is told again
+    assert third == ["settings com.example.app: readingSpeed 1.4→1.6"], third
     o_watch["owner_defaults"][0]["ignore"] = ["long"]
-    json.dump(o_watch, open(os.path.join(o_run, "watch.json"), "w"))
-    plistlib.dump({"readingSpeed": 1.6, "windowSection": "highlight", "notch": {"x": 2}, "apiToken": "b",
-                   "long": "y" * 59 + "z", "same": True, "added": "k3Jd8sLq0Zp2Xv7Rt5Yw9"}, open(current, "wb"))
+    with open(os.path.join(o_run, "watch.json"), "w") as f:
+        json.dump(o_watch, f)
+    with open(current, "wb") as f:
+        plistlib.dump({"readingSpeed": 1.6, "windowSection": "highlight", "notch": {"x": 2}, "apiToken": "b",
+                       "long": "y" * 59 + "z", "same": True, "added": "k3Jd8sLq0Zp2Xv7Rt5Yw9"}, f)
     assert not any(l.startswith("settings ") for l in own()), "an ignored key"
     del o_watch["owner_defaults"][0]["ignore"]
-    json.dump(o_watch, open(os.path.join(o_run, "watch.json"), "w"))
+    with open(os.path.join(o_run, "watch.json"), "w") as f:
+        json.dump(o_watch, f)
     assert [l for l in own() if l.startswith("settings ")] == ["settings com.example.app: long xxxxxxxxxx→<changed>"]
-    plistlib.dump({"readingSpeed": 1.4, "windowSection": "appearance", "notch": {"x": 1}, "apiToken": "a",
-                   "long": "x" * 10, "same": True}, open(current, "wb"))
-    assert not any(l.startswith("settings com.example.app") for l in own())        # restored: nothing
-    del o_watch["owner_defaults"]
+    with open(current, "wb") as f:
+        plistlib.dump({"readingSpeed": 1.4, "windowSection": "appearance", "notch": {"x": 1}, "apiToken": "a",
+                       "long": "x" * 10, "same": True}, f)
+    assert not any(l.startswith("settings com.example.app") for l in own())
 
-    # next-run: B works in the waiting run's repository; C holds the screen it needs, in the shared lease folder
-    other_repo = os.path.join(work, "other-repo")
-    os.makedirs(other_repo)
-    git("init", "-q", "-b", "main", cwd=other_repo)
-    leases = os.path.join(work, "shared-leases")
+
+def _next_run_fixture(name):
+    sub = os.path.join(work, f"sc-next-run-{name}")
+    o_run = os.path.join(sub, "run")
+    leases = os.path.join(sub, "shared-leases")
+    os.makedirs(o_run)
     os.makedirs(os.path.join(leases, "locks"))
-    json.dump({"leases": {"screen": [{"owner": "app-C", "slots": 1, "expires": time.time() + 600, "since": time.time()}]}},
-              open(os.path.join(leases, "locks", "state.json"), "w"))
-    o_watch["tasks"] = {"B": {"worktree": wt["A"], "status": "running"}, "C": {"worktree": other_repo + "-none", "status": "running"}}
-    o_watch["next_run"] = {"thread": "thread-next", "repo": repo, "needs": ["screen"], "leases": leases}
-    o_watch["queued"] = []
-    json.dump(o_watch, open(os.path.join(o_run, "watch.json"), "w"))
+    repo = init_repo(os.path.join(sub, "repo"))
+    other_repo = init_repo(os.path.join(sub, "other-repo"))
+    wt_a = os.path.join(sub, "wt-A")
+    git("worktree", "add", "-q", "-b", "task/a", wt_a, cwd=repo)
+    wt_d = os.path.join(sub, "wt-D")
+    os.makedirs(wt_d)
+    o_env = base_env(sub)
+    o_watch = {
+        "started": stamp(time.time() - 60),
+        "repo": repo,
+        "integration_branch": "main",
+        "tasks": {"B": {"worktree": wt_a, "status": "running"}, "C": {"worktree": other_repo + "-none", "status": "running"}},
+        "next_run": {"thread": "thread-next", "repo": other_repo, "needs": ["screen"], "leases": leases},
+        "queued": [],
+    }
+
+    def own():
+        with open(os.path.join(o_run, "watch.json"), "w") as f:
+            json.dump(o_watch, f)
+        return run_watch(o_run, o_env)
+
+    def write_leases(obj):
+        p = os.path.join(leases, "locks", "state.json")
+        with open(p, "w") as f:
+            if isinstance(obj, str):
+                f.write(obj)
+            else:
+                json.dump(obj, f)
+
+    return sub, o_watch, repo, other_repo, wt_a, wt_d, own, write_leases
+
+
+def sc_next_run_a():
+    """next-run shard A: repo overlap, active lease, queued/missing queued, nothing running, paused task, missing repo."""
+    sub, o_watch, repo, other_repo, wt_a, wt_d, own, write_leases = _next_run_fixture("a")
+    write_leases({"leases": {"screen": [{"owner": "app-C", "slots": 1, "expires": time.time() + 600, "since": time.time()}]}})
+    o_watch["next_run"]["repo"] = repo
     assert not any(l.startswith("next-run") for l in own()), "B works in its repository"
     o_watch["next_run"]["repo"] = other_repo
-    json.dump(o_watch, open(os.path.join(o_run, "watch.json"), "w"))
     assert not any(l.startswith("next-run") for l in own()), "C holds the screen"
-    json.dump({"leases": {"screen": [{"owner": "app-C", "slots": 1, "expires": time.time() - 5, "since": time.time() - 900}]}},
-              open(os.path.join(leases, "locks", "state.json"), "w"))
+    write_leases({"leases": {"screen": [{"owner": "app-C", "slots": 1, "expires": time.time() - 5, "since": time.time() - 900}]}})
     o_watch["queued"] = ["E"]
-    json.dump(o_watch, open(os.path.join(o_run, "watch.json"), "w"))
     assert not any(l.startswith("next-run") for l in own()), "E is still queued"
     del o_watch["queued"]
-    json.dump(o_watch, open(os.path.join(o_run, "watch.json"), "w"))
     assert not any(l.startswith("next-run") for l in own()), "no queued list: not known to be down to its last tasks"
     o_watch["queued"] = []
-    o_watch["tasks"] = {"B": {"worktree": wt["A"], "status": "merged"}}
-    json.dump(o_watch, open(os.path.join(o_run, "watch.json"), "w"))
+    o_watch["tasks"] = {"B": {"worktree": wt_a, "status": "merged"}}
     assert not any(l.startswith("next-run") for l in own()), "nothing runs: the finish starts it"
-    o_watch["tasks"] = {"B": {"worktree": wt["A"], "status": "running"}, "C": {"worktree": other_repo + "-none", "status": "running"}}
-    o_watch["tasks"]["D"] = {"worktree": wt["D"], "status": "paused"}
-    json.dump(o_watch, open(os.path.join(o_run, "watch.json"), "w"))
+    o_watch["tasks"] = {"B": {"worktree": wt_a, "status": "running"}, "C": {"worktree": other_repo + "-none", "status": "running"},
+                        "D": {"worktree": wt_d, "status": "paused"}}
     assert not any(l.startswith("next-run") for l in own()), "D is paused, and runs again"
     del o_watch["tasks"]["D"]
-    o_watch["next_run"]["repo"] = os.path.join(work, "no-such-repo")
-    json.dump(o_watch, open(os.path.join(o_run, "watch.json"), "w"))
+    o_watch["next_run"]["repo"] = os.path.join(sub, "no-such-repo")
     assert not any(l.startswith("next-run") for l in own()), "its repository can't be compared here"
-    o_watch["next_run"]["repo"] = other_repo
-    open(os.path.join(leases, "locks", "state.json"), "w").write("{broken")
-    json.dump(o_watch, open(os.path.join(o_run, "watch.json"), "w"))
+
+
+def sc_next_run_b():
+    """next-run shard B: malformed lease states and owner boundary matching."""
+    _, o_watch, _, _, _, _, own, write_leases = _next_run_fixture("b")
+    write_leases("{broken")
     assert not any(l.startswith("next-run") for l in own()), "a lease state it can't read"
-    json.dump([1], open(os.path.join(leases, "locks", "state.json"), "w"))
+    write_leases([1])
     assert not any(l.startswith("next-run") for l in own()), "a lease state that isn't an object"
-    json.dump({"leases": {"screen": {"owner": "app-C", "expires": time.time() + 600}}}, open(os.path.join(leases, "locks", "state.json"), "w"))
+    write_leases({"leases": {"screen": {"owner": "app-C", "expires": time.time() + 600}}})
     assert not any(l.startswith("next-run") for l in own()), "a lease list that isn't a list"
-    json.dump({"leases": {"screen": None}}, open(os.path.join(leases, "locks", "state.json"), "w"))
+    write_leases({"leases": {"screen": None}})
     assert not any(l.startswith("next-run") for l in own()), "a lease list that is null"
-    json.dump({"leases": {"screen": ["junk", {"owner": "runA:C", "expires": "soon"}]}},
-              open(os.path.join(leases, "locks", "state.json"), "w"))
+    write_leases({"leases": {"screen": ["junk", {"owner": "runA:C", "expires": "soon"}]}})
     assert not any(l.startswith("next-run") for l in own()), "a lease whose end can't be read counts as held"
-    json.dump({"leases": {"screen": ["junk", {"owner": "runA:C", "slots": 1, "expires": time.time() + 600}]}},
-              open(os.path.join(leases, "locks", "state.json"), "w"))
+    write_leases({"leases": {"screen": ["junk", {"owner": "runA:C", "slots": 1, "expires": time.time() + 600}]}})
     assert not any(l.startswith("next-run") for l in own()), "an owner prefix ending in another separator"
-    for suffixed in ("app-C-soak", "C-soak", "app-C-gpu-soak"):
-        json.dump({"leases": {"screen": [{"owner": suffixed, "slots": 1, "expires": time.time() + 600}]}},
-                  open(os.path.join(leases, "locks", "state.json"), "w"))
+    for suffixed in ("app-C-soak", "C-soak"):
+        write_leases({"leases": {"screen": [{"owner": suffixed, "slots": 1, "expires": time.time() + 600}]}})
         assert not any(l.startswith("next-run") for l in own()), f"suffixed concurrent owner {suffixed} must hold next-run"
-    json.dump({"leases": {"screen": ["junk", {"owner": "runA:CC", "slots": 1, "expires": time.time() + 600}]}},
-              open(os.path.join(leases, "locks", "state.json"), "w"))
+
+
+def sc_next_run_c():
+    """next-run shard C: suffixed owner, firing, repeat, environmentId, finished override, started suppression."""
+    _, o_watch, repo, _, _, _, own, write_leases = _next_run_fixture("c")
+    write_leases({"leases": {"screen": [{"owner": "app-C-gpu-soak", "slots": 1, "expires": time.time() + 600}]}})
+    assert not any(l.startswith("next-run") for l in own()), "suffixed concurrent owner app-C-gpu-soak must hold next-run"
+    write_leases({"leases": {"screen": ["junk", {"owner": "runA:CC", "slots": 1, "expires": time.time() + 600}]}})
     nr = [l for l in own() if l.startswith("next-run")]
     assert len(nr) == 1 and nr[0].startswith("next-run thread-next: ") and "B, C" in nr[0], nr
     assert len([l for l in own() if l.startswith("next-run")]) == 1, "every wake until started"
     o_watch["next_run"]["environmentId"] = "env-den"
-    json.dump(o_watch, open(os.path.join(o_run, "watch.json"), "w"))
     nr = [l for l in own() if l.startswith("next-run")]
     assert len(nr) == 1 and nr[0].startswith("next-run thread-next (environmentId env-den): "), nr
     del o_watch["next_run"]["environmentId"]
     o_watch["next_run"]["repo"] = repo
     o_watch["finished"] = stamp(time.time())
-    json.dump(o_watch, open(os.path.join(o_run, "watch.json"), "w"))
     nr = [l for l in own() if l.startswith("next-run")]
-    assert len(nr) == 1 and "this run is finishing" in nr[0], nr                      # at the finish whatever runs
+    assert len(nr) == 1 and "this run is finishing" in nr[0], nr
     o_watch["next_run"]["started"] = stamp(time.time())
     del o_watch["finished"]
-    json.dump(o_watch, open(os.path.join(o_run, "watch.json"), "w"))
     assert not any(l.startswith("next-run") for l in own()), "started: no line"
 
-    # watcher: none running, then one running (its pid file), then gone
-    o_watch["watcher"] = "background"
-    json.dump(o_watch, open(os.path.join(o_run, "watch.json"), "w"))
-    w = [l for l in own() if l.startswith("watcher")]
-    assert len(w) == 1 and "watch-wait isn't running" in w[0], w
-    fake_watcher = spawn(["sh", "-c", "sleep 600; :", "watch-wait"], elsewhere)   # sh stays, with the name
-    open(os.path.join(o_run, "watch-wait.pid"), "w").write(f"{fake_watcher.pid}\n")
-    time.sleep(0.3)
-    assert not any(l.startswith("watcher") for l in own()), "a running watcher"
-    os.killpg(fake_watcher.pid, signal.SIGKILL)
-    fake_watcher.wait()
-    w = [l for l in own() if l.startswith("watcher")]
-    assert len(w) == 1 and f"pid {fake_watcher.pid} is gone" in w[0], w
 
-    # finishing marker: skips keep-awake and sampler alarms (dead PIDs and stale machine.jsonl) while keeping watcher active
-    fin_run = os.path.join(work, "fin-run")
+def sc_watcher_and_finishing():
+    """Background watch-wait liveness check and finishing/finished marker suppression."""
+    sub = os.path.join(work, "sc-watcher-fin")
+    w_run = os.path.join(sub, "watcher-run")
+    fin_run = os.path.join(sub, "fin-run")
+    elsewhere = os.path.join(sub, "elsewhere")
+    os.makedirs(w_run)
     os.makedirs(os.path.join(fin_run, "usage"))
-    fin_env = dict(env, RUN_WATCH_DISK_FREE_GB="150", RUN_WATCH_SWAP_GB="0")
-    fin_watch = {"started": stamp(t_launch - 60), "repo": repo, "integration_branch": "main",
-                 "keep_awake_pid": dead.pid, "sampler_pid": dead.pid, "watcher": "background", "tasks": {}}
-    def fin():
-        r = subprocess.run([sys.executable, "-I", script, fin_run], capture_output=True, text=True, env=fin_env, timeout=60)
-        assert r.returncode == 0, r.stderr
-        return [l for l in r.stdout.splitlines() if l.strip()]
-    json.dump(fin_watch, open(os.path.join(fin_run, "watch.json"), "w"))
-    out_before = fin()
-    assert any(l.startswith("keep-awake:") for l in out_before) and any(l.startswith("sampler:") for l in out_before), out_before
-    fin_watch["finishing"] = stamp(time.time())
-    json.dump(fin_watch, open(os.path.join(fin_run, "watch.json"), "w"))
-    out_fin = fin()
-    assert not any(l.startswith(("keep-awake:", "sampler:")) for l in out_fin), out_fin
-    assert any(l.startswith("watcher:") for l in out_fin), out_fin
-    # stale machine.jsonl fallback without sampler_pid is also skipped when finishing is set
-    fin_stale = os.path.join(fin_run, "usage", "machine.jsonl")
-    open(fin_stale, "w").write("{}\n")
-    os.utime(fin_stale, (time.time() - 600, time.time() - 600))
-    del fin_watch["sampler_pid"]
-    del fin_watch["finishing"]
-    json.dump(fin_watch, open(os.path.join(fin_run, "watch.json"), "w"))
-    out_stale_on = fin()
-    assert any(l.startswith("sampler:") and "min old" in l for l in out_stale_on), out_stale_on
-    fin_watch["finishing"] = stamp(time.time())
-    json.dump(fin_watch, open(os.path.join(fin_run, "watch.json"), "w"))
-    out_stale_off = fin()
-    assert not any(l.startswith(("keep-awake:", "sampler:")) for l in out_stale_off), out_stale_off
-    # finished without finishing also skips keep-awake, sampler, and watcher
-    del fin_watch["finishing"]
-    fin_watch["finished"] = stamp(time.time())
-    json.dump(fin_watch, open(os.path.join(fin_run, "watch.json"), "w"))
-    out_done = fin()
-    assert not any(l.startswith(("keep-awake:", "sampler:", "watcher:")) for l in out_done), out_done
+    os.makedirs(elsewhere)
+    env = base_env(sub)
+    tracked = []
+    try:
+        # watcher: none running, then one running (its pid file), then gone
+        with open(os.path.join(w_run, "watch.json"), "w") as f:
+            json.dump({"started": stamp(time.time() - 60), "tasks": {}, "watcher": "background"}, f)
+        w = [l for l in run_watch(w_run, env) if l.startswith("watcher")]
+        assert len(w) == 1 and "watch-wait isn't running" in w[0], w
+        fake_watcher = spawn(["sh", "-c", "sleep 600; :", "watch-wait"], elsewhere, tracked)
+        with open(os.path.join(w_run, "watch-wait.pid"), "w") as f:
+            f.write(f"{fake_watcher.pid}\n")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if "watch-wait" in subprocess.run(["/bin/ps", "-o", "args=", "-p", str(fake_watcher.pid)],
+                                              capture_output=True, text=True).stdout:
+                break
+            time.sleep(0.05)
+        assert not any(l.startswith("watcher") for l in run_watch(w_run, env)), "a running watcher"
+        os.killpg(fake_watcher.pid, signal.SIGKILL)
+        fake_watcher.wait()
+        w = [l for l in run_watch(w_run, env) if l.startswith("watcher")]
+        assert len(w) == 1 and f"pid {fake_watcher.pid} is gone" in w[0], w
 
-    # cleanup <task> (L-95N4): uncleaned merged worktrees >= 30m after last turn/activity, hourly throttle,
-    # safe missing-timestamp handling, stopped by "cleaned" or missing worktree, skipped for < 30m or non-merged
-    cl_run = os.path.join(work, "cleanup-run")
+        # finishing marker: skips keep-awake and sampler alarms while keeping watcher active
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        fin_watch = {"started": stamp(time.time() - 90), "keep_awake_pid": dead.pid,
+                     "sampler_pid": dead.pid, "watcher": "background", "tasks": {}}
+
+        def fin():
+            with open(os.path.join(fin_run, "watch.json"), "w") as f:
+                json.dump(fin_watch, f)
+            return [l for l in run_watch(fin_run, env, timeout=60) if l.strip()]
+
+        out_before = fin()
+        assert any(l.startswith("keep-awake:") for l in out_before) and any(l.startswith("sampler:") for l in out_before), out_before
+        fin_watch["finishing"] = stamp(time.time())
+        out_fin = fin()
+        assert not any(l.startswith(("keep-awake:", "sampler:")) for l in out_fin), out_fin
+        assert any(l.startswith("watcher:") for l in out_fin), out_fin
+        fin_stale = os.path.join(fin_run, "usage", "machine.jsonl")
+        with open(fin_stale, "w") as f:
+            f.write("{}\n")
+        os.utime(fin_stale, (time.time() - 600, time.time() - 600))
+        del fin_watch["sampler_pid"]
+        del fin_watch["finishing"]
+        out_stale_on = fin()
+        assert any(l.startswith("sampler:") and "min old" in l for l in out_stale_on), out_stale_on
+        fin_watch["finishing"] = stamp(time.time())
+        out_stale_off = fin()
+        assert not any(l.startswith(("keep-awake:", "sampler:")) for l in out_stale_off), out_stale_off
+        del fin_watch["finishing"]
+        fin_watch["finished"] = stamp(time.time())
+        out_done = fin()
+        assert not any(l.startswith(("keep-awake:", "sampler:", "watcher:")) for l in out_done), out_done
+    finally:
+        stop_procs(tracked)
+
+
+def sc_cleanup_core():
+    """Cleanup reminders: >=30m threshold, hourly throttle, cleanup_seen, cleaned/removed, recent commit, bad watch.json, finished."""
+    sub = os.path.join(work, "sc-cleanup-core")
+    cl_run = os.path.join(sub, "run")
+    claude_dir = os.path.join(sub, "claude")
     os.makedirs(os.path.join(cl_run, "usage"))
-    cl_env = dict(env, RUN_WATCH_DISK_FREE_GB="150", RUN_WATCH_SWAP_GB="0")
+    cl_env = base_env(sub)
     cl_wts = {}
     t_now_cl = time.time()
     old_cl = t_now_cl - 2400
-    for name in ("M1", "M2", "M3", "R1", "RD1", "B1"):
-        p = os.path.join(work, "cl-wt-" + name)
+    for name in ("M1", "M2", "M3", "M4", "M5", "R1", "RD1", "B1"):
+        p = os.path.join(sub, "cl-wt-" + name)
         os.makedirs(p)
         os.utime(p, (old_cl, old_cl))
         cl_wts[name] = p
-    m1_log = claude_log(cl_wts["M1"], "sess-m1", [result("c1", t_now_cl - 2400)])
-    os.utime(m1_log, (t_now_cl - 2400, t_now_cl - 2400))   # 40 min ago (>= 30m)
-    m2_log = claude_log(cl_wts["M2"], "sess-m2", [result("c2", t_now_cl - 600)])
-    os.utime(m2_log, (t_now_cl - 600, t_now_cl - 600))     # 10 min ago (< 30m), even with older merged timestamp
-    r1_log = claude_log(cl_wts["R1"], "sess-r1", [result("c3", t_now_cl - 3600)])
+    m1_log = claude_log(claude_dir, cl_wts["M1"], "sess-m1", [result("c1", t_now_cl - 2400)])
+    os.utime(m1_log, (t_now_cl - 2400, t_now_cl - 2400))
+    m2_log = claude_log(claude_dir, cl_wts["M2"], "sess-m2", [result("c2", t_now_cl - 600)])
+    os.utime(m2_log, (t_now_cl - 600, t_now_cl - 600))
+    r1_log = claude_log(claude_dir, cl_wts["R1"], "sess-r1", [result("c3", t_now_cl - 3600)])
     os.utime(r1_log, (t_now_cl - 3600, t_now_cl - 3600))
     cl_watch = {
         "started": stamp(t_now_cl - 7200),
-        "repo": repo,
-        "integration_branch": "main",
         "tasks": {
             "M1": {"worktree": cl_wts["M1"], "harness": "claude-code", "session": "sess-m1", "launched": stamp(t_now_cl - 5400), "status": "merged"},
             "M2": {"worktree": cl_wts["M2"], "harness": "claude-code", "session": "sess-m2", "launched": stamp(t_now_cl - 5400), "merged": stamp(t_now_cl - 2700), "status": "merged"},
             "M3": {"worktree": cl_wts["M3"], "harness": "other", "launched": stamp(t_now_cl - 5400), "status": "merged"},
+            "M4": {"worktree": cl_wts["M4"], "harness": "other", "launched": stamp(t_now_cl - 5400), "merged": stamp(t_now_cl - 2400), "status": "merged"},
+            "M5": {"worktree": cl_wts["M5"], "harness": "other", "launched": stamp(t_now_cl - 5400), "merged": stamp(t_now_cl - 2400), "status": "merged"},
             "R1": {"worktree": cl_wts["R1"], "harness": "claude-code", "session": "sess-r1", "launched": stamp(t_now_cl - 5400), "status": "running"},
             "RD1": {"worktree": cl_wts["RD1"], "harness": "other", "merged": stamp(t_now_cl - 3600), "status": "ready"},
             "B1": {"worktree": cl_wts["B1"], "harness": "other", "merged": stamp(t_now_cl - 3600), "status": "blocked"},
         },
     }
-    def cl_run_watch(extra_env=None):
-        run_e = dict(cl_env, **(extra_env or {}))
-        r = subprocess.run([sys.executable, "-I", script, cl_run], capture_output=True, text=True, env=run_e, timeout=60)
-        assert r.returncode == 0, r.stderr
-        return [l for l in r.stdout.splitlines() if l.strip()]
-    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
+    with open(os.path.join(cl_run, "times.log"), "w") as f:
+        f.write(f"commit M4 {stamp(time.time() - 300)} abc1234567 late fix\n")
+
+    def cl_run_watch():
+        return [l for l in run_watch(cl_run, cl_env, timeout=60) if l.strip()]
+
+    with open(os.path.join(cl_run, "watch.json"), "w") as f:
+        json.dump(cl_watch, f)
     cl_out1 = cl_run_watch()
     assert lines_for(cl_out1, "cleanup", "M1"), cl_out1
+    assert lines_for(cl_out1, "cleanup", "M5"), cl_out1
     assert not lines_for(cl_out1, "cleanup", "M2"), f"M2 last turn 10m ago must not fire: {cl_out1}"
     assert not lines_for(cl_out1, "cleanup", "M3"), f"M3 missing timestamps must not false-fire immediately: {cl_out1}"
+    assert not lines_for(cl_out1, "cleanup", "M4"), f"recent commit activity must suppress cleanup: {cl_out1}"
     for non_m in ("R1", "RD1", "B1"):
         assert not lines_for(cl_out1, "cleanup", non_m), f"non-merged {non_m} must not fire: {cl_out1}"
+
     # Hourly throttle: immediate re-run stays quiet
     cl_out2 = cl_run_watch()
     assert not lines_for(cl_out2, "cleanup", "M1"), f"M1 must be throttled within 1h: {cl_out2}"
-    # Verify 3500s stays throttled and 3601s repeats; also M3 fires once cleanup_seen is > 30m old
+
     st_path = os.path.join(cl_run, "run-watch.state.json")
     st_data = json.load(open(st_path))
     assert "M3" in st_data.get("cleanup_seen", {}), st_data
     st_data["cleanup_told"]["M1"] = time.time() - 3500
-    json.dump(st_data, open(st_path, "w"))
+    with open(st_path, "w") as f:
+        json.dump(st_data, f)
     assert not lines_for(cl_run_watch(), "cleanup", "M1"), "3500s < 3600s must stay throttled"
+
     st_data = json.load(open(st_path))
     st_data["cleanup_told"]["M1"] = time.time() - 3601
     st_data["cleanup_seen"]["M3"] = time.time() - 1805
-    json.dump(st_data, open(st_path, "w"))
+    with open(st_path, "w") as f:
+        json.dump(st_data, f)
     cl_out3 = cl_run_watch()
     assert lines_for(cl_out3, "cleanup", "M1"), f"M1 must repeat after 1h: {cl_out3}"
     assert lines_for(cl_out3, "cleanup", "M3"), f"M3 must fire 30m after first seen merged: {cl_out3}"
+
     # Setting "cleaned" stops M1 even while worktree exists; removing worktree stops M3
     cl_watch["tasks"]["M1"]["cleaned"] = stamp(time.time())
-    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
+    with open(os.path.join(cl_run, "watch.json"), "w") as f:
+        json.dump(cl_watch, f)
     shutil.rmtree(cl_wts["M3"])
     st_data = json.load(open(st_path))
     st_data["cleanup_told"]["M1"] = time.time() - 7200
     st_data["cleanup_told"]["M3"] = time.time() - 7200
-    json.dump(st_data, open(st_path, "w"))
+    with open(st_path, "w") as f:
+        json.dump(st_data, f)
     cl_out4 = cl_run_watch()
     assert not lines_for(cl_out4, "cleanup", "M1"), f"cleaned M1 must stay quiet: {cl_out4}"
     assert not lines_for(cl_out4, "cleanup", "M3"), f"removed worktree M3 must stay quiet: {cl_out4}"
-    # Recent commit activity in times.log (5m ago) suppresses cleanup even when merged timestamp is 40m ago;
-    # and deferred-ack queues cleanup in local_once so an interrupted wake replays it on the next wake
-    cl_wt_m4 = os.path.join(work, "cl-wt-M4")
-    os.makedirs(cl_wt_m4)
-    os.utime(cl_wt_m4, (old_cl, old_cl))
-    cl_watch["tasks"]["M4"] = {"worktree": cl_wt_m4, "harness": "other", "launched": stamp(t_now_cl - 5400),
-                               "merged": stamp(t_now_cl - 2400), "status": "merged"}
-    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
-    open(os.path.join(cl_run, "times.log"), "a").write(f"commit M4 {stamp(time.time() - 300)} abc1234567 late fix\n")
-    assert not lines_for(cl_run_watch(), "cleanup", "M4"), "recent commit activity must suppress cleanup"
-    # Unacknowledged cleanup under RUN_WATCH_DEFER_ACK replays on next wake until --ack-once
-    cl_wt_m5 = os.path.join(work, "cl-wt-M5")
-    os.makedirs(cl_wt_m5)
-    os.utime(cl_wt_m5, (old_cl, old_cl))
-    cl_watch["tasks"]["M5"] = {"worktree": cl_wt_m5, "harness": "other", "launched": stamp(t_now_cl - 5400),
-                               "merged": stamp(t_now_cl - 2400), "status": "merged"}
-    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
-    ack_file = os.path.join(work, "cl-ack.json")
-    cl_out5a = cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file})
-    assert lines_for(cl_out5a, "cleanup", "M5"), cl_out5a
-    # Simulate crash before ack: next wake replays cleanup M5 immediately instead of waiting 1h
-    cl_out5b = cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file})
-    assert lines_for(cl_out5b, "cleanup", "M5"), f"unacked cleanup must replay: {cl_out5b}"
-    # Revalidate queued cleanup in local_once against current state before replay ([25]):
-    # marking cleaned, reopening running, removing worktree, or recent write all drop the stale reminder
-    cl_watch["tasks"]["M5"]["cleaned"] = stamp(time.time())
-    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
-    assert not lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "cleaned task must not replay stale cleanup"
-    # Re-queue unacked cleanup for M5 to verify reopening -> running drops it too
-    del cl_watch["tasks"]["M5"]["cleaned"]
-    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
-    assert lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "fresh uncleaned M5 should queue"
-    cl_watch["tasks"]["M5"]["status"] = "running"
-    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
-    assert not lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "reopened task must not replay stale cleanup"
-    # Re-queue unacked cleanup for M5, then verify --ack-once still works normally
-    cl_watch["tasks"]["M5"]["status"] = "merged"
-    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
-    assert lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "re-merged M5 should queue"
-    ack_pairs = json.load(open(ack_file))
-    ack_ids = ",".join(p[0] for p in ack_pairs if p[1].startswith("cleanup M5"))
-    assert ack_ids
-    r_ack = subprocess.run([sys.executable, "-I", script, cl_run, "--ack-once", ack_ids],
-                           capture_output=True, text=True, env=cl_env, timeout=30)
-    assert r_ack.returncode == 0, r_ack.stderr
-    assert not lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "acked cleanup stays throttled"
 
-    # Split F4: recent writes and live non-agent processes in a merged worktree suppress cleanup reminders
-    cl_wt_m6 = os.path.join(work, "cl-wt-M6")
-    os.makedirs(cl_wt_m6)
-    os.utime(cl_wt_m6, (old_cl, old_cl))
-    open(os.path.join(cl_wt_m6, "build.out"), "w").write("writing\n")   # fresh write 0s ago
-    cl_wt_m7 = os.path.join(work, "cl-wt-M7")
-    os.makedirs(cl_wt_m7)
-    os.utime(cl_wt_m7, (old_cl, old_cl))
-    m7_proc = spawn(["sleep", "600"], cl_wt_m7)
-    cl_wt_m8 = os.path.join(work, "cl-wt-M8")
-    os.makedirs(cl_wt_m8)
-    os.utime(cl_wt_m8, (old_cl, old_cl))
-    m8_proc = spawn(["sh", "-c", "sleep 600; :", "sh", cl_wt_m8], elsewhere)
-    time.sleep(0.2)
-    for mid, mwt in (("M6", cl_wt_m6), ("M7", cl_wt_m7), ("M8", cl_wt_m8)):
-        cl_watch["tasks"][mid] = {"worktree": mwt, "harness": "other", "launched": stamp(t_now_cl - 5400),
-                                  "merged": stamp(t_now_cl - 2400), "status": "merged"}
-    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
-    cl_out_f4 = cl_run_watch()
-    assert not lines_for(cl_out_f4, "cleanup", "M6"), f"recent write in M6 must suppress cleanup: {cl_out_f4}"
-    assert not lines_for(cl_out_f4, "cleanup", "M7"), f"live cwd process in M7 must suppress cleanup: {cl_out_f4}"
-    assert not lines_for(cl_out_f4, "cleanup", "M8"), f"live args-named process for M8 must suppress cleanup: {cl_out_f4}"
-    os.killpg(m7_proc.pid, signal.SIGKILL)
-    m7_proc.wait()
-    os.killpg(m8_proc.pid, signal.SIGKILL)
-    m8_proc.wait()
-    cl_out_f4_after = cl_run_watch()
-    assert lines_for(cl_out_f4_after, "cleanup", "M7"), f"M7 must remind once process stops: {cl_out_f4_after}"
-    assert lines_for(cl_out_f4_after, "cleanup", "M8"), f"M8 must remind once process stops: {cl_out_f4_after}"
+    # Transiently unreadable watch.json preserves cleanup_told instead of resetting hourly throttle
+    with open(os.path.join(cl_run, "watch.json"), "w") as f:
+        f.write("{broken")
+    cl_run_watch()
+    st_after_bad = json.load(open(st_path))
+    assert "M5" in st_after_bad.get("cleanup_told", {}), st_after_bad
+    with open(os.path.join(cl_run, "watch.json"), "w") as f:
+        json.dump(cl_watch, f)
+    assert not lines_for(cl_run_watch(), "cleanup", "M5"), "throttle survives transient bad watch.json"
 
-    # R1 [7] (Sol #6 & Sonnet #3): idle agent session with an idle child (MCP/language server) does NOT suppress
-    # cleanup, and a same-wave sibling Codex app-server running a build in the sibling's worktree does NOT suppress cleanup;
-    # dropping an unacked queued cleanup clears cleanup_told so it reminds immediately once eligible again.
-    cl_wt_m11 = os.path.join(work, "cl-wt-M11")
-    os.makedirs(cl_wt_m11)
-    os.utime(cl_wt_m11, (old_cl, old_cl))
-    fake_agents_dir = os.path.join(work, "fake-agents")
-    os.makedirs(fake_agents_dir, exist_ok=True)
-    fake_claude_bin = os.path.join(fake_agents_dir, "claude")
-    os.symlink("/bin/sh", fake_claude_bin)
-    m11_agent = spawn([fake_claude_bin, "-c", "sleep 600 & wait"], cl_wt_m11)
-    cl_wt_cx1 = os.path.join(work, "cl-wt-CX1")
-    cl_wt_cx2 = os.path.join(work, "cl-wt-CX2")
-    os.makedirs(cl_wt_cx1)
-    os.makedirs(cl_wt_cx2)
-    os.utime(cl_wt_cx1, (old_cl, old_cl))
-    os.utime(cl_wt_cx2, (old_cl, old_cl))
-    fake_codex_bin = os.path.join(fake_agents_dir, "codex")
-    os.symlink("/bin/sh", fake_codex_bin)
-    cx_t = time.time()
-    cx_log_dir = os.path.join(work, "codex", "sessions", "2026", "12", "06")
-    os.makedirs(cx_log_dir, exist_ok=True)
-    cx1_log = os.path.join(cx_log_dir, "rollout-cx1.jsonl")
-    cx2_log = os.path.join(cx_log_dir, "rollout-cx2.jsonl")
-    open(cx1_log, "w").write(json.dumps({"timestamp": stamp(cx_t), "type": "session_meta", "payload": {"cwd": cl_wt_cx1}}) + "\n")
-    open(cx2_log, "w").write(json.dumps({"timestamp": stamp(cx_t), "type": "session_meta", "payload": {"cwd": cl_wt_cx2}}) + "\n")
-    os.utime(cx1_log, (old_cl, old_cl))
-    cx2_srv = spawn([fake_codex_bin, "-c", "sleep 600; :", "codex", "app-server"], cl_wt_cx2)
-    time.sleep(0.2)
-    cl_watch["tasks"]["M11"] = {"worktree": cl_wt_m11, "harness": "other", "launched": stamp(t_now_cl - 5400),
-                                "merged": stamp(t_now_cl - 2400), "status": "merged"}
-    cl_watch["tasks"]["CX1"] = {"worktree": cl_wt_cx1, "harness": "codex", "session_log": cx1_log,
-                                "launched": stamp(cx_t), "merged": stamp(t_now_cl - 2400), "status": "merged"}
-    cl_watch["tasks"]["CX2"] = {"worktree": cl_wt_cx2, "harness": "codex", "session_log": cx2_log,
-                                "launched": stamp(cx_t), "status": "running"}
-    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
-    cl_out_own = cl_run_watch()
-    assert lines_for(cl_out_own, "cleanup", "M11"), f"idle agent + idle child must not suppress cleanup: {cl_out_own}"
-    assert lines_for(cl_out_own, "cleanup", "CX1"), f"same-wave sibling Codex server must not suppress CX1 cleanup: {cl_out_own}"
-    os.killpg(m11_agent.pid, signal.SIGKILL)
-    m11_agent.wait()
-    os.killpg(cx2_srv.pid, signal.SIGKILL)
-    cx2_srv.wait()
-    del cl_watch["tasks"]["CX2"]
+    # finished clears cleanup reminders
+    cl_watch["finished"] = stamp(time.time())
+    with open(os.path.join(cl_run, "watch.json"), "w") as f:
+        json.dump(cl_watch, f)
+    st_data = json.load(open(st_path))
+    st_data["cleanup_told"]["M5"] = time.time() - 7200
+    with open(st_path, "w") as f:
+        json.dump(st_data, f)
+    assert not lines_for(cl_run_watch(), "cleanup", "M5"), "finished run must not emit cleanup"
 
-    # Dropping an unacked queued cleanup on transient live work clears cleanup_told so it reminds immediately once idle again
-    cl_wt_m12 = os.path.join(work, "cl-wt-M12")
-    os.makedirs(cl_wt_m12)
-    os.utime(cl_wt_m12, (old_cl, old_cl))
-    cl_watch["tasks"]["M12"] = {"worktree": cl_wt_m12, "harness": "other", "launched": stamp(t_now_cl - 5400),
-                                "merged": stamp(t_now_cl - 2400), "status": "merged"}
-    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
-    assert lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M12")
-    m12_proc = spawn(["sleep", "600"], cl_wt_m12)
-    time.sleep(0.2)
-    assert not lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M12"), "live work drops queued cleanup"
-    os.killpg(m12_proc.pid, signal.SIGKILL)
-    m12_proc.wait()
-    assert lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M12"), "cleanup_told cleared on drop -> reminds immediately"
 
-    # [7]: non-commit git reflog activity (cherry-pick, rebase) tracks HEAD activity and suppresses cleanup without emitting commit lines
+def sc_cleanup_defer_and_m12():
+    """Cleanup deferred-ack replay, revalidation on cleaned/reopened, --ack-once, and M12 live-work drop."""
+    sub = os.path.join(work, "sc-cleanup-defer")
+    cl_run = os.path.join(sub, "run")
+    os.makedirs(os.path.join(cl_run, "usage"))
+    cl_env = base_env(sub)
+    t_now_cl = time.time()
+    old_cl = t_now_cl - 2400
+    cl_wt_m5 = os.path.join(sub, "cl-wt-M5")
+    cl_wt_m12 = os.path.join(sub, "cl-wt-M12")
+    for p in (cl_wt_m5, cl_wt_m12):
+        os.makedirs(p)
+        os.utime(p, (old_cl, old_cl))
+    cl_watch = {
+        "started": stamp(t_now_cl - 7200),
+        "tasks": {
+            "M5": {"worktree": cl_wt_m5, "harness": "other", "launched": stamp(t_now_cl - 5400),
+                   "merged": stamp(t_now_cl - 2400), "status": "merged"},
+        },
+    }
+    ack_file = os.path.join(sub, "cl-ack.json")
+    tracked = []
+
+    def cl_run_watch(extra_env=None):
+        run_e = dict(cl_env, **(extra_env or {}))
+        return [l for l in run_watch(cl_run, run_e, timeout=60) if l.strip()]
+
+    try:
+        with open(os.path.join(cl_run, "watch.json"), "w") as f:
+            json.dump(cl_watch, f)
+        cl_out5a = cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file})
+        assert lines_for(cl_out5a, "cleanup", "M5"), cl_out5a
+        cl_out5b = cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file})
+        assert lines_for(cl_out5b, "cleanup", "M5"), f"unacked cleanup must replay: {cl_out5b}"
+
+        cl_watch["tasks"]["M5"]["cleaned"] = stamp(time.time())
+        with open(os.path.join(cl_run, "watch.json"), "w") as f:
+            json.dump(cl_watch, f)
+        assert not lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "cleaned task must not replay stale cleanup"
+
+        del cl_watch["tasks"]["M5"]["cleaned"]
+        with open(os.path.join(cl_run, "watch.json"), "w") as f:
+            json.dump(cl_watch, f)
+        assert lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "fresh uncleaned M5 should queue"
+        cl_watch["tasks"]["M5"]["status"] = "running"
+        with open(os.path.join(cl_run, "watch.json"), "w") as f:
+            json.dump(cl_watch, f)
+        assert not lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "reopened task must not replay stale cleanup"
+
+        cl_watch["tasks"]["M5"]["status"] = "merged"
+        with open(os.path.join(cl_run, "watch.json"), "w") as f:
+            json.dump(cl_watch, f)
+        assert lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "re-merged M5 should queue"
+        ack_pairs = json.load(open(ack_file))
+        ack_ids = ",".join(p[0] for p in ack_pairs if p[1].startswith("cleanup M5"))
+        assert ack_ids
+        r_ack = subprocess.run([sys.executable, "-I", script, cl_run, "--ack-once", ack_ids],
+                               capture_output=True, text=True, env=cl_env, timeout=30)
+        assert r_ack.returncode == 0, r_ack.stderr
+        assert not lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "acked cleanup stays throttled"
+
+        # Dropping an unacked queued cleanup on transient live work clears cleanup_told so it reminds immediately once idle again
+        cl_watch["tasks"]["M12"] = {"worktree": cl_wt_m12, "harness": "other", "launched": stamp(t_now_cl - 5400),
+                                    "merged": stamp(t_now_cl - 2400), "status": "merged"}
+        with open(os.path.join(cl_run, "watch.json"), "w") as f:
+            json.dump(cl_watch, f)
+        assert lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M12")
+        m12_proc = spawn(["sleep", "600"], cl_wt_m12, tracked)
+        time.sleep(0.15)
+        assert not lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M12"), "live work drops queued cleanup"
+        os.killpg(m12_proc.pid, signal.SIGKILL)
+        m12_proc.wait()
+        assert lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M12"), "cleanup_told cleared on drop -> reminds immediately"
+    finally:
+        stop_procs(tracked)
+
+
+def sc_cleanup_live_and_own():
+    """Cleanup live-work suppression (M6/M7/M8) vs idle agent/child (M11) and sibling Codex app-server (CX1/CX2)."""
+    sub = os.path.join(work, "sc-cleanup-live")
+    cl_run = os.path.join(sub, "run")
+    elsewhere = os.path.join(sub, "elsewhere")
+    fake_agents_dir = os.path.join(sub, "fake-agents")
+    os.makedirs(os.path.join(cl_run, "usage"))
+    os.makedirs(elsewhere)
+    os.makedirs(fake_agents_dir)
+    cl_env = base_env(sub)
+    t_now_cl = time.time()
+    old_cl = t_now_cl - 2400
+    tracked = []
+    try:
+        wts = {}
+        for name in ("M6", "M7", "M8", "M11", "CX1", "CX2"):
+            p = os.path.join(sub, "cl-wt-" + name)
+            os.makedirs(p)
+            os.utime(p, (old_cl, old_cl))
+            wts[name] = p
+        with open(os.path.join(wts["M6"], "build.out"), "w") as f:
+            f.write("writing\n")
+        m7_proc = spawn(["sleep", "600"], wts["M7"], tracked)
+        m8_proc = spawn(["sh", "-c", "sleep 600; :", "sh", wts["M8"]], elsewhere, tracked)
+
+        fake_claude_bin = os.path.join(fake_agents_dir, "claude")
+        os.symlink("/bin/sh", fake_claude_bin)
+        m11_agent = spawn([fake_claude_bin, "-c", "sleep 600 & wait"], wts["M11"], tracked)
+
+        fake_codex_bin = os.path.join(fake_agents_dir, "codex")
+        os.symlink("/bin/sh", fake_codex_bin)
+        cx_t = time.time()
+        cx_log_dir = os.path.join(sub, "codex", "sessions", "2026", "12", "06")
+        os.makedirs(cx_log_dir, exist_ok=True)
+        cx1_log = os.path.join(cx_log_dir, "rollout-cx1.jsonl")
+        cx2_log = os.path.join(cx_log_dir, "rollout-cx2.jsonl")
+        with open(cx1_log, "w") as f:
+            f.write(json.dumps({"timestamp": stamp(cx_t), "type": "session_meta", "payload": {"cwd": wts["CX1"]}}) + "\n")
+        with open(cx2_log, "w") as f:
+            f.write(json.dumps({"timestamp": stamp(cx_t), "type": "session_meta", "payload": {"cwd": wts["CX2"]}}) + "\n")
+        os.utime(cx1_log, (old_cl, old_cl))
+        cx2_srv = spawn([fake_codex_bin, "-c", "sleep 600; :", "codex", "app-server"], wts["CX2"], tracked)
+        m11_deadline = time.monotonic() + 3.0
+        while time.monotonic() < m11_deadline:
+            if subprocess.run(["pgrep", "-P", str(m11_agent.pid)], capture_output=True, text=True).stdout.split():
+                break
+            time.sleep(0.05)
+
+        cl_watch = {
+            "started": stamp(t_now_cl - 7200),
+            "tasks": {
+                "M6": {"worktree": wts["M6"], "harness": "other", "launched": stamp(t_now_cl - 5400), "merged": stamp(t_now_cl - 2400), "status": "merged"},
+                "M7": {"worktree": wts["M7"], "harness": "other", "launched": stamp(t_now_cl - 5400), "merged": stamp(t_now_cl - 2400), "status": "merged"},
+                "M8": {"worktree": wts["M8"], "harness": "other", "launched": stamp(t_now_cl - 5400), "merged": stamp(t_now_cl - 2400), "status": "merged"},
+                "M11": {"worktree": wts["M11"], "harness": "other", "launched": stamp(t_now_cl - 5400), "merged": stamp(t_now_cl - 2400), "status": "merged"},
+                "CX1": {"worktree": wts["CX1"], "harness": "codex", "session_log": cx1_log, "launched": stamp(cx_t), "merged": stamp(t_now_cl - 2400), "status": "merged"},
+                "CX2": {"worktree": wts["CX2"], "harness": "codex", "session_log": cx2_log, "launched": stamp(cx_t), "status": "running"},
+            },
+        }
+        with open(os.path.join(cl_run, "watch.json"), "w") as f:
+            json.dump(cl_watch, f)
+        cl_out = [l for l in run_watch(cl_run, cl_env, timeout=60) if l.strip()]
+        assert not lines_for(cl_out, "cleanup", "M6"), f"recent write in M6 must suppress cleanup: {cl_out}"
+        assert not lines_for(cl_out, "cleanup", "M7"), f"live cwd process in M7 must suppress cleanup: {cl_out}"
+        assert not lines_for(cl_out, "cleanup", "M8"), f"live args-named process for M8 must suppress cleanup: {cl_out}"
+        assert lines_for(cl_out, "cleanup", "M11"), f"idle agent + idle child must not suppress cleanup: {cl_out}"
+        assert lines_for(cl_out, "cleanup", "CX1"), f"same-wave sibling Codex server must not suppress CX1 cleanup: {cl_out}"
+
+        for proc in (m7_proc, m8_proc, m11_agent, cx2_srv):
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        cl_out_after = [l for l in run_watch(cl_run, cl_env, timeout=60) if l.strip()]
+        assert lines_for(cl_out_after, "cleanup", "M7"), f"M7 must remind once process stops: {cl_out_after}"
+        assert lines_for(cl_out_after, "cleanup", "M8"), f"M8 must remind once process stops: {cl_out_after}"
+    finally:
+        stop_procs(tracked)
+
+
+def sc_cleanup_reflog_and_update():
+    """Cherry-pick/rebase reflog activity suppression (M9/M10) and --update-watch recursive merge/permissions/validation."""
+    sub = os.path.join(work, "sc-cleanup-reflog")
+    cl_run = os.path.join(sub, "run")
+    os.makedirs(os.path.join(cl_run, "usage"))
+    cl_env = base_env(sub)
+    repo = init_repo(os.path.join(sub, "repo"))
+    t_now_cl = time.time()
+    old_cl = t_now_cl - 2400
+
     def age_tree(root_dir, ts):
         for r, ds, fs in os.walk(root_dir):
             for nm in fs + ds:
                 os.utime(os.path.join(r, nm), (ts, ts))
         os.utime(root_dir, (ts, ts))
 
-    cl_wt_m9 = os.path.join(work, "cl-wt-M9")
-    subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", "task/cl-reflog-cp", cl_wt_m9, "main"], check=True)
-    cp_src_wt = os.path.join(work, "cl-wt-cp-src")
-    subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", "task/cl-reflog-src", cp_src_wt, "main"], check=True)
-    open(os.path.join(cp_src_wt, "cp.txt"), "w").write("picked\n")
-    subprocess.run(["git", "-C", cp_src_wt, "add", "cp.txt"], check=True)
-    subprocess.run(["git", "-C", cp_src_wt, "commit", "-q", "-m", "source commit"], check=True)
+    cl_wt_m9 = os.path.join(sub, "cl-wt-M9")
+    git("worktree", "add", "-q", "-b", "task/cl-reflog-cp", cl_wt_m9, "main", cwd=repo)
+    cp_src_wt = os.path.join(sub, "cl-wt-cp-src")
+    git("worktree", "add", "-q", "-b", "task/cl-reflog-src", cp_src_wt, "main", cwd=repo)
+    with open(os.path.join(cp_src_wt, "cp.txt"), "w") as f:
+        f.write("picked\n")
+    git("add", "cp.txt", cwd=cp_src_wt)
+    git("commit", "-q", "-m", "source commit", cwd=cp_src_wt)
     cp_sha = subprocess.run(["git", "-C", cp_src_wt, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-    subprocess.run(["git", "-C", cl_wt_m9, "cherry-pick", cp_sha], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    git("cherry-pick", cp_sha, cwd=cl_wt_m9)
     m9_gdir = open(os.path.join(cl_wt_m9, ".git")).read().split(":", 1)[1].strip()
     age_tree(cl_wt_m9, old_cl)
     age_tree(m9_gdir, old_cl)
 
-    cl_wt_m10 = os.path.join(work, "cl-wt-M10")
-    subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "-b", "task/cl-reflog-rb", cl_wt_m10, "main"], check=True)
-    subprocess.run(["git", "-C", cl_wt_m10, "rebase", "-q", "task/cl-reflog-src"], check=True)
+    cl_wt_m10 = os.path.join(sub, "cl-wt-M10")
+    git("worktree", "add", "-q", "-b", "task/cl-reflog-rb", cl_wt_m10, "main", cwd=repo)
+    git("rebase", "-q", "task/cl-reflog-src", cwd=cl_wt_m10)
     m10_gdir = open(os.path.join(cl_wt_m10, ".git")).read().split(":", 1)[1].strip()
     age_tree(cl_wt_m10, old_cl)
     age_tree(m10_gdir, old_cl)
 
-    cl_watch["tasks"]["M9"] = {"worktree": cl_wt_m9, "harness": "other", "launched": stamp(t_now_cl - 5400),
-                               "merged": stamp(t_now_cl - 2400), "status": "merged"}
-    cl_watch["tasks"]["M10"] = {"worktree": cl_wt_m10, "harness": "other", "launched": stamp(t_now_cl - 5400),
-                                "merged": stamp(t_now_cl - 2400), "status": "merged"}
-    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
-    cl_out_ref = cl_run_watch()
+    cl_watch = {
+        "started": stamp(t_now_cl - 7200),
+        "repo": repo,
+        "integration_branch": "main",
+        "tasks": {
+            "M9": {"worktree": cl_wt_m9, "harness": "other", "launched": stamp(t_now_cl - 5400),
+                   "merged": stamp(t_now_cl - 2400), "status": "merged"},
+            "M10": {"worktree": cl_wt_m10, "harness": "other", "launched": stamp(t_now_cl - 5400),
+                    "merged": stamp(t_now_cl - 2400), "status": "merged"},
+        },
+    }
+    with open(os.path.join(cl_run, "watch.json"), "w") as f:
+        json.dump(cl_watch, f)
+    cl_out_ref = [l for l in run_watch(cl_run, cl_env, timeout=60) if l.strip()]
     assert not lines_for(cl_out_ref, "cleanup", "M9"), f"recent cherry-pick reflog must suppress cleanup: {cl_out_ref}"
     assert not lines_for(cl_out_ref, "commit", "M9"), f"cherry-pick must not emit commit line: {cl_out_ref}"
     assert not lines_for(cl_out_ref, "cleanup", "M10"), f"recent rebase reflog must suppress cleanup: {cl_out_ref}"
     assert not lines_for(cl_out_ref, "commit", "M10"), f"rebase must not emit commit line: {cl_out_ref}"
 
-    # --update-watch: Split F5 (recursive null-stripping on absent/scalar/object parents), [F5] (permission preservation), [31] (unknown task rejection)
-    upd_run = os.path.join(work, "upd-watch-run")
+    # --update-watch: recursive null-stripping, permission preservation (via child umask), unknown task rejection
+    upd_run = os.path.join(sub, "upd-watch-run")
     os.makedirs(upd_run)
     upd_wpath = os.path.join(upd_run, "watch.json")
-    json.dump({"scalar_parent": "old", "obj_parent": {"drop": 1, "stay": 2},
-               "tasks": {"T1": {"worktree": "/wt/t1", "status": "merged"}}}, open(upd_wpath, "w"))
+    with open(upd_wpath, "w") as f:
+        json.dump({"scalar_parent": "old", "obj_parent": {"drop": 1, "stay": 2},
+                   "tasks": {"T1": {"worktree": "/wt/t1", "status": "merged"}}}, f)
     os.chmod(upd_wpath, 0o600)
-    prev_umask = os.umask(0o022)
-    try:
-        r_upd = subprocess.run(
-            [sys.executable, "-I", script, upd_run, "--update-watch",
-             json.dumps({
-                 "absent_parent": {"drop": None, "keep": 1, "deep": {"gone": None, "ok": 2}},
-                 "scalar_parent": {"drop": None, "keep": 3},
-                 "obj_parent": {"drop": None, "added": 4},
-                 "tasks": {"T1": {"cleaned": "2026-12-06T00:00:00Z"},
-                           "T1-prev": {"thread": "thr-old", "status": "stopped"},
-                           "T2": {"worktree": "/wt/t2", "status": "running", "session": None}},
-             })],
-            capture_output=True, text=True, env=cl_env, timeout=30,
-        )
-        assert r_upd.returncode == 0, r_upd.stderr
-        assert stat.S_IMODE(os.stat(upd_wpath).st_mode) == 0o600, oct(os.stat(upd_wpath).st_mode)
-        os.chmod(upd_wpath, 0o640)
-        r_upd2 = subprocess.run([sys.executable, "-I", script, upd_run, "--update-watch", '{"extra": 1}'],
-                                capture_output=True, text=True, env=cl_env, timeout=30)
-        assert r_upd2.returncode == 0, r_upd2.stderr
-        assert stat.S_IMODE(os.stat(upd_wpath).st_mode) == 0o640, oct(os.stat(upd_wpath).st_mode)
-    finally:
-        os.umask(prev_umask)
+    r_upd = subprocess.run(
+        [sys.executable, "-I", script, upd_run, "--update-watch",
+         json.dumps({
+             "absent_parent": {"drop": None, "keep": 1, "deep": {"gone": None, "ok": 2}},
+             "scalar_parent": {"drop": None, "keep": 3},
+             "obj_parent": {"drop": None, "added": 4},
+             "tasks": {"T1": {"cleaned": "2026-12-06T00:00:00Z"},
+                       "T1-prev": {"thread": "thr-old", "status": "stopped"},
+                       "T2": {"worktree": "/wt/t2", "status": "running", "session": None}},
+         })],
+        capture_output=True, text=True, env=cl_env, timeout=30, umask=0o022,
+    )
+    assert r_upd.returncode == 0, r_upd.stderr
+    assert stat.S_IMODE(os.stat(upd_wpath).st_mode) == 0o600, oct(os.stat(upd_wpath).st_mode)
+    os.chmod(upd_wpath, 0o640)
+    r_upd2 = subprocess.run([sys.executable, "-I", script, upd_run, "--update-watch", '{"extra": 1}'],
+                            capture_output=True, text=True, env=cl_env, timeout=30, umask=0o022)
+    assert r_upd2.returncode == 0, r_upd2.stderr
+    assert stat.S_IMODE(os.stat(upd_wpath).st_mode) == 0o640, oct(os.stat(upd_wpath).st_mode)
+
     upd_data = json.load(open(upd_wpath))
     assert upd_data["absent_parent"] == {"keep": 1, "deep": {"ok": 2}}, upd_data
     assert upd_data["scalar_parent"] == {"keep": 3}, upd_data
@@ -1338,7 +1729,6 @@ try:
     assert upd_data["tasks"]["T1"]["cleaned"] == "2026-12-06T00:00:00Z", upd_data
     assert upd_data["tasks"]["T1-prev"] == {"thread": "thr-old", "status": "stopped"}, upd_data
     assert upd_data["tasks"]["T2"] == {"worktree": "/wt/t2", "status": "running"}, upd_data
-    # Reject unknown task IDs lacking worktree/thread and malformed task payloads ([31])
     for bad_patch in (
         '{"tasks": {"TYPO": {"cleaned": "2026-12-06T00:00:00Z"}}}',
         '{"tasks": {"EMPTYWT": {"worktree": "  "}}}',
@@ -1350,31 +1740,55 @@ try:
         assert r_bad.returncode == 2, (bad_patch, r_bad.returncode, r_bad.stderr)
     assert "TYPO" not in json.load(open(upd_wpath))["tasks"]
 
-    # Transiently unreadable watch.json preserves cleanup_told instead of resetting hourly throttle
-    open(os.path.join(cl_run, "watch.json"), "w").write("{broken")
-    cl_run_watch()
-    st_after_bad = json.load(open(st_path))
-    assert "M5" in st_after_bad.get("cleanup_told", {}), st_after_bad
-    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
-    assert not lines_for(cl_run_watch(), "cleanup", "M5"), "throttle survives transient bad watch.json"
-    # finished clears cleanup reminders
-    cl_watch["finished"] = stamp(time.time())
-    json.dump(cl_watch, open(os.path.join(cl_run, "watch.json"), "w"))
-    st_data = json.load(open(st_path))
-    st_data["cleanup_told"]["M5"] = time.time() - 7200
-    json.dump(st_data, open(st_path, "w"))
-    assert not lines_for(cl_run_watch(), "cleanup", "M5"), "finished run must not emit cleanup"
 
-finally:
-    for p in started:
-        try:
-            os.killpg(p.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        try:
-            p.wait(timeout=5)
-        except Exception:
-            pass
-    shutil.rmtree(work, ignore_errors=True)
+def main():
+    def _on_sigterm(_signum, _frame):
+        raise SystemExit(128 + signal.SIGTERM)
 
-print("run-watch: ok")
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    scenarios = [
+        sc_core_hangs,
+        sc_next_run_a,
+        sc_next_run_b,
+        sc_next_run_c,
+        sc_cleanup_core,
+        sc_cleanup_defer_and_m12,
+        sc_antigravity_main,
+        sc_owner_settings_forget_ack,
+        sc_blind_and_other_computer,
+        sc_cleanup_live_and_own,
+        sc_cleanup_reflog_and_update,
+        sc_disk_resize,
+        sc_times_retry,
+        sc_antigravity_ro,
+        sc_watcher_and_finishing,
+        sc_no_watch_and_often,
+    ]
+    try:
+        # Run VM check alone first so its temporary qemu-system-aarch64 process never overlaps with other scenarios.
+        sc_vm_pmset()
+        max_workers = min(len(scenarios), max(4, min(8, os.cpu_count() or 4)))
+        errors = []
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = {pool.submit(fn): fn.__name__ for fn in scenarios}
+            for fut in as_completed(futures):
+                name = futures[fut]
+                try:
+                    fut.result()
+                except BaseException as exc:
+                    errors.append((name, exc))
+        if errors:
+            for name, exc in errors:
+                print(f"FAILED scenario {name}: {exc!r}", file=sys.stderr)
+            raise errors[0][1]
+    finally:
+        with started_lock:
+            leftover = list(all_started)
+        stop_procs(leftover)
+        shutil.rmtree(work, ignore_errors=True)
+
+    print("run-watch: ok")
+
+
+if __name__ == "__main__":
+    main()
