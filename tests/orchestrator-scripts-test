@@ -1,5 +1,6 @@
 #!/bin/sh
 # Checks the long-horizon-orchestrator's helper scripts: lease, run-charts with its run map and usage panel, usage-sampler, report-offer, prune-runs, run-watch (also over SSH), heartbeat (with T3's pending requests), watch-wait, run-costs, share-usage and detach. RUN_MAP_CHROME names the browser for the page checks.
+# Usage: orchestrator-scripts-test [--list] [--only <section>[,<section>...]]
 set -eu
 # Run as a run's tasks must, inside `lease run cpu`, the outer lease's job caps would reach the leases
 # under test, which keep caps already set: start without them.
@@ -8,9 +9,497 @@ unset MAKEFLAGS CARGO_BUILD_JOBS CMAKE_BUILD_PARALLEL_LEVEL LEASE_JOBS LEASE_REA
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
 scripts="$repo_root/skills/long-horizon-orchestrator/scripts"
-work=$(mktemp -d "${TMPDIR:-/tmp}/orchestrator-scripts-test.XXXXXX")
-background=""
-trap 'for pid in $background; do kill "$pid" 2>/dev/null || true; done; rm -rf "$work"' EXIT HUP INT TERM
+
+ALL_SECTIONS="lease run-charts provider-usage usage-sampler report-offer prune-runs python-version run-watch run-watch-ssh run-costs share-usage heartbeat watch-wait detach"
+# Execution order for full/multi-section runs: longest sections start first so parallel work overlaps cleanly.
+EXEC_ORDER="run-watch run-watch-ssh report-offer watch-wait lease prune-runs usage-sampler share-usage run-charts heartbeat provider-usage python-version run-costs detach"
+
+usage() {
+  echo "Usage: $0 [--list] [--only <section>[,<section>...]]" >&2
+}
+
+is_valid_section() {
+  for _ivs_s in $ALL_SECTIONS; do
+    if [ "$_ivs_s" = "$1" ]; then return 0; fi
+  done
+  return 1
+}
+
+list_only=0
+only_raw=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help)
+      echo "Usage: $0 [--list] [--only <section>[,<section>...]]"
+      exit 0
+      ;;
+    --list)
+      list_only=1
+      shift
+      ;;
+    --only)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "orchestrator-scripts-test: --only requires a section name" >&2
+        usage
+        exit 2
+      fi
+      only_raw="${only_raw:+$only_raw,}$2"
+      shift 2
+      ;;
+    --only=*)
+      _val=${1#--only=}
+      if [ -z "$_val" ]; then
+        echo "orchestrator-scripts-test: --only requires a section name" >&2
+        usage
+        exit 2
+      fi
+      only_raw="${only_raw:+$only_raw,}$_val"
+      shift
+      ;;
+    *)
+      echo "orchestrator-scripts-test: unknown option: $1" >&2
+      usage
+      exit 2
+      ;;
+  esac
+done
+
+if [ "$list_only" -eq 1 ]; then
+  if [ -n "$only_raw" ]; then
+    echo "orchestrator-scripts-test: --list cannot be combined with --only" >&2
+    exit 2
+  fi
+  for _s in $ALL_SECTIONS; do
+    printf '%s\n' "$_s"
+  done
+  exit 0
+fi
+
+selected_sections=""
+filtered_mode=0
+if [ -n "$only_raw" ]; then
+  filtered_mode=1
+  _rest="$only_raw"
+  while :; do
+    case "$_rest" in
+      *,*) _item=${_rest%%,*}; _rest=${_rest#*,}; _more=1 ;;
+      *) _item=$_rest; _rest=""; _more=0 ;;
+    esac
+    if [ -z "$_item" ]; then
+      echo "orchestrator-scripts-test: empty section name in --only" >&2
+      exit 2
+    fi
+    if ! is_valid_section "$_item"; then
+      echo "orchestrator-scripts-test: unknown section: $_item (use --list)" >&2
+      exit 2
+    fi
+    case " $selected_sections " in
+      *" $_item "*) ;;
+      *) selected_sections="${selected_sections:+$selected_sections }$_item" ;;
+    esac
+    if [ "$_more" -eq 0 ]; then break; fi
+  done
+else
+  selected_sections="$ALL_SECTIONS"
+fi
+
+root_work=$(mktemp -d "${TMPDIR:-/tmp}/orchestrator-scripts-test.XXXXXX")
+mkdir -p "$root_work/logs" "$root_work/rc"
+chrome_pid=""
+running_jobs=""
+CDP_BROWSER_WS=""
+
+stop_cdp_chrome() {
+  if [ -n "${chrome_pid:-}" ]; then
+    kill -TERM "$chrome_pid" 2>/dev/null || true
+    _scc_t=0
+    while kill -0 "$chrome_pid" 2>/dev/null && [ "$_scc_t" -lt 40 ]; do
+      _scc_t=$((_scc_t + 1))
+      sleep 0.05
+    done
+    if kill -0 "$chrome_pid" 2>/dev/null; then
+      kill -KILL "$chrome_pid" 2>/dev/null || true
+    fi
+    wait "$chrome_pid" 2>/dev/null || true
+    chrome_pid=""
+  fi
+}
+
+cleanup() {
+  trap - EXIT HUP INT TERM
+  for _cl_entry in $running_jobs; do
+    _cl_pid=${_cl_entry%%:*}
+    kill -TERM "$_cl_pid" 2>/dev/null || true
+  done
+  _cl_t=0
+  while [ "$_cl_t" -lt 40 ]; do
+    _cl_alive=0
+    for _cl_entry in $running_jobs; do
+      _cl_pid=${_cl_entry%%:*}
+      if kill -0 "$_cl_pid" 2>/dev/null; then _cl_alive=1; break; fi
+    done
+    if [ "$_cl_alive" -eq 0 ]; then break; fi
+    _cl_t=$((_cl_t + 1))
+    sleep 0.05
+  done
+  for _cl_entry in $running_jobs; do
+    _cl_pid=${_cl_entry%%:*}
+    if kill -0 "$_cl_pid" 2>/dev/null; then kill -KILL "$_cl_pid" 2>/dev/null || true; fi
+    wait "$_cl_pid" 2>/dev/null || true
+  done
+  stop_cdp_chrome
+  rm -rf "$root_work"
+}
+trap cleanup EXIT HUP INT TERM
+
+chrome=""
+for candidate in ${RUN_MAP_CHROME:+"$RUN_MAP_CHROME"} "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" google-chrome chromium; do
+  if command -v "$candidate" >/dev/null 2>&1; then chrome="$candidate"; break; fi
+done
+has_cdp_node=0
+if [ -n "$chrome" ] && command -v node >/dev/null 2>&1 && node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' 2>/dev/null; then
+  has_cdp_node=1
+fi
+
+write_cdp_helper() {
+  cat > "$root_work/cdp-dump.cjs" <<'CDP_EOF'
+const fs = require("node:fs");
+
+const [mode, wsUrl, ...rest] = process.argv.slice(2);
+if (!mode || !wsUrl) {
+  console.error("usage: cdp-dump.cjs <dump|keys> <wsUrl> ...");
+  process.exit(2);
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+class CDP {
+  constructor(url) {
+    this.url = url;
+    this.nextId = 0;
+    this.pending = new Map();
+    this.listeners = new Map();
+    this.ws = null;
+  }
+  async connect() {
+    this.ws = new WebSocket(this.url);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("CDP connect timeout")), 10000);
+      this.ws.onopen = () => { clearTimeout(timer); resolve(); };
+      this.ws.onerror = err => { clearTimeout(timer); reject(new Error(`CDP ws error: ${err.message || err}`)); };
+    });
+    this.ws.onmessage = ev => {
+      const msg = JSON.parse(typeof ev.data === "string" ? ev.data : ev.data.toString("utf8"));
+      if (msg.id && this.pending.has(msg.id)) {
+        const entry = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.error) entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+        else entry.resolve(msg.result || {});
+      } else if (msg.method) {
+        const key = `${msg.sessionId || ""}:${msg.method}`;
+        const set = this.listeners.get(key);
+        if (set) {
+          for (const fn of [...set]) fn(msg.params || {});
+        }
+      }
+    };
+    this.ws.onclose = () => {
+      for (const [, entry] of this.pending) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error("CDP socket closed"));
+      }
+      this.pending.clear();
+    };
+  }
+  send(method, params = {}, sessionId = undefined, timeoutMs = 20000) {
+    return new Promise((resolve, reject) => {
+      if (!this.ws || this.ws.readyState !== 1) return reject(new Error("CDP socket not open"));
+      const id = ++this.nextId;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP timeout on ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
+      this.ws.send(JSON.stringify(payload));
+    });
+  }
+  waitEvent(method, sessionId, timeoutMs = 15000) {
+    const key = `${sessionId || ""}:${method}`;
+    let set = this.listeners.get(key);
+    if (!set) { set = new Set(); this.listeners.set(key, set); }
+    let timer = null;
+    let onEvent = null;
+    const cancel = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (onEvent) { set.delete(onEvent); onEvent = null; }
+    };
+    const promise = new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        cancel();
+        reject(new Error(`CDP event timeout: ${method}`));
+      }, timeoutMs);
+      onEvent = params => {
+        cancel();
+        resolve(params);
+      };
+      set.add(onEvent);
+    });
+    return { promise, cancel };
+  }
+  close() {
+    for (const [, entry] of this.pending) {
+      clearTimeout(entry.timer);
+    }
+    this.pending.clear();
+    this.listeners.clear();
+    if (this.ws) { try { this.ws.close(); } catch {} }
+  }
+}
+
+async function openTab(cdp, url, activate = false) {
+  const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
+  try {
+    const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1300, height: 1700, deviceScaleFactor: 1, mobile: false,
+    }, sessionId);
+    if (activate) {
+      await cdp.send("Target.activateTarget", { targetId });
+    }
+    await cdp.send("Page.enable", {}, sessionId);
+    const loaded = cdp.waitEvent("Page.loadEventFired", sessionId, 15000);
+    loaded.promise.catch(() => {});
+    try {
+      const nav = await cdp.send("Page.navigate", { url }, sessionId);
+      if (nav.errorText) throw new Error(`Page.navigate failed (${url}): ${nav.errorText}`);
+      await loaded.promise.catch(() => {});
+    } finally {
+      loaded.cancel();
+    }
+    return { targetId, sessionId };
+  } catch (err) {
+    await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+    throw err;
+  }
+}
+
+async function evalValue(cdp, sessionId, expression, awaitPromise = false) {
+  const r = await cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise }, sessionId, 20000);
+  if (r.exceptionDetails) {
+    throw new Error(`Runtime exception: ${JSON.stringify(r.exceptionDetails)}`);
+  }
+  return r.result ? r.result.value : undefined;
+}
+
+async function dumpOnce(cdp, url) {
+  const { targetId, sessionId } = await openTab(cdp, url, false);
+  let lastErr = "";
+  try {
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      try {
+        const res = await evalValue(cdp, sessionId, `(async () => {
+          if (location.href === "about:blank" || document.readyState !== "complete") return null;
+          const end = Date.now() + 3000;
+          while (Date.now() < end && !window.runMap && !document.querySelector(".rm-error")) {
+            await new Promise(r => setTimeout(r, 15));
+          }
+          if (document.fonts && document.fonts.ready) {
+            await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 300))]);
+          }
+          await Promise.race([
+            new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))),
+            new Promise(r => setTimeout(r, 60)),
+          ]);
+          return document.documentElement.outerHTML;
+        })()`, true);
+        if (typeof res === "string" && res.length > 0) return res;
+      } catch (err) {
+        // Execution context may reset transiently while leaving about:blank.
+        lastErr = String(err && err.message || err);
+      }
+      await sleep(20);
+    }
+    throw new Error(`Empty DOM dump for ${url}${lastErr ? ` (${lastErr})` : ""}`);
+  } finally {
+    await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+  }
+}
+
+async function dumpOne(cdp, url, outPath) {
+  let html = "";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    html = await dumpOnce(cdp, url);
+    if (html.includes('aria-label="Timeline"') || html.includes('class="rm-error"')) break;
+  }
+  fs.writeFileSync(outPath, "<!DOCTYPE html>\n" + html + "\n", "utf8");
+}
+
+async function runDump(cdp, args) {
+  if (args.length < 2 || args.length % 2 !== 0) {
+    throw new Error("dump requires <url> <outPath> pairs");
+  }
+  const pairs = [];
+  for (let i = 0; i < args.length; i += 2) pairs.push([args[i], args[i + 1]]);
+  const concurrency = Math.min(4, pairs.length);
+  let idx = 0;
+  async function worker() {
+    while (idx < pairs.length) {
+      const [url, outPath] = pairs[idx++];
+      await dumpOne(cdp, url, outPath);
+    }
+  }
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+}
+
+async function runKeys(cdp, url) {
+  const { targetId, sessionId } = await openTab(cdp, url, true);
+  try {
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const ready = await evalValue(
+        cdp, sessionId,
+        `location.href !== "about:blank" && !!window.runMap && !!document.querySelector('input[name="rm-us-computer"]')`
+      ).catch(() => false);
+      if (ready) break;
+      await sleep(20);
+    }
+    const state = () => evalValue(cdp, sessionId, `(() => {
+      const c = document.querySelector('input[name="rm-us-computer"]:checked'), a = document.activeElement;
+      return {
+        checked: c && c.value,
+        focused: a && a.name === "rm-us-computer" ? a.value : null,
+        panels: document.querySelectorAll("section.us").length,
+        bands: [...document.querySelectorAll("section.us .us-sec")].map(e => e.textContent).filter(t => t !== "Subscriptions")
+      };
+    })()`);
+    const press = async prevChecked => {
+      await cdp.send("Page.bringToFront", {}, sessionId);
+      for (const type of ["rawKeyDown", "keyUp"]) {
+        await cdp.send("Input.dispatchKeyEvent", {
+          type, key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39, nativeVirtualKeyCode: 39,
+        }, sessionId);
+      }
+      const end = Date.now() + 3000;
+      while (Date.now() < end) {
+        const cur = await state();
+        if (cur.checked !== prevChecked) return cur;
+        await sleep(20);
+      }
+      return await state();
+    };
+    const s0 = await state();
+    await cdp.send("Page.bringToFront", {}, sessionId);
+    await evalValue(cdp, sessionId, `document.querySelector('input[name="rm-us-computer"]:checked').focus()`);
+    const s1 = await press(s0.checked);
+    const s2 = await press(s1.checked);
+    console.log(JSON.stringify([s0, s1, s2]));
+  } finally {
+    await cdp.send("Target.closeTarget", { targetId }).catch(() => {});
+  }
+}
+
+(async () => {
+  const cdp = new CDP(wsUrl);
+  await cdp.connect();
+  try {
+    if (mode === "dump") await runDump(cdp, rest);
+    else if (mode === "keys") await runKeys(cdp, rest[0]);
+    else throw new Error(`unknown mode: ${mode}`);
+  } finally {
+    cdp.close();
+  }
+})().catch(err => {
+  console.error(String(err && err.stack || err));
+  process.exit(1);
+});
+CDP_EOF
+}
+
+start_cdp_chrome() {
+  [ "$has_cdp_node" -eq 1 ] || return 0
+  write_cdp_helper
+  _cdp_dir="$root_work/chrome-cdp"
+  mkdir -p "$_cdp_dir"
+  "$chrome" --headless=new --disable-gpu --no-first-run --no-default-browser-check \
+    --user-data-dir="$_cdp_dir" --remote-debugging-port=0 --window-size=1300,1700 \
+    about:blank >/dev/null 2>"$root_work/chrome-cdp.err" &
+  chrome_pid=$!
+  _cdp_ws=$(node - "$_cdp_dir/DevToolsActivePort" <<'NODE_EOF' 2>/dev/null || true
+const fs = require("node:fs");
+const portFile = process.argv[2];
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+(async () => {
+  for (let i = 0; i < 150; i++) {
+    try {
+      const lines = fs.readFileSync(portFile, "utf8").trim().split(/\r?\n/);
+      const port = lines[0] && lines[0].trim();
+      if (port) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${port}/json/version`);
+          const info = await res.json();
+          if (info && info.webSocketDebuggerUrl) {
+            process.stdout.write(info.webSocketDebuggerUrl);
+            return;
+          }
+        } catch {}
+        if (lines[1] && lines[1].trim()) {
+          process.stdout.write(`ws://127.0.0.1:${port}${lines[1].trim()}`);
+          return;
+        }
+      }
+    } catch {}
+    await sleep(50);
+  }
+  process.exit(1);
+})();
+NODE_EOF
+)
+  if [ -n "$_cdp_ws" ]; then
+    CDP_BROWSER_WS="$_cdp_ws"
+    export CDP_BROWSER_WS
+  else
+    stop_cdp_chrome
+  fi
+}
+
+# Dumps a page's DOM into $work/dom.html (or $2); reuses the shared persistent headless Chrome over CDP
+# when available, with a clean fallback to --dump-dom when Chrome exists without Node WebSocket.
+dump_dom() {
+  _dd_url=$1
+  _dd_out=${2:-"$work/dom.html"}
+  _dd_err="$work/dom.err"
+  for _dd_attempt in 1 2; do
+    rm -f "$_dd_out"
+    if [ -n "${CDP_BROWSER_WS:-}" ]; then
+      node "$root_work/cdp-dump.cjs" dump "$CDP_BROWSER_WS" "$_dd_url" "$_dd_out" 2>"$_dd_err" || true
+    else
+      "$chrome" --headless=new --disable-gpu --user-data-dir="$work/chrome" --window-size=1300,1700 --virtual-time-budget=3000 \
+        --dump-dom "$_dd_url" > "$_dd_out" 2>"$_dd_err" || true
+    fi
+    if [ -s "$_dd_out" ] && grep -q 'aria-label="Timeline"' "$_dd_out"; then return 0; fi
+  done
+  cat "$_dd_err" >&2 || true
+  return 1
+}
+
+# Dumps several <url> <outPath> pairs in one CDP batch (or falls back to serial --dump-dom).
+dump_dom_batch() {
+  if [ -n "${CDP_BROWSER_WS:-}" ]; then
+    node "$root_work/cdp-dump.cjs" dump "$CDP_BROWSER_WS" "$@"
+  else
+    while [ "$#" -ge 2 ]; do
+      _ddb_url=$1
+      _ddb_out=$2
+      shift 2
+      rm -f "$_ddb_out"
+      "$chrome" --headless=new --disable-gpu --user-data-dir="$work/chrome" --window-size=1300,1700 --virtual-time-budget=3000 \
+        --dump-dom "$_ddb_url" > "$_ddb_out" 2>/dev/null || true
+    done
+  fi
+}
 
 # Waits until "lease status" in the run folder $1 shows the text $2.
 wait_for_status() {
@@ -22,6 +511,276 @@ wait_for_status() {
   done
 }
 
+# Runs a sub-block in an isolated $work subdir in the background; caller waits via wait_subjobs.
+start_subjob() {
+  _ssj_label=$1
+  _ssj_fn=$2
+  _ssj_dir="$work/sub-$_ssj_label"
+  _ssj_log="$work/sub-$_ssj_label.log"
+  mkdir -p "$_ssj_dir"
+  (
+    set +e
+    (
+      set -eu
+      work="$_ssj_dir"
+      background=""
+      trap 'for pid in $background; do kill "$pid" 2>/dev/null || true; done' EXIT HUP INT TERM
+      "$_ssj_fn"
+    ) > "$_ssj_log" 2>&1 &
+    _ssj_inner=$!
+    trap 'kill "$_ssj_inner" 2>/dev/null || true; wait "$_ssj_inner" 2>/dev/null || true; exit 143' HUP INT TERM
+    wait "$_ssj_inner"
+    exit $?
+  ) &
+  _ssj_pid=$!
+  background="$background $_ssj_pid"
+  subjobs="${subjobs:+$subjobs }$_ssj_pid:$_ssj_label"
+}
+
+wait_subjobs() {
+  _wsj_fail=0
+  for _wsj_entry in $subjobs; do
+    _wsj_pid=${_wsj_entry%%:*}
+    _wsj_label=${_wsj_entry#*:}
+    _wsj_log="$work/sub-$_wsj_label.log"
+    _wsj_rc=0
+    wait "$_wsj_pid" || _wsj_rc=$?
+    if [ "$_wsj_rc" -ne 0 ]; then
+      echo "=== FAILED subjob: $_wsj_label (exit $_wsj_rc) ===" >&2
+      cat "$_wsj_log" >&2 || true
+      _wsj_fail=1
+    fi
+  done
+  subjobs=""
+  return "$_wsj_fail"
+}
+
+setup_hb_stubs() {
+  printf '#!/bin/sh\n' > "$work/hb-ps"   # no processes: a test elsewhere on the machine can't show up as a dialog
+  chmod +x "$work/hb-ps"
+  export HEARTBEAT_PS="$work/hb-ps"
+  # Never the real provider-usage: it would read the owner's own accounts, and its answer would differ
+  # between computers. A check that needs a reading names its own stand-in.
+  printf '#!/bin/sh\necho "a heartbeat check read live usage without a stand-in" >&2\nexit 1\n' > "$work/hb-usage-unset"
+  chmod +x "$work/hb-usage-unset"
+  export HEARTBEAT_PROVIDER_USAGE="$work/hb-usage-unset"
+  printf '#!/bin/sh\n' > "$work/hb-watch-quiet"
+  printf '#!/bin/sh\necho "commit A 2026-11-11T01:50:00+02:00 abc fix"\n' > "$work/hb-watch-commit"
+  printf '#!/bin/sh\ncat "%s"\n' "$work/hb-stale-live.json" > "$work/hb-stale-live"
+  chmod +x "$work/hb-watch-quiet" "$work/hb-watch-commit" "$work/hb-stale-live"
+}
+
+setup_ww_hb() {
+  cat > "$work/ww-hb" <<EOF
+#!/bin/sh
+echo "\$*" >> "$work/ww-calls"
+n=\$(wc -l < "$work/ww-calls" | tr -d ' ')
+case "\$(cat "$work/ww-mode")" in
+  idle) echo "heartbeat 01:00: nothing to act on. running A. main abc1 fix: say act on the lines below.";;
+  quiet) echo "heartbeat 01:00: act on the lines below. running A."; echo "quiet A: nothing changed for \$((20 + n)) min";;
+  remind) echo "heartbeat 01:00: act on the lines below. running A. blind, read their threads: A."; echo "vm 123 qemu-system-aarc: still running, 2.0 GB";;
+  act) if [ "\$n" -ge 2 ]; then echo "heartbeat 01:00: act on the lines below. running A."; echo "report A 2026-11-26T01:00:00+02:00 status=merged"; else echo "heartbeat 01:00: nothing to act on. running A."; fi;;
+  commit_then_act)
+    if [ "\$n" -eq 1 ]; then
+      echo "heartbeat 01:00: act on the lines below. running A. commit A."
+      echo "commit A 2026-11-26T01:00:00+02:00 aaa first"
+    elif [ "\$n" -eq 2 ]; then
+      echo "heartbeat 01:05: act on the lines below. running A. commit A."
+      echo "commit A 2026-11-26T01:05:00+02:00 bbb second"
+    else
+      echo "heartbeat 01:10: act on the lines below. running A. merged A."
+      echo "merged A 2026-11-26T01:10:00+02:00 bbb into main"
+    fi;;
+  commit_only)
+    echo "heartbeat 01:00: act on the lines below. running A. commit A."
+    echo "commit A 2026-11-26T01:00:00+02:00 ccc carried-across-max";;
+  fail) echo "broken" >&2; exit 3;;
+  line) echo "heartbeat 01:00: act on the lines below. running A."; cat "$work/ww-line";;
+  slow) sh -c "sleep 2; touch '$work/ww-orphan'" & wait;;
+esac
+EOF
+  chmod +x "$work/ww-hb"
+}
+
+lease_sub_expiry() {
+run5="$work/run5"
+mkdir -p "$run5/bin"
+cp "$scripts/lease" "$run5/bin/lease"
+printf '%s\n' '{"printer": {"slots": 1, "max_minutes": 5}, "gpu": {"slots": 2, "max_minutes": 30}}' > "$run5/leases.json"
+lease5="$run5/bin/lease"
+"$lease5" run printer --owner C --minutes 0.1 -- sh -c 'trap "" TERM; sleep 60 & echo $! > "$1"; wait' sh "$run5/grand.pid" >/dev/null 2>&1 &
+runner=$!
+background="$background $runner"
+wait_for_status "$run5" '"owner": "C"'
+tries=0
+until test -s "$run5/grand.pid"; do tries=$((tries + 1)); test "$tries" -lt 100; sleep 0.1; done
+grand=$(cat "$run5/grand.pid")
+background="$background $grand"
+"$lease5" acquire printer --owner B --wait-minutes 3 >/dev/null &   # in line for the printer
+waiter=$!
+background="$background $waiter"
+# the lease ends, the command ignores SIGTERM and is killed after a grace: until it is gone, the
+# lease stays C's (so the waiter can't start on the printer beside it)
+tries=0
+while "$lease5" status | grep -q '"owner": "C"'; do tries=$((tries + 1)); test "$tries" -lt 600; sleep 0.1; done
+if kill -0 "$grand" 2>/dev/null; then exit 1; fi         # the lease was let go only once it had gone
+status=0
+wait "$runner" || status=$?
+test "$status" -eq 124
+wait "$waiter"                                           # then the waiter got the printer
+"$lease5" status | grep -q '"owner": "B"'
+if kill -0 "$grand" 2>/dev/null; then exit 1; fi
+"$lease5" release printer --owner B >/dev/null
+}
+
+lease_sub_killed() {
+run5="$work/run5"
+mkdir -p "$run5/bin"
+cp "$scripts/lease" "$run5/bin/lease"
+printf '%s\n' '{"printer": {"slots": 1, "max_minutes": 5}, "gpu": {"slots": 2, "max_minutes": 30}}' > "$run5/leases.json"
+lease5="$run5/bin/lease"
+python3 -I - "$lease5" "$run5" "$run5/killed.pid" <<'EOF'
+import os, signal, subprocess, sys, time
+lease, run, pidfile = sys.argv[1:]
+script = 'trap "" TERM; echo $$ > "$1"; while :; do sleep 1; done'
+runner = subprocess.Popen([lease, "run", "printer", "--owner", "K", "--run", run, "--", "sh", "-c", script, "sh", pidfile],
+                          start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+deadline = time.time() + 60
+while time.time() < deadline and not (os.path.exists(pidfile) and os.path.getsize(pidfile)):
+    time.sleep(0.1)
+child = int(open(pidfile).read())
+os.killpg(runner.pid, signal.SIGKILL)   # a harness killing lease and its group, as on a tool timeout
+runner.wait()
+deadline = time.time() + 90
+try:
+    while time.time() < deadline:
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.2)
+    else:
+        raise AssertionError("the command outlived lease")
+finally:
+    try:
+        os.killpg(child, signal.SIGKILL)
+    except OSError:
+        pass
+EOF
+"$lease5" release printer --owner K >/dev/null
+}
+
+lease_sub_hooked() {
+run5="$work/run5"
+mkdir -p "$run5/bin"
+cp "$scripts/lease" "$run5/bin/lease"
+printf '%s\n' '{"printer": {"slots": 1, "max_minutes": 5}, "gpu": {"slots": 2, "max_minutes": 30}}' > "$run5/leases.json"
+lease5="$run5/bin/lease"
+# lease, killed: SIGKILL the moment the command's process exists (a hook between its start and anything
+# else lease does): the watcher already knows the group, from the command's own child, and ends it; and
+# SIGKILL shortly before the lease's end: the watcher's grace doesn't outlast the lease, so a waiter
+# never starts on the resource beside a command that ignores SIGTERM.
+python3 -I - "$lease5" "$run5" "$run5/hooked.pid" "$run5/late.pid" <<'EOF'
+import os, signal, subprocess, sys, time
+lease, run, hooked, late = sys.argv[1:]
+def pid_of(path, seconds=60):
+    deadline = time.time() + seconds
+    while time.time() < deadline and not (os.path.exists(path) and os.path.getsize(path)):
+        time.sleep(0.1)
+    return int(open(path).read())
+def gone(pid, seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.1)
+    return False
+stubborn = 'trap "" TERM; echo $$ > "$1"; while :; do sleep 1; done'
+hook = r'''
+import os, runpy, signal, subprocess, sys
+ns = runpy.run_path(sys.argv[1], run_name="lease")
+real = subprocess.Popen
+def popen(args, *more, **keywords):
+    process = real(args, *more, **keywords)
+    if args[0] == "sh":
+        os.kill(os.getpid(), signal.SIGKILL)   # lease dies as the command's process comes to exist
+    return process
+subprocess.Popen = popen
+ns["main"](["run", "printer", "--owner", "H", "--run", sys.argv[2], "--", "sh", "-c", sys.argv[4], "sh", sys.argv[3]])
+'''
+runner = subprocess.Popen([sys.executable, "-I", "-c", hook, lease, run, hooked, stubborn], start_new_session=True,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+runner.wait()
+assert runner.returncode == -signal.SIGKILL, runner.returncode
+child = pid_of(hooked)
+try:
+    assert gone(child, 60), "the command outlived a lease killed as it started"
+finally:
+    try:
+        os.killpg(child, signal.SIGKILL)
+    except OSError:
+        pass
+subprocess.run([lease, "release", "printer", "--owner", "H", "--run", run], check=True, capture_output=True)
+EOF
+}
+
+lease_sub_late() {
+run5="$work/run5"
+mkdir -p "$run5/bin"
+cp "$scripts/lease" "$run5/bin/lease"
+printf '%s\n' '{"printer": {"slots": 1, "max_minutes": 5}, "gpu": {"slots": 2, "max_minutes": 30}}' > "$run5/leases.json"
+lease5="$run5/bin/lease"
+python3 -I - "$lease5" "$run5" "$run5/hooked.pid" "$run5/late.pid" <<'EOF'
+import os, signal, subprocess, sys, time
+lease, run, hooked, late = sys.argv[1:]
+def pid_of(path, seconds=60):
+    deadline = time.time() + seconds
+    while time.time() < deadline and not (os.path.exists(path) and os.path.getsize(path)):
+        time.sleep(0.1)
+    return int(open(path).read())
+def gone(pid, seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.1)
+    return False
+stubborn = 'trap "" TERM; echo $$ > "$1"; while :; do sleep 1; done'
+runner = subprocess.Popen([lease, "run", "printer", "--owner", "L", "--run", run, "--minutes", "0.2", "--", "sh", "-c", stubborn,
+                           "sh", late], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+child = pid_of(late)
+started = time.time()
+waiter = subprocess.Popen([lease, "acquire", "printer", "--owner", "B", "--run", run, "--wait-minutes", "3"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+time.sleep(max(0, started + 9 - time.time()))          # the lease ends 12 s after it was taken
+os.killpg(runner.pid, signal.SIGKILL)
+runner.wait()
+try:
+    assert waiter.wait(timeout=120) == 0
+    try:
+        os.kill(child, 0)
+        raise AssertionError("a waiter took the slot beside the command")
+    except ProcessLookupError:
+        pass
+finally:
+    try:
+        os.killpg(child, signal.SIGKILL)
+    except OSError:
+        pass
+subprocess.run([lease, "release", "printer", "--owner", "B", "--run", run], check=True, capture_output=True)
+EOF
+}
+
+section_lease() {
+subjobs=""
+start_subjob lease_expiry lease_sub_expiry
+start_subjob lease_killed lease_sub_killed
+start_subjob lease_hooked lease_sub_hooked
+start_subjob lease_late lease_sub_late
 # lease: turns, a timed-out wait, release, run, an unknown resource, and a turn's end.
 run="$work/run"
 mkdir -p "$run/bin"
@@ -111,6 +870,7 @@ test "$status" -eq 143
 if kill -0 "$(cat "$run3/child.pid")" 2>/dev/null; then exit 1; fi
 if "$lease3" status | grep -q '"owner": "C"'; then exit 1; fi
 
+
 # lease: "run" stops the command's whole process group, a grandchild that ignores SIGTERM too, and
 # releases the lease only once it is gone; a stop while waiting, or right after the lease is taken,
 # releases it; --all on a renewal takes the other slots (or waits for them); nonsense numbers are
@@ -120,30 +880,6 @@ mkdir -p "$run5/bin"
 cp "$scripts/lease" "$run5/bin/lease"
 printf '%s\n' '{"printer": {"slots": 1, "max_minutes": 5}, "gpu": {"slots": 2, "max_minutes": 30}}' > "$run5/leases.json"
 lease5="$run5/bin/lease"
-"$lease5" run printer --owner C --minutes 0.1 -- sh -c 'trap "" TERM; sleep 60 & echo $! > "$1"; wait' sh "$run5/grand.pid" >/dev/null 2>&1 &
-runner=$!
-background="$background $runner"
-wait_for_status "$run5" '"owner": "C"'
-tries=0
-until test -s "$run5/grand.pid"; do tries=$((tries + 1)); test "$tries" -lt 100; sleep 0.1; done
-grand=$(cat "$run5/grand.pid")
-background="$background $grand"
-"$lease5" acquire printer --owner B --wait-minutes 3 >/dev/null &   # in line for the printer
-waiter=$!
-background="$background $waiter"
-# the lease ends, the command ignores SIGTERM and is killed after a grace: until it is gone, the
-# lease stays C's (so the waiter can't start on the printer beside it)
-tries=0
-while "$lease5" status | grep -q '"owner": "C"'; do tries=$((tries + 1)); test "$tries" -lt 600; sleep 0.1; done
-if kill -0 "$grand" 2>/dev/null; then exit 1; fi         # the lease was let go only once it had gone
-status=0
-wait "$runner" || status=$?
-test "$status" -eq 124
-wait "$waiter"                                           # then the waiter got the printer
-"$lease5" status | grep -q '"owner": "B"'
-if kill -0 "$grand" 2>/dev/null; then exit 1; fi
-"$lease5" release printer --owner B >/dev/null
-
 "$lease5" acquire printer --owner A >/dev/null           # a stop while waiting for the turn
 "$lease5" run printer --owner W --wait-minutes 1 -- true >/dev/null 2>&1 &
 waiter=$!
@@ -225,108 +961,6 @@ except ProcessLookupError:
     pass
 state = json.load(open(os.path.join(run, "locks", "state.json")))
 assert state["leases"]["printer"] == [], state
-EOF
-
-python3 -I - "$lease5" "$run5" "$run5/killed.pid" <<'EOF'
-import os, signal, subprocess, sys, time
-lease, run, pidfile = sys.argv[1:]
-script = 'trap "" TERM; echo $$ > "$1"; while :; do sleep 1; done'
-runner = subprocess.Popen([lease, "run", "printer", "--owner", "K", "--run", run, "--", "sh", "-c", script, "sh", pidfile],
-                          start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-deadline = time.time() + 60
-while time.time() < deadline and not (os.path.exists(pidfile) and os.path.getsize(pidfile)):
-    time.sleep(0.1)
-child = int(open(pidfile).read())
-os.killpg(runner.pid, signal.SIGKILL)   # a harness killing lease and its group, as on a tool timeout
-runner.wait()
-deadline = time.time() + 90
-try:
-    while time.time() < deadline:
-        try:
-            os.kill(child, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.2)
-    else:
-        raise AssertionError("the command outlived lease")
-finally:
-    try:
-        os.killpg(child, signal.SIGKILL)
-    except OSError:
-        pass
-EOF
-"$lease5" release printer --owner K >/dev/null
-
-# lease, killed: SIGKILL the moment the command's process exists (a hook between its start and anything
-# else lease does): the watcher already knows the group, from the command's own child, and ends it; and
-# SIGKILL shortly before the lease's end: the watcher's grace doesn't outlast the lease, so a waiter
-# never starts on the resource beside a command that ignores SIGTERM.
-python3 -I - "$lease5" "$run5" "$run5/hooked.pid" "$run5/late.pid" <<'EOF'
-import os, signal, subprocess, sys, time
-lease, run, hooked, late = sys.argv[1:]
-def pid_of(path, seconds=60):
-    deadline = time.time() + seconds
-    while time.time() < deadline and not (os.path.exists(path) and os.path.getsize(path)):
-        time.sleep(0.1)
-    return int(open(path).read())
-def gone(pid, seconds):
-    deadline = time.time() + seconds
-    while time.time() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return True
-        time.sleep(0.1)
-    return False
-stubborn = 'trap "" TERM; echo $$ > "$1"; while :; do sleep 1; done'
-hook = r'''
-import os, runpy, signal, subprocess, sys
-ns = runpy.run_path(sys.argv[1], run_name="lease")
-real = subprocess.Popen
-def popen(args, *more, **keywords):
-    process = real(args, *more, **keywords)
-    if args[0] == "sh":
-        os.kill(os.getpid(), signal.SIGKILL)   # lease dies as the command's process comes to exist
-    return process
-subprocess.Popen = popen
-ns["main"](["run", "printer", "--owner", "H", "--run", sys.argv[2], "--", "sh", "-c", sys.argv[4], "sh", sys.argv[3]])
-'''
-runner = subprocess.Popen([sys.executable, "-I", "-c", hook, lease, run, hooked, stubborn], start_new_session=True,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-runner.wait()
-assert runner.returncode == -signal.SIGKILL, runner.returncode
-child = pid_of(hooked)
-try:
-    assert gone(child, 60), "the command outlived a lease killed as it started"
-finally:
-    try:
-        os.killpg(child, signal.SIGKILL)
-    except OSError:
-        pass
-subprocess.run([lease, "release", "printer", "--owner", "H", "--run", run], check=True, capture_output=True)
-
-runner = subprocess.Popen([lease, "run", "printer", "--owner", "L", "--run", run, "--minutes", "0.2", "--", "sh", "-c", stubborn,
-                           "sh", late], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-child = pid_of(late)
-started = time.time()
-waiter = subprocess.Popen([lease, "acquire", "printer", "--owner", "B", "--run", run, "--wait-minutes", "3"],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-time.sleep(max(0, started + 9 - time.time()))          # the lease ends 12 s after it was taken
-os.killpg(runner.pid, signal.SIGKILL)
-runner.wait()
-try:
-    assert waiter.wait(timeout=120) == 0
-    try:
-        os.kill(child, 0)
-        raise AssertionError("a waiter took the slot beside the command")
-    except ProcessLookupError:
-        pass
-finally:
-    try:
-        os.killpg(child, signal.SIGKILL)
-    except OSError:
-        pass
-subprocess.run([lease, "release", "printer", "--owner", "B", "--run", run], check=True, capture_output=True)
 EOF
 
 python3 -I - "$lease5" "$run5" <<'EOF' >/dev/null
@@ -645,7 +1279,10 @@ printf '%s\n' '{"cpu": {"slots": 3, "all_ok": "yes"}}' > "$run5/leases.json"
 status=0; "$lease5" acquire cpu --owner A --all > "$run5/all.out" 2>&1 || status=$?
 test "$status" -ne 0
 grep -q 'all_ok of cpu in leases.json must be true or false' "$run5/all.out"
+wait_subjobs
+}
 
+section_run_charts() {
 # run-charts: every edge styled once, merged tasks only reach the branch, stopped and parked
 # tasks shown dashed, no bar for a parked task; the run map from the same facts.
 mkdir -p "$work/pictures"
@@ -1296,21 +1933,6 @@ if command -v node >/dev/null 2>&1; then
   node --check "$work/run-map-usage.js"
 fi
 # where a headless Chrome exists, the page draws the panel without an error (light, then dark with the crosshair)
-chrome=""
-for candidate in ${RUN_MAP_CHROME:+"$RUN_MAP_CHROME"} "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" google-chrome chromium; do
-  if command -v "$candidate" >/dev/null 2>&1; then chrome="$candidate"; break; fi
-done
-# Dumps a page's DOM into $work/dom.html; headless Chrome sometimes draws nothing under load, so once more
-# before failing, and its own messages are shown then.
-dump_dom() {
-  for attempt in 1 2; do
-    "$chrome" --headless=new --disable-gpu --user-data-dir="$work/chrome" --window-size=1300,1700 --virtual-time-budget=3000 \
-      --dump-dom "$1" > "$work/dom.html" 2> "$work/dom.err" || true
-    if grep -q 'aria-label="Timeline"' "$work/dom.html"; then return 0; fi
-  done
-  cat "$work/dom.err" >&2
-  return 1
-}
 if [ -n "$chrome" ]; then
   for hash in "fit" "dark&fit&cross=01:00"; do
     dump_dom "file://$work/charts-usage/run-map.html#$hash"
@@ -1536,12 +2158,12 @@ EOF
 python3 -I -c 'import re, sys; print(re.search(r"<script>\n(.*)</script>", open(sys.argv[1]).read(), re.S).group(1))' \
   "$work/charts-correct/run-map.html" > "$work/run-map-credits.js"
 if command -v node >/dev/null 2>&1; then node --check "$work/run-map-credits.js"; fi
-for candidate in ${RUN_MAP_CHROME:+"$RUN_MAP_CHROME"} "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" google-chrome chromium; do
-  if command -v "$candidate" >/dev/null 2>&1; then
-    for name in credits expiry mixed before correct partial refresh refresh2 masked1 masked2 down late correctlog afterexp afterexp2 beforeexp twoexp cut still; do
-      "$candidate" --headless=new --disable-gpu --user-data-dir="$work/chrome" --window-size=1300,1700 --virtual-time-budget=3000 \
-        --dump-dom "file://$work/charts-$name/run-map.html#fit&cross=02:00" > "$work/dom-$name.html" 2>/dev/null
-    done
+if [ -n "$chrome" ]; then
+  set --
+  for name in credits expiry mixed before correct partial refresh refresh2 masked1 masked2 down late correctlog afterexp afterexp2 beforeexp twoexp cut still; do
+    set -- "$@" "file://$work/charts-$name/run-map.html#fit&cross=02:00" "$work/dom-$name.html"
+  done
+  dump_dom_batch "$@"
     # the drawn elements only: the label's own element, the band's rendered paths and the hover's rows
     python3 -I - "$work" <<'EOF'
 import os, re, sys
@@ -1575,9 +2197,7 @@ assert re.search(r'<span class="k">Balance corrected</span><span class="v">−\$
 assert '<span class="k">Balance corrected</span>' not in dom("credits")   # (the script's own text has the words)
 assert label(dom("still")) is None and band(dom("still")) is None
 EOF
-    break
-  fi
-done
+fi
 
 # run-charts: a window that has reset since it was last read gets no point after the reset (its use
 # then is unknown): the period before holds to the reset, the reset is marked, and the line goes on
@@ -1691,6 +2311,10 @@ if [ -n "$chrome" ]; then
   grep -q '&lt;b id=pwn&gt;main' "$work/dom.html"
 fi
 
+run_charts_efficiency
+}
+
+section_provider_usage() {
 # provider-usage: Claude's reader takes a warning's line whole (a warning has fields after its windows),
 # and the newest reading across the logs, not the newest file's, stopping at a file older than the one in hand.
 # events.c.log's line is stamped after its file's own time, which can't happen in a real log, on purpose: a
@@ -2160,7 +2784,9 @@ assert set(broken) - {"claude_api"} == set(without) == set(with_) - {"claude_api
 different = read("different.json")["claude_api"]                                                                     # grants read at different times: an error, no balance
 assert "one Console reading" in different["error"] and "left_usd" not in different, different
 EOF
+}
 
+section_usage_sampler() {
 # usage-sampler --final: one live reading and one Mac sample added to the folder and the reading printed, a
 # missing folder refused and not made, and a reading of nothing a failure.
 mkdir -p "$work/final/out"
@@ -2406,7 +3032,9 @@ status=0
 "$scripts/usage-sampler" --machine-only >/dev/null 2>&1 || status=$?
 test "$status" -ne 0 && test ! -e ./--machine-only
 unset USAGE_SAMPLER_MACHINE_EVERY USAGE_SAMPLER_CACHED_EVERY USAGE_SAMPLER_LIVE_EVERY
+}
 
+section_report_offer() {
 # report-offer: the reading and the tour from a run's facts and report, within the tools' limits;
 # the key change found from a task's commits in a repository and moved to where it is at HEAD.
 python3 -I - "$scripts/report-offer" "$work/offer" <<'EOF'
@@ -2859,47 +3487,61 @@ done = subprocess.run([sys.executable, "-I", script, os.path.join(run_dir, "repo
                        os.path.join(run_dir, "report", "final-report.md"), "--out", os.path.join(work, "none"),
                        "--read-aloud", os.path.join(work, "missing")], capture_output=True, text=True, timeout=60)
 assert done.returncode == 3 and "isn't here" in done.stdout and os.path.exists(os.path.join(work, "none", "reading.json"))
-# A server that hangs after the call went out: the offer may have arrived (exit 4), so not again.
-done, lines, offered, took = offer("hang", "--timeout", "3")
-assert done.returncode == 4 and offered["uncertain"] and "in time" in offered["answer"] and took < 30, (offered, took)
-assert offered["command"] == server   # offered.json is written before the call too, for a run stopped from outside
-assert "Don't offer it again" in done.stdout
-try:
-    os.kill(lines[0]["pid"], 0)
-    raise AssertionError("the hung server still runs")
-except ProcessLookupError:
-    pass
-# A server that stops reading its input after the handshake, and an offer too large for the pipe (a long
-# report, in 3-byte characters): the write is bounded by the deadline too, so it ends as a hang does.
+# Run the three blocking server-timeout scenarios (hang, deaf, silent) concurrently; each uses its own out/log path.
 with open(os.path.join(run_dir, "report", "big-report.md"), "w") as f:
     f.write("Both tasks merged.\n\n## What was built\n\n" + ("**1. Cards (Task A)**\n" + "日" * 300 + "\n\n") * 400)
-started = time.monotonic()
-log = os.path.join(work, "deaf.log")
-done = subprocess.run([sys.executable, "-I", script, os.path.join(run_dir, "report", "facts.json"),
-                       os.path.join(run_dir, "report", "big-report.md"), "--repo", repo, "--out", os.path.join(work, "deaf"),
-                       "--ask-for-tour", "--read-aloud", server, "--timeout", "20"], capture_output=True, text=True,
-                      env=dict(os.environ, FAKE_LOG=log, FAKE_MODE="deaf"), timeout=120)
-offered = json.load(open(os.path.join(work, "deaf", "offered.json")))
-# the request never went out whole, so it can't have arrived: not offered (exit 3), not "uncertain" (4)
-assert done.returncode == 3 and not offered["uncertain"] and "in time" in offered["answer"] and time.monotonic() - started < 60, (done.stdout, offered)
-assert len(json.dumps(json.load(open(os.path.join(work, "deaf", "reading.json"))), ensure_ascii=False).encode()) > 100_000
-try:
-    os.kill(json.loads(open(log).readline())["pid"], 0)
-    raise AssertionError("the deaf server still runs")
-except ProcessLookupError:
-    pass
-# OrbOS busy, a command that ends at once, a handshake that never comes: not offered (exit 3).
-done, _, offered, _ = offer("busy")
-assert done.returncode == 3 and offered["answer"].startswith("busy:") and not offered["uncertain"], offered
-done, _, offered, _ = offer("exit")
-assert done.returncode == 3 and "something went wrong" in offered["answer"], offered
-done, _, offered, took = offer("silent", "--timeout", "3")
-assert done.returncode == 3 and "in time" in offered["answer"] and not offered["uncertain"] and took < 30, (offered, took)
+
+def run_deaf():
+    started = time.monotonic()
+    log = os.path.join(work, "deaf.log")
+    done = subprocess.run([sys.executable, "-I", script, os.path.join(run_dir, "report", "facts.json"),
+                           os.path.join(run_dir, "report", "big-report.md"), "--repo", repo, "--out", os.path.join(work, "deaf"),
+                           "--ask-for-tour", "--read-aloud", server, "--timeout", "20"], capture_output=True, text=True,
+                          env=dict(os.environ, FAKE_LOG=log, FAKE_MODE="deaf"), timeout=120)
+    return done, log, time.monotonic() - started
+
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor(max_workers=3) as pool:
+    f_hang = pool.submit(offer, "hang", "--timeout", "3")
+    f_deaf = pool.submit(run_deaf)
+    f_silent = pool.submit(offer, "silent", "--timeout", "3")
+    # Run the fast cases while the three timeout servers block.
+    done, _, offered, _ = offer("busy")
+    assert done.returncode == 3 and offered["answer"].startswith("busy:") and not offered["uncertain"], offered
+    done, _, offered, _ = offer("exit")
+    assert done.returncode == 3 and "something went wrong" in offered["answer"], offered
+    # A server that hangs after the call went out: the offer may have arrived (exit 4), so not again.
+    done, lines, offered, took = f_hang.result()
+    assert done.returncode == 4 and offered["uncertain"] and "in time" in offered["answer"] and took < 30, (offered, took)
+    assert offered["command"] == server   # offered.json is written before the call too, for a run stopped from outside
+    assert "Don't offer it again" in done.stdout
+    try:
+        os.kill(lines[0]["pid"], 0)
+        raise AssertionError("the hung server still runs")
+    except ProcessLookupError:
+        pass
+    # A server that stops reading its input after the handshake, and an offer too large for the pipe (a long
+    # report, in 3-byte characters): the write is bounded by the deadline too, so it ends as a hang does.
+    done, log, deaf_took = f_deaf.result()
+    offered = json.load(open(os.path.join(work, "deaf", "offered.json")))
+    # the request never went out whole, so it can't have arrived: not offered (exit 3), not "uncertain" (4)
+    assert done.returncode == 3 and not offered["uncertain"] and "in time" in offered["answer"] and deaf_took < 60, (done.stdout, offered)
+    assert len(json.dumps(json.load(open(os.path.join(work, "deaf", "reading.json"))), ensure_ascii=False).encode()) > 100_000
+    try:
+        os.kill(json.loads(open(log).readline())["pid"], 0)
+        raise AssertionError("the deaf server still runs")
+    except ProcessLookupError:
+        pass
+    # A handshake that never comes: not offered (exit 3).
+    done, _, offered, took = f_silent.result()
+    assert done.returncode == 3 and "in time" in offered["answer"] and not offered["uncertain"] and took < 30, (offered, took)
 # A pictures folder OrbOS wouldn't take (the home folder): none, and the project's pictures only.
 done, lines, offered, _ = offer("tour", "--pictures", os.path.expanduser("~"))
 assert done.returncode == 0 and "can't be the pictures folder" in done.stdout and "--pictures" not in lines[0]["argv"]
 EOF
+}
 
+section_prune_runs() {
 # prune-runs: a merged task's scratch removed, finished older runs shrunk to their write-ups (a dry
 # run first), running, recent, KEEP and ledger-less runs untouched, worktrees and links left alone.
 mkdir -p "$work/prune/agent-skills/long-horizon-orchestrator"
@@ -3468,7 +4110,9 @@ for value, wait in (("nan", 600), ("inf", 600), ("-3", 0.0), ("soon", 600), ("2.
 del os.environ["PRUNE_RUNS_LOCK_WAIT"]
 
 EOF
+}
 
+section_python_version() {
 # Every Python script stops with one plain line on a Python older than it needs (run-watch 3.10, the others
 # 3.9, the oldest their checks pass on): a made-up python3 that reports a version just below that runs each
 # of them (the shebang finds it first on PATH).
@@ -3503,12 +4147,19 @@ if [ -x /usr/bin/python3 ] && /usr/bin/python3 -c 'import sys; sys.exit(sys.vers
     if [ "$name" = run-watch ]; then test "$status" -eq 69; else test "$status" -ne 69; fi
   done
 fi
+}
 
+section_run_watch() {
 # run-watch: its own test, with real idle processes and made-up CPU use (no busy loops), at low priority
 nice -n 10 "$script_dir/run-watch-test" >/dev/null
+}
+
+section_run_watch_ssh() {
 # and over SSH: another computer's tasks and the computer itself, through a stand-in ssh, and the heartbeat's summary of it
 "$script_dir/run-watch-ssh-test" >/dev/null
+}
 
+section_run_costs() {
 # run-costs: a run's tokens at API list prices, from made-up T3 records (threads, a Claude result line, Codex
 # token counts), OpenCode's session totals and a price list; only the run's span counts; a Claude Code subagent
 # is in its parent's figures; Antigravity is "not counted"; run-charts puts the costs on the cards and in summary.txt.
@@ -3780,6 +4431,9 @@ go = [h for h in drawn if h["model"] == "opencode-go/deepseek-v4.1-flash"]
 assert len(go) == 1 and go[0]["harness"] == "OpenCode Go", go
 none = [h for h in drawn if h["harness"] == "Antigravity" and h["model"] == "default"]
 assert len(none) == 1 and none[0]["effort"] is None and none[0]["mark"] is not None, none   # the harness's own mark
+# a run on one computer: no computer named anywhere
+assert "By computer" not in d["paragraph"] and not d["totals"]["computers_missing"], d["paragraph"]
+assert "(" not in "".join(l.split("|")[1] for l in d["table"].splitlines()[2:]), d["table"]
 EOF
 
 # run-costs: Antigravity conversation SQLite DBs (protobuf decoding, multi-model Orchestrator + Hydrogen worker,
@@ -4433,6 +5087,9 @@ EOF
 T3_USERDATA="$ag_costs/t3" ANTIGRAVITY_CONVERSATIONS_DIR="$ag_costs/no-such-dir" "$scripts/run-costs" "$ag_costs/run-alt" --json "$ag_costs/costs-alt-miss.json" > /dev/null 2> "$ag_costs/alt-miss.err"
 grep -q "ANTIGRAVITY_CONVERSATIONS_DIR" "$ag_costs/alt-miss.err"
 
+}
+
+section_share_usage() {
 # A run on several computers, with made-up computers: studio-mac (the orchestrator's, with GPU readings),
 # den-mac (an Intel Mac: no GPU readings, its clock an hour behind) and attic-mac (whose samples and costs never
 # arrive). share-usage sends den-mac's samples and costs over the run's briefs branch of a made-up state
@@ -4750,10 +5407,6 @@ assert "attic-mac's costs didn't arrive, so task E and its reviewers and helpers
 assert "ran on attic-mac, whose costs didn't arrive: 1 thread" in p and "(unknown)" not in p, p
 md = open(os.path.join(root, "studio/costs.md")).read()
 assert "| Task D (den-mac) |" in md and "| D reviewers (den-mac) |" in md and "| Task A (studio-mac) |" in md, md
-# a run on one computer: no computer named anywhere
-one = json.load(open(os.path.join(root, "..", "costs", "costs.json")))
-assert "By computer" not in one["paragraph"] and not one["totals"]["computers_missing"], one["paragraph"]
-assert "(" not in "".join(l.split("|")[1] for l in one["table"].splitlines()[2:]), one["table"]
 EOF
 
 # a computer's file made without one of its tasks (F ran on den-mac too): F is named, not dropped
@@ -4976,7 +5629,11 @@ if [ -n "$chrome" ]; then
   dump_dom "file://$multi/charts-bare/run-map.html#fit&computer=den-mac&cross=02:30"
   grep -q 'Not sampled on studio-mac: sampling ended at 01:59' "$work/dom.html" && grep -Eq 'class="v">[0-9]+% <em>avg</em>' "$work/dom.html"
   if grep -q 'class="gap">Subscriptions not sampled' "$work/dom.html"; then exit 1; fi
-  if node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' 2>/dev/null; then
+  _ran_keys=0
+  if [ -n "${CDP_BROWSER_WS:-}" ]; then
+    node "$root_work/cdp-dump.cjs" keys "$CDP_BROWSER_WS" "file://$multi/charts-two/run-map.html#fit" > "$multi/keys.json"
+    _ran_keys=1
+  elif node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' 2>/dev/null; then
     node - "$chrome" "file://$multi/charts-two/run-map.html#fit" "$work/chrome-keys" > "$multi/keys.json" <<'EOF'
 const { spawn } = require("node:child_process"), fs = require("node:fs"), path = require("node:path");
 const [chrome, url, dir] = process.argv.slice(2);
@@ -5009,6 +5666,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
   ws.close(); browser.kill();
 })().catch(e => { console.error(String(e)); browser.kill(); process.exit(1); });
 EOF
+    _ran_keys=1
+  fi
+  if [ "$_ran_keys" -eq 1 ]; then
     python3 -I - "$multi/keys.json" <<'EOF'
 import json, sys
 start, right, again = json.load(open(sys.argv[1]))
@@ -5018,7 +5678,10 @@ assert again == {"checked": "0", "focused": "0", "panels": 1, "bands": ["studio-
 EOF
   fi
 fi
+}
 
+section_heartbeat() {
+setup_hb_stubs
 # heartbeat: an idle wake is one line ("nothing to act on") and a ledger line; run-watch's findings and a
 # task's events say to act; a running Fable task makes the usage reading live.
 hb="$work/hb-run"
@@ -5305,7 +5968,10 @@ case "$out" in *"nothing to act on"*"sampled 01:46: claude"*) ;; *) echo "heartb
 status=0
 "$scripts/heartbeat" "$hb" --live --no-live >/dev/null 2>&1 || status=$?
 test "$status" -eq 2
+}
 
+ww_sub_core() {
+setup_hb_stubs
 # watch-wait: sleeps --every first (or checks at once with --now), loops heartbeat (a stand-in here) without a
 # ledger line a loop, and exits with its lines once one is new; a line it delivered, by its word and subject
 # without numbers, wakes it again only after 30 minutes, across restarts; reminders never count, nor a status
@@ -5316,35 +5982,7 @@ ww="$work/ww-run"
 mkdir -p "$ww"
 printf '# ledger\n' > "$ww.md"
 printf '%s\n' '{"tasks": {"A": {"worktree": "/nowhere", "status": "running", "model": "claude-opus-5-5"}}}' > "$ww/watch.json"
-cat > "$work/ww-hb" <<EOF
-#!/bin/sh
-echo "\$*" >> "$work/ww-calls"
-n=\$(wc -l < "$work/ww-calls" | tr -d ' ')
-case "\$(cat "$work/ww-mode")" in
-  idle) echo "heartbeat 01:00: nothing to act on. running A. main abc1 fix: say act on the lines below.";;
-  quiet) echo "heartbeat 01:00: act on the lines below. running A."; echo "quiet A: nothing changed for \$((20 + n)) min";;
-  remind) echo "heartbeat 01:00: act on the lines below. running A. blind, read their threads: A."; echo "vm 123 qemu-system-aarc: still running, 2.0 GB";;
-  act) if [ "\$n" -ge 2 ]; then echo "heartbeat 01:00: act on the lines below. running A."; echo "report A 2026-11-26T01:00:00+02:00 status=merged"; else echo "heartbeat 01:00: nothing to act on. running A."; fi;;
-  commit_then_act)
-    if [ "\$n" -eq 1 ]; then
-      echo "heartbeat 01:00: act on the lines below. running A. commit A."
-      echo "commit A 2026-11-26T01:00:00+02:00 aaa first"
-    elif [ "\$n" -eq 2 ]; then
-      echo "heartbeat 01:05: act on the lines below. running A. commit A."
-      echo "commit A 2026-11-26T01:05:00+02:00 bbb second"
-    else
-      echo "heartbeat 01:10: act on the lines below. running A. merged A."
-      echo "merged A 2026-11-26T01:10:00+02:00 bbb into main"
-    fi;;
-  commit_only)
-    echo "heartbeat 01:00: act on the lines below. running A. commit A."
-    echo "commit A 2026-11-26T01:00:00+02:00 ccc carried-across-max";;
-  fail) echo "broken" >&2; exit 3;;
-  line) echo "heartbeat 01:00: act on the lines below. running A."; cat "$work/ww-line";;
-  slow) sh -c "sleep 2; touch '$work/ww-orphan'" & wait;;
-esac
-EOF
-chmod +x "$work/ww-hb"
+setup_ww_hb
 export WATCH_WAIT_HEARTBEAT="$work/ww-hb"
 echo act > "$work/ww-mode"; : > "$work/ww-calls"
 out=$("$scripts/watch-wait" "$ww" --every 0.2 --max 30)
@@ -5982,6 +6620,11 @@ echo commit_only > "$work/ww-mode"
 out=$(WATCH_WAIT_HEARTBEAT="$work/ww-hb" "$scripts/watch-wait" "$ww_err" --every 0.15 --max 5 --now)
 case "$out" in *"note: couldn't save watch-wait.state.json"*"commit A 2026-11-26T01:00:00+02:00 ccc carried-across-max"*) ;; *) echo "ww save fail surfaces commit: $out"; exit 1;; esac
 rmdir "$ww_err/watch-wait.state.json"
+}
+
+ww_sub_weekly() {
+setup_hb_stubs
+setup_ww_hb
 # L-5SVA: weekly reset (sharp drop, resets_at jump > 12h + drop, reset/reset_since_observed, wall-clock expiry)
 # and final-day (<24h) transition wake both heartbeat and watch-wait once without repeating, misfiring on
 # stale/rounded/cold-start observations, or being hidden by cached rows appended after live rows, late-arriving
@@ -6217,6 +6860,10 @@ out=$(HEARTBEAT_NOW="2026-10-02T00:15:00+00:00" HEARTBEAT_RUN_WATCH="$work/hb-wa
 case "$out" in *"nothing to act on"*) ;; *) echo "fd frozen mark<95 suppressed: $out"; exit 1;; esac
 unset HEARTBEAT_PS
 
+}
+
+ww_sub_keepawake() {
+setup_hb_stubs
 # heartbeat keep-awake auto-renewal (L-PFRV): renews running caffeinate -t with < 2h left, preserves flags,
 # updates watch.json and keep-awake.pid, stops old PID, prints "keep-awake renewed", stays idle (and clean in watch-wait);
 # skips when >= 2h left, finishing/finished, non-caffeinate, or no -t; falls back safely when launch fails.
@@ -6414,7 +7061,17 @@ for node in ast.walk(tree):
         found = True
 assert found, "default --max option call not found in watch-wait"
 EOF
+}
 
+section_watch_wait() {
+subjobs=""
+start_subjob ww_core ww_sub_core
+start_subjob ww_weekly ww_sub_weekly
+start_subjob ww_keepawake ww_sub_keepawake
+wait_subjobs
+}
+
+section_detach() {
 # detach: prints the process ID of a command started in a session and process group of its own, its output
 # on /dev/null, and returns at once; no command is a usage error, one that can't start says why
 pid=$("$scripts/detach" sh -c 'echo out; echo err >&2; exec sleep 30')
@@ -6429,7 +7086,9 @@ test "$status" -eq 64 && grep -q 'no command given' "$work/detach.err"
 status=0
 "$scripts/detach" "$work/no-such-command" >"$work/detach.out" 2>"$work/detach.err" || status=$?
 test "$status" -eq 127 && test ! -s "$work/detach.out" && grep -q "can't start $work/no-such-command" "$work/detach.err"
+}
 
+run_charts_efficiency() {
 # run-charts efficiency metrics (L-QUNH): deterministic review share %, Deep/Standard/Light gate split,
 # avg numbered rounds/gate, zero-blocker extra rounds, and longest pause/wait in summary.txt and run-map.html.
 eff="$work/eff"
@@ -6828,4 +7487,145 @@ data = json.loads(re.search(r"const DATA = (\{.*?\});\n", open(sys.argv[1]).read
 assert "efficiency" not in data, data.get("efficiency")
 EOF
 
-echo "orchestrator scripts: ok"
+}
+
+section_fn() {
+  case "$1" in
+    lease) echo section_lease ;;
+    run-charts) echo section_run_charts ;;
+    provider-usage) echo section_provider_usage ;;
+    usage-sampler) echo section_usage_sampler ;;
+    report-offer) echo section_report_offer ;;
+    prune-runs) echo section_prune_runs ;;
+    python-version) echo section_python_version ;;
+    run-watch) echo section_run_watch ;;
+    run-watch-ssh) echo section_run_watch_ssh ;;
+    run-costs) echo section_run_costs ;;
+    share-usage) echo section_share_usage ;;
+    heartbeat) echo section_heartbeat ;;
+    watch-wait) echo section_watch_wait ;;
+    detach) echo section_detach ;;
+    *) return 1 ;;
+  esac
+}
+
+# Start persistent headless Chrome ONCE only if a selected section uses Chrome.
+needs_chrome=0
+for _s in $selected_sections; do
+  case "$_s" in
+    run-charts|share-usage) needs_chrome=1 ;;
+  esac
+done
+if [ "$needs_chrome" -eq 1 ]; then
+  start_cdp_chrome
+fi
+
+# Order selected sections longest-first so parallel slots overlap smoothly.
+ordered_sections=""
+for _s in $EXEC_ORDER; do
+  case " $selected_sections " in
+    *" $_s "*) ordered_sections="${ordered_sections:+$ordered_sections }$_s" ;;
+  esac
+done
+
+max_jobs=${ORCH_TEST_JOBS:-6}
+case "$max_jobs" in
+  ''|*[!0-9]*|0) max_jobs=6 ;;
+esac
+
+failed_sections=""
+
+count_running() {
+  _cr_n=0
+  for _cr_e in $running_jobs; do
+    _cr_n=$((_cr_n + 1))
+  done
+  printf '%s\n' "$_cr_n"
+}
+
+reap_finished() {
+  _rf_still=""
+  for _rf_entry in $running_jobs; do
+    _rf_pid=${_rf_entry%%:*}
+    _rf_sec=${_rf_entry#*:}
+    _rf_rc_file="$root_work/rc/$_rf_sec.rc"
+    _rf_log_file="$root_work/logs/$_rf_sec.log"
+    if [ -f "$_rf_rc_file" ] || ! kill -0 "$_rf_pid" 2>/dev/null; then
+      _rf_rc=0
+      wait "$_rf_pid" || _rf_rc=$?
+      if [ "$_rf_rc" -ne 0 ]; then
+        echo "=== FAILED section: $_rf_sec (exit $_rf_rc) ===" >&2
+        cat "$_rf_log_file" >&2 || true
+        failed_sections="${failed_sections:+$failed_sections }$_rf_sec"
+      fi
+    else
+      _rf_still="${_rf_still:+$_rf_still }$_rf_entry"
+    fi
+  done
+  running_jobs="$_rf_still"
+}
+
+launch_section() {
+  _ls_sec=$1
+  _ls_fn=$(section_fn "$_ls_sec")
+  _ls_log_file="$root_work/logs/$_ls_sec.log"
+  _ls_rc_file="$root_work/rc/$_ls_sec.rc"
+  (
+    set +e
+    (
+      set -eu
+      work="$root_work/sec-$_ls_sec"
+      mkdir -p "$work"
+      background=""
+      trap 'for pid in $background; do kill "$pid" 2>/dev/null || true; done' EXIT HUP INT TERM
+      "$_ls_fn"
+    ) > "$_ls_log_file" 2>&1 &
+    _ls_inner=$!
+    trap 'kill "$_ls_inner" 2>/dev/null || true; wait "$_ls_inner" 2>/dev/null || true; exit 143' HUP INT TERM
+    wait "$_ls_inner"
+    _ls_rc=$?
+    printf '%s\n' "$_ls_rc" > "$_ls_rc_file.tmp"
+    mv "$_ls_rc_file.tmp" "$_ls_rc_file"
+    exit "$_ls_rc"
+  ) &
+  _ls_pid=$!
+  running_jobs="${running_jobs:+$running_jobs }$_ls_pid:$_ls_sec"
+}
+
+for _main_sec in $ordered_sections; do
+  while [ "$(count_running)" -ge "$max_jobs" ]; do
+    reap_finished
+    if [ "$(count_running)" -ge "$max_jobs" ]; then
+      sleep 0.05
+    fi
+  done
+  launch_section "$_main_sec"
+done
+
+# Wait for all remaining workers to complete and collect every status.
+for _main_entry in $running_jobs; do
+  _main_pid=${_main_entry%%:*}
+  _main_sec=${_main_entry#*:}
+  _main_log="$root_work/logs/$_main_sec.log"
+  _main_rc=0
+  wait "$_main_pid" || _main_rc=$?
+  if [ "$_main_rc" -ne 0 ]; then
+    echo "=== FAILED section: $_main_sec (exit $_main_rc) ===" >&2
+    cat "$_main_log" >&2 || true
+    failed_sections="${failed_sections:+$failed_sections }$_main_sec"
+  fi
+done
+running_jobs=""
+
+stop_cdp_chrome
+
+if [ -n "$failed_sections" ]; then
+  echo "orchestrator scripts: FAILED ($failed_sections)" >&2
+  exit 1
+fi
+
+if [ "$filtered_mode" -eq 1 ]; then
+  echo "orchestrator scripts ($selected_sections): ok"
+else
+  echo "orchestrator scripts: ok"
+fi
