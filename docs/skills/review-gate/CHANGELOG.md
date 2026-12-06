@@ -1,5 +1,14 @@
 # review-gate changelog
 
+## 8.19.0 (2026-12-06)
+
+- **Sawtooth and same-subsystem non-convergence stop rule (`L-Z8BF`; [evidence](evidence.md#sawtooth-and-same-subsystem-non-convergence-stop-rule-2026-12-06-l-z8bf)):** widened `SKILL.md` §5's non-convergence stop rule and `scripts/review-records` `cap_diagnostics`/`check-next` so a gate stops early when **two numbered rounds after round 1 fail to reduce the blocker count (consecutive or non-consecutive, each ≥ 1 blocker)** — stopping sawtooth loops such as `4 → 2 → 3 → 2 → 2` (at round 5) or `4 → 4 → 2 → 2` / `4 → 2 → 3 → 3` (at round 4) while still allowing `4 → 4 → 2 → 0` and `4 → 2 → 3 → 1` and never counting a 0-blocker round — OR when **three consecutive rounds raise blockers in the same component/subsystem or cause without approaching zero**. Evaluated across all numbered rounds independently of whether a later `"visual look"` supplies blockers (`4, 4, 4` + visual look and `4, 4, 4, 2` both return `STOP`). Why: checking only two consecutive non-decreasing rounds allowed sawtooth loops in the same subsystem to reset on a one-round drop and burn all 5 rounds.
+- **Stricter `check-next`, ordering-independent look stops, and extra-round disposition (8.18.0 post-merge follow-ups):**
+  - Scoped `shape_problems(..., mid_gate=True)` relaxations (omitted `date`, pending lowered-blocker `reply`, uncommitted blockers) strictly to `"result": "in progress"` and rejected omitted `"result"` in `check-next` consistently with `totals`, so finalized records (`passed`, `stopped`, `no reviewer`, `reported`) always undergo full finalized validation in `check-next`.
+  - Validated explicit `"look"` finding rounds against numbered rounds across the entire gate (`gate_numbered`, not only that reviewer's own `rounds`), while continuing to reject unlisted `finding["reviewer"]` and `"look"` values missing from the reviewer's `rounds`.
+  - Evaluated `"rebase look"` and ambiguous named-look blocker stops across all rounds independently of round ordering so a later `"visual look"` blocker or later numbered round cannot mask them, and documented and tested the post-round non-visual named-look `STOP` branch (including `"second opinion"`).
+  - Refined extra-round disposition in `SKILL.md` §5 and `references/record.md`: an earlier extra zero-blocker round that leaves 0 open blockers (with no other stop condition) ends `passed` while retaining `*Non-blocker cap exceeded:*`, whereas one that raised an open blocker ends `stopped`. Updated `references/record.md`'s example `gate` version to `8.19.0`.
+
 ## 8.18.0 (2026-12-05)
 
 - **Mechanical non-blocker cap check (`L-DW4J`; [evidence](evidence.md#mechanical-non-blocker-cap-check-2026-12-05-l-dw4j)):** added a shared non-blocker cap classifier (`cap_diagnostics`) in `scripts/review-records` wired into three places:

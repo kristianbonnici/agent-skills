@@ -832,6 +832,12 @@ Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers
 
 → *review-gate 8.18.0 (owner, 2026-12-05, `L-DW4J`).*
 
+## Sawtooth and same-subsystem non-convergence stop rule (2026-12-06, L-Z8BF)
+
+- **Stopping sawtooth and repeated same-subsystem loops early (`L-Z8BF`):** the earlier consecutive-pair stop rule only tripped when two rounds in a row failed to cut the blocker count (`4, 4, 4`), so a sawtooth sequence such as `4 → 2 → 3 → 2 → 2` reset the counter on the single-round drop (`3 → 2`) and burned all five rounds even when every blocker from round 2 onward lived in the same subsystem or cause. Stopping on any two numbered rounds after round 1 that fail to reduce the blocker count (consecutive or non-consecutive, each with ≥ 1 blocker, evaluated mechanically across all numbered rounds in `scripts/review-records check-next`, while keeping `4 → 4 → 2 → 0` and `4 → 2 → 3 → 1` allowed and never counting 0-blocker rounds) or on three consecutive rounds raising blockers in the same component/subsystem or cause without approaching zero catches non-converging approaches earlier without cutting off genuinely converging 4–5 round fixes.
+
+→ *review-gate 8.19.0 (owner, 2026-12-06, `L-Z8BF`).*
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change:

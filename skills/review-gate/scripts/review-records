@@ -29,12 +29,15 @@ when a valid record contains extra numbered rounds after blockers hit 0 or any f
 in-gate outside round 1 alongside a round-1 blocker, table still exits 0 and prints a
 "Non-blocker cap exceeded" diagnostic line.
 
-check-next: reads <record folder>/review.json before launching round 2+ (allowing mid-gate records
-with "result": "in progress", omitted "date", and lowered blockers still awaiting their round-2
-"reply") and checks whether another numbered re-review round may start. Prints "OK: ..." (exit 0)
-when the latest numbered round (or an unambiguous post-round visual look) has at least one blocker,
-the review is still converging under the 5-round limit, and no non-blocker cap breach is present;
-prints "STOP: ..." (exit 1) otherwise. Exits 64 on a missing, unreadable, or invalid record.
+check-next: reads <record folder>/review.json before launching round 2+ (requiring "result" to be
+present, applying mid-gate relaxation of omitted "date", uncommitted blockers, and pending round-2
+"reply" values only when "result" is "in progress", and enforcing full finalized validation for
+finalized results) and checks whether another numbered re-review round may start. Prints "OK: ..."
+(exit 0) when the latest numbered round (or an unambiguous post-round visual look) has at least one
+blocker, blocker counts are still converging under the 5-round limit (fewer than two non-decreasing
+numbered rounds after round 1), no rebase-look, ambiguous-look, or post-round non-visual named-look
+blocker (such as "second opinion") is present, and no non-blocker cap breach is present; prints
+"STOP: ..." (exit 1) otherwise. Exits 64 on a missing, unreadable, or invalid record.
 
 totals: reads every record under ${XDG_STATE_HOME:-~/.local/state}/agent-skills:
   - long-horizon-orchestrator/<run>/<task>/review/review.json (and review-2/, review-3/ ...);
@@ -140,9 +143,10 @@ def gate_version(record):
 def shape_problems(record, forbidden_instances=None, mid_gate=False):
     """What is wrong with the record itself, apart from its report files.
 
-    With mid_gate=True (used by check-next before round 2+), allows an unfinished gate:
-    "result" may be "in progress" (or omitted), "date" may be omitted, lowered reviewer blockers
-    need not carry their round-2 "reply" yet, and uncommitted blockers are allowed.
+    With mid_gate=True (used by check-next before round 2+), allows "result": "in progress";
+    only when "result" == "in progress" are omitted "date", pending round-2 "reply" values on
+    lowered reviewer blockers, and uncommitted blockers relaxed. Omitting "result" is always
+    rejected, and finalized result values always undergo full finalized validation.
     """
     if not isinstance(record, dict):
         return ["review.json isn't an object"]
@@ -155,16 +159,16 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False):
     gate_tuple = gate_version(record)
     asks = bool(gate_tuple) and gate_tuple >= REPLY_SINCE
     checks_instance = bool(gate_tuple) and gate_tuple >= INSTANCE_SINCE
+    allowed_results = RESULTS + ((MID_GATE_RESULT,) if mid_gate else ())
+    if record.get("result") not in allowed_results:
+        problems.append(f'"result" isn\'t one of {", ".join(allowed_results)}')
+    is_in_progress = mid_gate and record.get("result") == MID_GATE_RESULT
     date_val = record.get("date")
-    if not (mid_gate and "date" not in record):
+    if not (is_in_progress and "date" not in record):
         if not (isinstance(date_val, str) and DATE.match(date_val)):
             problems.append('"date" isn\'t a day written as YYYY-MM-DD')
     if record.get("level") not in LEVELS:
         problems.append(f'"level" isn\'t one of {", ".join(LEVELS)}')
-    allowed_results = RESULTS + ((MID_GATE_RESULT,) if mid_gate else ())
-    if not (mid_gate and "result" not in record):
-        if record.get("result") not in allowed_results:
-            problems.append(f'"result" isn\'t one of {", ".join(allowed_results)}')
 
     record_excluded = set()
     if "excluded_instances" in record:
@@ -224,6 +228,7 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False):
             problems.append(f'{where}: "minutes" isn\'t a number of minutes from 0 to {MAX_MINUTES}')
     if not names and record.get("result") in ("passed", "stopped", "reported"):
         problems.append('no reviewer is listed, and "result" isn\'t "no reviewer"')
+    gate_numbered = {r for rs in rev_rounds_map.values() for r in rs if is_int(r)}
 
     if "note" in record and not text(record["note"]):
         problems.append('"note" isn\'t a line of text')
@@ -309,13 +314,13 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False):
             if look not in FINDING_LOOKS:
                 problems.append(f'{where}: "look" isn\'t one of {", ".join(FINDING_LOOKS)}')
                 bad = True
-            elif not bad:
-                rrounds = rev_rounds_map.get(finding["reviewer"], ())
-                if look not in rrounds:
+            else:
+                rev = finding.get("reviewer")
+                if isinstance(rev, str) and rev in rev_rounds_map and look not in rev_rounds_map[rev]:
                     problems.append(f'{where}: "look" "{look}" isn\'t in its reviewer\'s "rounds"')
                     bad = True
-                elif any(is_int(x) and x == finding["round"] for x in rrounds):
-                    problems.append(f'{where}: "look" "{look}" can\'t be set on a numbered round its reviewer ran')
+                if is_int(finding.get("round")) and finding["round"] >= 1 and finding["round"] in gate_numbered:
+                    problems.append(f'{where}: "look" "{look}" can\'t be set on a numbered round of the gate')
                     bad = True
         if bad:
             continue
@@ -341,7 +346,7 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False):
             problems.append(f'{where}: "reply" isn\'t one of {", ".join(REPLIES)}')
         elif "reply" in finding and not asked:
             problems.append(f'{where}: "reply" is given, though your tag isn\'t lower than the reviewer\'s blocker')
-        elif not mid_gate and asks and asked and "reply" not in finding:
+        elif not is_in_progress and asks and asked and "reply" not in finding:
             problems.append(f'{where}: "reply" is missing, though your tag is lower than the reviewer\'s blocker')
         if "reply_from" in finding and finding["reply_from"] not in names:
             problems.append(f'{where}: "reply_from" isn\'t one of the reviewers\' names')
@@ -351,7 +356,7 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False):
             if answers.setdefault(asked_of, finding["reply"]) != finding["reply"]:
                 problems.append(f"{where}: finding {finding['id']} has another reply from the same reviewer in "
                                 f"round {finding['round']}: ask once, and record that one answer")
-    if not mid_gate and record.get("result") == "passed":
+    if record.get("result") == "passed":
         for finding_id in sorted(i for i, tag in tag_of.items() if tag == "blocker" and not latest[i][1]):
             problems.append(f'finding {finding_id} is a blocker with no "commit" in round {latest[finding_id][0]}, '
                             'its latest, and "result" is "passed"')
@@ -435,9 +440,12 @@ def cap_diagnostics(record):
         never in a named look;
       - a numbered round after a prior numbered round with 0 blockers (and no intervening
         unambiguous visual-look blocker) is an extra zero-blocker round;
-      - check-next stops when there are no completed rounds yet, when the latest pass has 0 blockers
-        (or a post-round rebase-look / ambiguous-look blocker), when blocker counts stop falling
-        over two rounds, when the 5-round limit is reached, or when any cap breach is present;
+      - check-next stops when there are no completed rounds yet, when the latest pass has 0 blockers,
+        when any rebase-look or ambiguous-look blocker is recorded (regardless of round ordering),
+        when a post-round non-visual named look (such as "second opinion") raised a blocker, when
+        two numbered rounds after round 1 fail to reduce the blocker count (consecutive or sawtooth,
+        with >= 1 blocker each, evaluated across all numbered rounds), when the 5-round limit is
+        reached, or when any cap breach is present;
       - table and totals surface cap breaches only for gates from review-gate 8.16.0 onward
         (cap_enforced), keeping compliant older records unflagged.
     """
@@ -530,64 +538,76 @@ def cap_diagnostics(record):
 
     breached = bool(extra_rounds or fixed_follow_ups)
 
+    non_decreasing = [
+        (prev, curr, len(numbered_blockers.get(prev, ())), len(numbered_blockers.get(curr, ())))
+        for prev, curr in zip(numbered_rounds, numbered_rounds[1:])
+        if len(numbered_blockers.get(prev, ())) > 0
+        and len(numbered_blockers.get(curr, ())) > 0
+        and len(numbered_blockers.get(curr, ())) >= len(numbered_blockers.get(prev, ()))
+    ]
+
     stop_reasons = []
     latest_round = numbered_rounds[-1] if numbered_rounds else None
     latest_blockers = 0
     latest_is_visual_look = False
     latest_look_round = None
 
+    all_ambig = [lr for lr in sorted(ambiguous_look_blockers) if ambiguous_look_blockers[lr]["ids"]]
+    all_rebase = [lr for lr in sorted(rebase_look_blockers) if rebase_look_blockers[lr]]
+    post_other = [
+        lr for lr in sorted(other_look_blockers)
+        if lr > (latest_round or 0) and other_look_blockers[lr]["ids"]
+    ]
+    post_visual = [
+        lr for lr in sorted(visual_look_blockers)
+        if latest_round is not None and lr > latest_round and visual_look_blockers[lr]
+    ]
+
+    for lr in all_ambig:
+        labels = "/".join(ambiguous_look_blockers[lr]["labels"])
+        stop_reasons.append(
+            f'ambiguous named-look blocker in round {lr} ({one_line(labels)}); '
+            'set "look" on look findings so visual look and rebase look stay distinct'
+        )
+    for lr in all_rebase:
+        n = len(rebase_look_blockers[lr])
+        word = "blocker" if n == 1 else "blockers"
+        stop_reasons.append(
+            f"rebase look (round {lr}) found {n} {word}; stop instead of launching another numbered round"
+        )
+    for lr in post_other:
+        labels = "/".join(other_look_blockers[lr]["labels"])
+        n = len(other_look_blockers[lr]["ids"])
+        word = "blocker" if n == 1 else "blockers"
+        stop_reasons.append(
+            f"named look ({one_line(labels)}, round {lr}) found {n} {word}; "
+            "stop instead of launching another numbered round"
+        )
+
     if latest_round is None:
         stop_reasons.append("no completed numbered round yet (0 rounds)")
     else:
-        post_visual = [lr for lr in sorted(visual_look_blockers) if lr > latest_round and visual_look_blockers[lr]]
-        post_rebase = [lr for lr in sorted(rebase_look_blockers) if lr > latest_round and rebase_look_blockers[lr]]
-        post_ambig = [lr for lr in sorted(ambiguous_look_blockers) if lr > latest_round and ambiguous_look_blockers[lr]["ids"]]
-        post_other = [lr for lr in sorted(other_look_blockers) if lr > latest_round and other_look_blockers[lr]["ids"]]
-        max_visual = post_visual[-1] if post_visual else -1
-
-        if post_ambig and post_ambig[-1] >= max_visual:
-            lr = post_ambig[-1]
-            labels = "/".join(ambiguous_look_blockers[lr]["labels"])
-            stop_reasons.append(
-                f'ambiguous named-look blocker in round {lr} ({one_line(labels)}); '
-                'set "look" on look findings so visual look and rebase look stay distinct'
-            )
-        elif post_rebase and post_rebase[-1] >= max_visual:
-            lr = post_rebase[-1]
-            n = len(rebase_look_blockers[lr])
-            word = "blocker" if n == 1 else "blockers"
-            stop_reasons.append(
-                f"rebase look (round {lr}) found {n} {word}; stop instead of launching another numbered round"
-            )
-        elif post_other and post_other[-1] >= max_visual:
-            lr = post_other[-1]
-            labels = "/".join(other_look_blockers[lr]["labels"])
-            n = len(other_look_blockers[lr]["ids"])
-            word = "blocker" if n == 1 else "blockers"
-            stop_reasons.append(
-                f"named look ({one_line(labels)}, round {lr}) found {n} {word}; "
-                "stop instead of launching another numbered round"
-            )
-        elif post_visual:
+        post_ambig = [lr for lr in all_ambig if lr > latest_round]
+        post_rebase = [lr for lr in all_rebase if lr > latest_round]
+        if post_visual:
             latest_is_visual_look = True
-            latest_look_round = max_visual
+            latest_look_round = post_visual[-1]
             latest_blockers = len(visual_look_blockers[latest_look_round])
-        else:
+        elif not (post_ambig or post_rebase or post_other):
             latest_blockers = len(numbered_blockers.get(latest_round, ()))
             if latest_blockers == 0:
                 stop_reasons.append(
                     f"latest numbered round (round {latest_round}) has 0 blockers; code-review fix cycle is over"
                 )
-        if not latest_is_visual_look and latest_blockers > 0 and len(numbered_rounds) >= 3:
-            r0, r1, r2 = numbered_rounds[-3:]
-            c0 = len(numbered_blockers.get(r0, ()))
-            c1 = len(numbered_blockers.get(r1, ()))
-            c2 = len(numbered_blockers.get(r2, ()))
-            if c0 > 0 and c1 > 0 and c2 > 0 and c1 >= c0 and c2 >= c1:
-                stop_reasons.append(
-                    f"blocker count did not fall over two rounds (rounds {r0}, {r1}, {r2}: {c0}, {c1}, {c2}); "
-                    "stop instead of launching another numbered round"
-                )
+        if len(non_decreasing) >= 2:
+            steps = ", ".join(
+                f"round {prev}->{curr} ({c0}->{c1})"
+                for prev, curr, c0, c1 in non_decreasing
+            )
+            stop_reasons.append(
+                f"blocker count did not fall in {len(non_decreasing)} rounds ({steps}); "
+                "stop instead of launching another numbered round"
+            )
         if len(numbered_rounds) >= MAX_ROUNDS and latest_blockers > 0:
             stop_reasons.append(
                 f"reached the {MAX_ROUNDS}-round limit ({len(numbered_rounds)} numbered rounds); "
@@ -609,6 +629,7 @@ def cap_diagnostics(record):
         "latest_blockers": latest_blockers,
         "latest_is_visual_look": latest_is_visual_look,
         "latest_look_round": latest_look_round,
+        "non_decreasing_rounds": non_decreasing,
         "extra_rounds": extra_rounds,
         "fixed_follow_ups": fixed_follow_ups,
         "breached": breached,
