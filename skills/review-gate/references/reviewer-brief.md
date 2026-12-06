@@ -25,7 +25,7 @@ Report each issue as:
 - a short title;
 - file and line;
 - what goes wrong and when, as a concrete case;
-- blocker (a defect this change introduces or exposes that causes data loss or corruption or a security or privacy hole on realistic or in-contract input/timing — including adversarial input on an untrusted external or security boundary — a crash, hang or wrong result on a common path, a broken build or test, or another serious defect on a common path), follow-up (a defect this change introduces or exposes that needs unusual timing, rare input or a corner case, a synthetic or out-of-contract input outside an untrusted external/security boundary, or a missing hardening), nit (real but minor) or pre-existing (true, but not caused by this diff);
+- blocker (a defect this change introduces or exposes that causes: a broken build or test; data loss or corruption or a security/privacy hole — always on an untrusted external/IPC/network/untrusted-file or security/auth/permission boundary including adversarial input or timing, and on internal components whenever realistic or within the component's documented contract, even if rare; or a crash, hang, wrong result or other serious defect on a common path), follow-up (a defect this change introduces or exposes that needs unusual timing, rare input or a corner case outside the blocker cases above, a synthetic or out-of-contract input on an internal component not on an untrusted external or security boundary, or a missing hardening), nit (real but minor) or pre-existing (true, but not caused by this diff);
 - for a blocker or follow-up, the fix it needs;
 - how often it would happen, from 1 to 10, and how bad it would be, from 1 to 10;
 - confirmed (you traced it through the code) or suspected.
@@ -45,7 +45,7 @@ You are asked one question about a code change under review. Answer it only: don
 Where: <worktree or checkout path>. The diff: git -C <path> diff <base>...<head>.
 A reviewer reported: <the finding as it was reported, whole: its title, file and line, the case, its tag and the fix it asked for>.
 The author tagged it <follow-up, nit, pre-existing or rejected> instead of blocker, because: <your reason>.
-A blocker is a defect this change introduces or exposes that causes data loss or corruption or a security or privacy hole on realistic or in-contract input/timing (including adversarial input on an untrusted external or security boundary — not synthetic or contrived inputs outside a component's documented contract), a crash, hang or wrong result on a common path, a broken build or test, or another serious defect on a common path.
+A blocker is a defect this change introduces or exposes that causes: a broken build or test; data loss or corruption or a security/privacy hole — always on an untrusted external/IPC/network/untrusted-file or security/auth/permission boundary (including adversarial input or timing), and on internal components whenever realistic or within the component's documented contract (even if rare; synthetic or contrived out-of-contract inputs on internal components are follow-up or rejected, not blockers); or a crash, hang, wrong result or other serious defect on a common path.
 
 Do you agree with the author's tag? Start your answer with "agree" or "hold". If you hold, give the concrete case that still goes wrong, how often it would happen, and why it is a blocker by the definition above. You have 10 minutes.
 ```
