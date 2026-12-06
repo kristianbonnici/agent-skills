@@ -121,7 +121,11 @@ where sampling ended if it ended before the run did, and, when the run spent som
 an estimate was incomplete, their estimated dollars left in whole dollars, with what isn't plain
 spending named: what expired, the spend beside it, a corrected balance ("Claude API credits $314 → $200
 left (estimate; $114 expired at 02:00)"; "$158 → $160 left (estimate; $43 spent, balance corrected
-+$45)"; "estimate, incomplete" when the sampler's log scan was cut short).
++$45)"; "estimate, incomplete" when the sampler's log scan was cut short). When costs.json,
+finished review*/review.json records (including collected computers/*/*/review*/review.json),
+or times.log are present, summary.txt also gets a one-line Efficiency breakdown (review share %,
+Deep/Standard/Light gate split, avg numbered rounds/gate, zero-blocker extra rounds, and longest
+pause/wait) and run-map.html (and run-map-t3.html) renders those same metrics as a compact strip.
 
 The usage panel sits under the timeline on the same time axis: each subscription's weekly window
 (Copilot's monthly one), for each subscription the run used (the harnesses the facts name, flat if it moved less than a percent, or
@@ -164,8 +168,10 @@ import argparse
 import base64
 import json
 import math
+import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -1328,7 +1334,441 @@ def built_on(facts: dict, repo: str) -> dict[str, list[list]]:
     return out
 
 
-def map_data(facts: dict, base: Path) -> tuple[dict, list[str], list[str]]:
+# --- efficiency: deterministic run-efficiency breakdown from costs.json, review.json and times.log ---
+
+_UNSET = object()
+REVIEW_FOLDER = re.compile(r"^review(-[1-9]\d*)?$")
+REVIEW_LEVELS = ("deep", "standard", "light")
+REVIEW_FINISHED_RESULTS = ("passed", "stopped", "no reviewer", "reported")
+FINDING_LOOKS = ("visual look", "rebase look", "second opinion")
+SLEPT_LINE = re.compile(
+    r"^slept\s+(?P<start>\S+)(?:\s+on\s+\S+)?\s+(?P<end>\S+)(?:\s+\((?P<reason>[^)]*)\))?"
+)
+TIMED_EVENT_LINE = re.compile(r"^(?:commit|merged|report)\s+\S+(?:\s+on\s+\S+)?\s+(?P<at>\S+)")
+EFFICIENCY_MAX_BYTES = 10 * 1024 * 1024
+QUIET_GAP_MIN = 45
+
+
+def is_pos_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def is_real_dir(entry: os.DirEntry) -> bool:
+    try:
+        return entry.is_dir(follow_symlinks=False)
+    except OSError:
+        return False
+
+
+def safe_read_text(path: Path, root: Path, max_bytes: int = EFFICIENCY_MAX_BYTES) -> str | None:
+    """Read a regular UTF-8 file inside root without following symlinks on any path component."""
+    try:
+        root_real = root.resolve(strict=True)
+        rel = path.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    cur = root_real
+    for part in rel.parts:
+        if part in ("", ".", ".."):
+            return None
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(cur, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            os.close(fd)
+            return None
+        fh = os.fdopen(fd, "rb")
+    except OSError:
+        os.close(fd)
+        return None
+    try:
+        with fh:
+            raw = fh.read(max_bytes + 1)
+    except OSError:
+        return None
+    if len(raw) > max_bytes:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def load_costs_for_efficiency(facts: dict, costs: dict | None, out_dir: Path | None) -> dict | None:
+    """Use the costs already loaded from facts, else <out_dir>/costs.json when facts didn't name one."""
+    if isinstance(costs, dict) and isinstance(costs.get("totals"), dict):
+        return costs
+    explicit = isinstance(facts.get("costs"), dict) and bool(facts["costs"].get("file"))
+    if explicit or out_dir is None:
+        return None
+    raw = safe_read_text(out_dir / "costs.json", out_dir)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("totals"), dict) else None
+
+
+def review_share_from_costs(costs: dict | None) -> tuple[int | None, str, float | None, float | None]:
+    """Return (share_pct, status, review_usd, total_usd) from costs.json using skill-evolution's
+    completeness guard: totals.incomplete and totals.computers_missing empty, totals.malformed == 0,
+    totals.orchestrator_counted is True, and totals.total > 0."""
+    if not isinstance(costs, dict) or not isinstance(costs.get("totals"), dict):
+        return None, "missing", None, None
+    t = costs["totals"]
+    inc = t.get("incomplete")
+    cm = t.get("computers_missing")
+    mal = t.get("malformed", 0)
+    tnc = t.get("threads_not_counted")
+    total = t.get("total")
+    by_role = t.get("by_role")
+    inc_empty = inc is None or (isinstance(inc, (dict, list)) and len(inc) == 0)
+    cm_empty = cm is None or (isinstance(cm, (dict, list)) and len(cm) == 0)
+    mal_zero = isinstance(mal, int) and not isinstance(mal, bool) and mal == 0
+    orch_ok = t.get("orchestrator_counted") is True
+    tnc_empty = tnc is None or (isinstance(tnc, dict) and all(is_number(v) and v == 0 for v in tnc.values()))
+    total_ok = is_number(total) and total > 0
+    role_ok = isinstance(by_role, dict)
+    rev_raw = by_role.get("reviewer", 0.0) if role_ok else None
+    rev_ok = is_number(rev_raw) and rev_raw >= 0
+    if not (inc_empty and cm_empty and mal_zero and orch_ok and tnc_empty and total_ok and role_ok and rev_ok):
+        return None, "incomplete", None, None
+    rev_usd = float(rev_raw)
+    tot_usd = float(total)
+    pct_val = min(100.0, max(0.0, 100.0 * rev_usd / tot_usd))
+    return int(math.floor(pct_val + 0.5)), "ok", round(rev_usd, 2), round(tot_usd, 2)
+
+
+def review_json_paths(run_dir: Path) -> list[Path]:
+    """Locate local (<run_dir>/<task>/review*/review.json) and collected remote
+    (<run_dir>/computers/<computer>/<task>/review*/review.json) gate records without following symlinks."""
+    found: list[Path] = []
+
+    def scan_task_dir(task_dir: Path) -> None:
+        try:
+            entries = sorted(os.scandir(task_dir), key=lambda e: e.name)
+        except OSError:
+            return
+        for entry in entries:
+            if REVIEW_FOLDER.match(entry.name) and is_real_dir(entry):
+                found.append(task_dir / entry.name / "review.json")
+
+    try:
+        top_entries = sorted(os.scandir(run_dir), key=lambda e: e.name)
+    except OSError:
+        return found
+    for entry in top_entries:
+        if entry.name.startswith(".") or not is_real_dir(entry):
+            continue
+        if entry.name == "computers":
+            comp_root = run_dir / "computers"
+            try:
+                comp_entries = sorted(os.scandir(comp_root), key=lambda e: e.name)
+            except OSError:
+                continue
+            for comp in comp_entries:
+                if comp.name.startswith(".") or not is_real_dir(comp):
+                    continue
+                comp_dir = comp_root / comp.name
+                try:
+                    rtasks = sorted(os.scandir(comp_dir), key=lambda e: e.name)
+                except OSError:
+                    continue
+                for rtask in rtasks:
+                    if rtask.name.startswith(".") or not is_real_dir(rtask):
+                        continue
+                    scan_task_dir(comp_dir / rtask.name)
+        else:
+            scan_task_dir(run_dir / entry.name)
+    return found
+
+
+def finding_look_labels(finding: dict, rev_rounds: list, rev_numbered: set[int], numbered_set: set[int]) -> tuple[str, ...]:
+    """Named-look label(s) if finding came from a named look, or () if from a numbered round.
+    Matches review-gate 8.18.0's review-records classification."""
+    explicit = finding.get("look")
+    if explicit in FINDING_LOOKS:
+        return (explicit,)
+    round_num = finding["round"]
+    if round_num in rev_numbered:
+        return ()
+    looks = [r for r in rev_rounds if isinstance(r, str) and r != "reply"]
+    if not looks:
+        return ("named look",) if round_num not in numbered_set else ()
+    int_rounds = [r for r in rev_rounds if is_pos_int(r)]
+    matched = None
+    if all(a < b for a, b in zip(int_rounds, int_rounds[1:])):
+        interval, prev_int = [], 0
+        for item in rev_rounds:
+            if is_pos_int(item):
+                if prev_int < round_num < item:
+                    matched = list(interval)
+                    break
+                prev_int = item
+                interval = []
+            elif isinstance(item, str) and item != "reply":
+                interval.append(item)
+        if matched is None and round_num > prev_int:
+            matched = list(interval)
+    candidates = matched if matched else looks
+    non_second = [lbl for lbl in candidates if lbl != "second opinion"]
+    if non_second:
+        candidates = non_second
+    return tuple(dict.fromkeys(candidates))
+
+
+def review_gate_metrics(run_dir: Path) -> dict | None:
+    """Aggregate finished review.json records under run_dir: level split, avg numbered rounds/gate,
+    and zero-blocker extra rounds (consistent with review-gate 8.18.0 cap_diagnostics)."""
+    counts = {lvl: 0 for lvl in REVIEW_LEVELS}
+    total_gates = 0
+    total_rounds = 0
+    total_extra = 0
+    for path in review_json_paths(run_dir):
+        raw = safe_read_text(path, run_dir)
+        if raw is None:
+            continue
+        try:
+            record = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        lvl = record.get("level")
+        res = record.get("result")
+        if lvl not in REVIEW_LEVELS or res not in REVIEW_FINISHED_RESULTS:
+            continue
+        reviewers = record.get("reviewers")
+        findings = record.get("findings", [])
+        if not isinstance(reviewers, list) or not isinstance(findings, list):
+            continue
+        if res != "no reviewer" and not reviewers:
+            continue
+        rev_rounds: dict[str, list] = {}
+        bad = False
+        for rev in reviewers:
+            if not isinstance(rev, dict) or not isinstance(rev.get("name"), str) or not rev["name"].strip():
+                bad = True
+                break
+            rounds = rev.get("rounds")
+            if not isinstance(rounds, list):
+                bad = True
+                break
+            rev_rounds[rev["name"]] = rounds
+        if bad:
+            continue
+        rev_numbered = {name: {x for x in rounds if is_pos_int(x)} for name, rounds in rev_rounds.items()}
+        numbered_rounds = sorted({r for rs in rev_numbered.values() for r in rs})
+        numbered_set = set(numbered_rounds)
+        numbered_blockers: dict[int, set] = {}
+        visual_look_blockers: dict[int, set] = {}
+        for idx, finding in enumerate(findings):
+            if not isinstance(finding, dict):
+                bad = True
+                break
+            r = finding.get("round")
+            tag = finding.get("tag")
+            if not is_pos_int(r) or not isinstance(tag, str):
+                bad = True
+                break
+            if tag != "blocker":
+                continue
+            fid = finding.get("id")
+            fid_key = fid if is_pos_int(fid) else ("idx", idx)
+            rev_name = finding.get("reviewer") if isinstance(finding.get("reviewer"), str) else ""
+            looks = finding_look_labels(finding, rev_rounds.get(rev_name, []), rev_numbered.get(rev_name, set()), numbered_set)
+            if not looks:
+                numbered_blockers.setdefault(r, set()).add(fid_key)
+            elif looks == ("visual look",):
+                visual_look_blockers.setdefault(r, set()).add(fid_key)
+        if bad:
+            continue
+        extra = 0
+        for prev, curr in zip(numbered_rounds, numbered_rounds[1:]):
+            prev_blockers = bool(numbered_blockers.get(prev))
+            intervening_visual = any(
+                bool(visual_look_blockers.get(lr))
+                for lr in visual_look_blockers
+                if prev < lr < curr
+            )
+            if not prev_blockers and not intervening_visual:
+                extra += 1
+        counts[lvl] += 1
+        total_gates += 1
+        total_rounds += len(numbered_rounds)
+        total_extra += extra
+    if total_gates == 0:
+        return None
+    return {
+        "gates": counts,
+        "gates_total": total_gates,
+        "avg_rounds": round(total_rounds / total_gates, 1),
+        "extra_rounds": total_extra,
+    }
+
+
+def parse_iso_dt(value: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | None, str, bool]:
+    """Return (longest_minutes, kind, detail, has_times_log) from times.log and facts.json.
+    Checks explicit quota pauses (facts.pauses), sleep spans (facts.asleep and times.log slept),
+    and run-wide quiet gaps >= 45m between merged active work intervals in facts.json."""
+    candidates: list[tuple[int, int, str, str]] = []   # (minutes, priority, kind, detail)
+    has_times_log = False
+    raw_log = safe_read_text(run_dir / "times.log", run_dir)
+    if raw_log is not None:
+        for raw_line in raw_log.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            m = SLEPT_LINE.match(line)
+            if m:
+                if m.group("end") == "-":
+                    if parse_iso_dt(m.group("start")) is not None:
+                        has_times_log = True
+                    continue
+                a, b = parse_iso_dt(m.group("start")), parse_iso_dt(m.group("end"))
+                if a is not None and b is not None and (a.tzinfo is None) == (b.tzinfo is None):
+                    has_times_log = True
+                    if b > a:
+                        mins = int((b - a).total_seconds() // 60)
+                        if mins > 0:
+                            candidates.append((mins, 1, "sleep", (m.group("reason") or "").strip()))
+                continue
+            m_ev = TIMED_EVENT_LINE.match(line)
+            if m_ev and parse_iso_dt(m_ev.group("at")) is not None:
+                has_times_log = True
+
+    run = facts.get("run") or {}
+    turn_times = [v for item in [run, *facts["tasks"]] for turn in item.get("turns") or [] for v in turn]
+    values = times_of(facts) + turn_times
+    has_facts_timing = bool(values)
+    if has_facts_timing:
+        clock = Clock(values)
+        first = min((datetime.strptime(v, clock.format) for v in values), default=None) if clock.dated else None
+
+        def to_min(value: str | None) -> int | None:
+            if not value:
+                return None
+            if clock.dated:
+                return int((datetime.strptime(value, clock.format) - first.replace(hour=0, minute=0)).total_seconds() // 60)
+            h, mn = value.split(":")
+            return int(h) * 60 + int(mn)
+
+        for p in facts.get("pauses") or []:
+            mins = clock.minutes(p["start"], p["end"])
+            if mins > 0:
+                candidates.append((mins, 2, "quota pause", str(p.get("reason") or "").strip()))
+
+        known = values + [t[k] for t in facts["tasks"] for k in ("launched", "ended") if t.get(k)]
+        open_end = to_min(run.get("end")) if run.get("end") else max((to_min(v) for v in known), default=None)
+        for z in facts.get("asleep") or []:
+            s = to_min(z.get("start"))
+            e = to_min(z.get("end")) if z.get("end") else open_end
+            if s is not None and e is not None and e > s:
+                candidates.append((e - s, 1, "sleep", str(z.get("reason") or "").strip()))
+
+        intervals: list[tuple[int, int]] = []
+        for turn in run.get("turns") or []:
+            a, b = to_min(turn[0]), to_min(turn[1])
+            if a is not None and b is not None:
+                intervals.append((a, max(a, b)))
+        for t in facts["tasks"]:
+            t_turns = t.get("turns") or []
+            if t_turns:
+                for turn in t_turns:
+                    a, b = to_min(turn[0]), to_min(turn[1])
+                    if a is not None and b is not None:
+                        intervals.append((a, max(a, b)))
+            elif t.get("launched") and t.get("ended") and t.get("status") != "parked":
+                a, b = to_min(t["launched"]), to_min(t["ended"])
+                if a is not None and b is not None:
+                    intervals.append((a, max(a, b)))
+        intervals.sort()
+        merged: list[list[int]] = []
+        for a, b in intervals:
+            if merged and a <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        for i in range(len(merged) - 1):
+            gap = merged[i + 1][0] - merged[i][1]
+            if gap >= QUIET_GAP_MIN:
+                candidates.append((gap, 0, "quiet gap", ""))
+
+    if not has_times_log and not has_facts_timing:
+        return None, None, "", has_times_log
+    if not candidates:
+        return 0, None, "", has_times_log
+    best = max(candidates, key=lambda c: (c[0], c[1]))
+    return best[0], best[2], best[3], has_times_log
+
+
+def efficiency_data(facts: dict, run_dir: Path, out_dir: Path | None, costs: dict | None) -> dict | None:
+    """One shared deterministic efficiency dict for summary.txt, run-map.html, and run-map-t3.html.
+    Returns None when none of costs.json, finished review*/review.json, or times.log is present."""
+    eff_costs = load_costs_for_efficiency(facts, costs, out_dir)
+    share_pct, share_status, rev_usd, tot_usd = review_share_from_costs(eff_costs)
+    gates_info = review_gate_metrics(run_dir)
+    wait_mins, wait_kind, wait_detail, has_times_log = longest_wait_metrics(facts, run_dir)
+    if eff_costs is None and gates_info is None and not has_times_log:
+        return None
+    return {
+        "review_share_pct": share_pct,
+        "review_share_status": share_status,
+        "review_usd": rev_usd,
+        "total_usd": tot_usd,
+        "gates": gates_info["gates"] if gates_info else None,
+        "gates_total": gates_info["gates_total"] if gates_info else 0,
+        "avg_rounds": gates_info["avg_rounds"] if gates_info else None,
+        "extra_rounds": gates_info["extra_rounds"] if gates_info else None,
+        "longest_wait_minutes": wait_mins,
+        "longest_wait_text": span(wait_mins) if wait_mins is not None else None,
+        "longest_wait_kind": wait_kind,
+        "longest_wait_detail": wait_detail,
+    }
+
+
+def efficiency_line(eff: dict | None) -> str:
+    """The one-line deterministic efficiency breakdown for summary.txt."""
+    if not eff:
+        return ""
+    if eff["review_share_pct"] is not None:
+        rev = f"reviews {eff['review_share_pct']}% of cost"
+    elif eff["review_share_status"] == "incomplete":
+        rev = "reviews n/a (incomplete costs)"
+    else:
+        rev = "reviews n/a"
+    if eff["gates"] is not None:
+        g = eff["gates"]
+        gates = f"gates {g['deep']} Deep, {g['standard']} Standard, {g['light']} Light"
+        avg = f"avg {eff['avg_rounds']:.1f} rounds/gate"
+        ex_n = eff["extra_rounds"]
+        extra = f"{ex_n} zero-blocker extra {'round' if ex_n == 1 else 'rounds'}"
+    else:
+        gates = "gates n/a"
+        avg = "avg rounds/gate n/a"
+        extra = "zero-blocker extra rounds n/a"
+    wait = f"longest wait {eff['longest_wait_text']}" if eff["longest_wait_text"] is not None else "longest wait n/a"
+    return f"Efficiency: {rev} | {gates} | {avg} | {extra} | {wait}"
+
+
+def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET) -> tuple[dict, list[str], list[str]]:
     """The run map's data, with every time in minutes from the start of the run's first day, and
     the files it draws (marks, pictures) by index: once as the standalone page loads them, once as
     absolute paths for html_render."""
@@ -1517,7 +1957,8 @@ def map_data(facts: dict, base: Path) -> tuple[dict, list[str], list[str]]:
             "start": minute(run.get("start")), "end": minute(run.get("end")), "worked": run.get("worked_minutes"),
             "wakes": run.get("wakes"), "turns": turns(run), "helpers": helpers(run.get("helpers")),
             **who(facts.get("orchestrator"), run.get("level"), maker=run.get("maker"))}
-    costs = read_costs(facts, base)
+    if costs is _UNSET:
+        costs = read_costs(facts, base)
     if costs:
         owners = costs.get("totals", {}).get("owners", {})
         for t in tasks:
@@ -1528,6 +1969,10 @@ def map_data(facts: dict, base: Path) -> tuple[dict, list[str], list[str]]:
     data = {"title": facts.get("title", ""), "date": facts.get("date", ""), "integration": facts.get("integration", {}),
             "orch": orch, "pauses": pauses, "tasks": tasks, "files": inline, "rounds": rounds, "asleep": asleep,
             "turns_missing": any(not t.get("turns") for t in timed(facts["tasks"]))}
+    if efficiency is _UNSET:
+        efficiency = efficiency_data(facts, base, None, costs)
+    if efficiency:
+        data["efficiency"] = efficiency
     folder = (facts.get("usage") or {}).get("folder")
     if folder:
         folder = Path(folder).expanduser()
@@ -1685,6 +2130,7 @@ def run_map(facts: dict, data: dict, paths: list[str], folder: Path) -> tuple[in
             wide = sum(len(c["name"]) + len(c.get("role") or "") + (10 if c.get("missing") else 0) + 6 for c in u["computers"]) * 7
             extra += 40 + 30 * (wide // 1100)
     extra += 560 if data.get("rounds") else 0   # the taller canvas a run in rounds gets
+    extra += 52 if data.get("efficiency") else 0   # the compact efficiency strip under the header
     return len(stub), 900 + 46 * lanes + extra  # the canvas, then a lane per agent; generous: html_render shrinks the frame to the page
 
 
@@ -1796,7 +2242,8 @@ def main(argv: list[str]) -> int:
     except (OSError, ValueError) as error:
         raise SystemExit(f"run-charts: can't read {args.facts}: {error}")
     check_facts(facts)
-    costs = read_costs(facts, Path(args.facts).resolve().parent)
+    base = Path(args.facts).resolve().parent
+    costs = read_costs(facts, base)
     helpers_from_costs(facts, costs)
     ids = [t["id"] for t in facts["tasks"]]
     if len(ids) != len(set(ids)):
@@ -1812,14 +2259,21 @@ def main(argv: list[str]) -> int:
                 t["built_on"] = found[t["id"]]
     folder = Path(args.output)
     folder.mkdir(parents=True, exist_ok=True)
-    data, _, paths = map_data(facts, Path(args.facts).resolve().parent)
+    eff = efficiency_data(facts, base, folder, costs)
+    data, _, paths = map_data(facts, base, costs=costs, efficiency=eff)
     usage = data.get("usage")
     (folder / "graph.mmd").write_text(graph(facts))
     (folder / "timeline.mmd").write_text(timeline(facts))
     line = summary(facts)
     extra = usage_line(usage) if usage else ""
     cost_line = costs.get("paragraph", "") if costs else ""
-    (folder / "summary.txt").write_text(line + "\n" + (extra + "\n" if extra else "") + (cost_line + "\n" if cost_line else ""))
+    eff_line = efficiency_line(eff)
+    (folder / "summary.txt").write_text(
+        line + "\n"
+        + (extra + "\n" if extra else "")
+        + (cost_line + "\n" if cost_line else "")
+        + (eff_line + "\n" if eff_line else "")
+    )
     print(f"run-charts: wrote {folder / 'graph.mmd'}, {folder / 'timeline.mmd'} and {folder / 'summary.txt'}")
     charts = usage_mermaid(usage, facts) if usage else {}
     for name, text in charts.items():
@@ -1833,6 +2287,8 @@ def main(argv: list[str]) -> int:
         print(line)
     if extra:
         print(extra)
+    if eff_line:
+        print(eff_line)
     if args.render:
         render(folder, args.puppeteer_config)
     return 0
