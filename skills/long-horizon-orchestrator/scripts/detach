@@ -22,7 +22,116 @@ if sys.version_info < (3, 9):    # the oldest Python its checks run on: macOS's 
           "python3 (on a Mac, Homebrew's), and over SSH through the login shell (zsh -l)", file=sys.stderr)
     sys.exit(69)
 
+import json
+import os
+import shutil
+import stat
 import subprocess
+import tempfile
+
+
+def _write_handoff_atomic(path: str, data: dict) -> None:
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    base = os.path.basename(path)
+    existing_mode = None
+    try:
+        existing_mode = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        pass
+    fd = None
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{base}.", suffix=".tmp", dir=parent)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = None
+            json.dump(data, fh)
+            fh.flush()
+            if existing_mode is not None:
+                os.fchmod(fh.fileno(), existing_mode)
+        os.replace(tmp, path)
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        raise
+
+
+def _spawn_with_handoff(argv: list, handoff_path: str) -> int:
+    """Record the detached child's PID in handoff_path before releasing the child to exec argv,
+    so a kill before the handoff is on disk causes the child to exit without execing argv."""
+    if not shutil.which(argv[0]):
+        print(f"detach: can't start {argv[0]}: No such file or directory", file=sys.stderr)
+        return 127
+    try:
+        with open(handoff_path, encoding="utf-8") as fh:
+            handoff = json.load(fh)
+        if not isinstance(handoff, dict):
+            handoff = {}
+    except (OSError, ValueError):
+        handoff = {}
+    go_r, go_w = os.pipe()
+    err_r, err_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(go_w)
+        os.close(err_r)
+        try:
+            os.setsid()
+            devnull = os.open(os.devnull, os.O_RDWR)
+            for target_fd in (0, 1, 2):
+                os.dup2(devnull, target_fd)
+            if devnull > 2:
+                os.close(devnull)
+            go = os.read(go_r, 1)
+            os.close(go_r)
+            if go != b"1":
+                os._exit(0)
+            os.execvp(argv[0], argv)
+        except OSError as error:
+            msg = (error.strerror or str(error)).encode("utf-8", errors="replace")[:400]
+            try:
+                os.write(err_w, msg)
+            except OSError:
+                pass
+            os._exit(127)
+        os._exit(127)
+    os.close(go_r)
+    os.close(err_w)
+    try:
+        handoff["new_pid"] = pid
+        handoff.setdefault("new_lstart", "")
+        handoff["new_fmt"] = "c-utc"
+        _write_handoff_atomic(handoff_path, handoff)
+    except OSError as error:
+        os.close(go_w)
+        os.close(err_r)
+        print(f"detach: couldn't record handoff {handoff_path}: {error.strerror or error}", file=sys.stderr)
+        return 1
+    try:
+        os.write(go_w, b"1")
+    finally:
+        os.close(go_w)
+    err_bytes = b""
+    try:
+        while True:
+            chunk = os.read(err_r, 512)
+            if not chunk:
+                break
+            err_bytes += chunk
+    finally:
+        os.close(err_r)
+    if err_bytes:
+        print(f"detach: can't start {argv[0]}: {err_bytes.decode('utf-8', errors='replace')}", file=sys.stderr)
+        return 127
+    print(pid, flush=True)
+    return 0
 
 
 def main(argv: list[str]) -> int:
@@ -34,6 +143,9 @@ def main(argv: list[str]) -> int:
     if not argv:
         print("detach: no command given; usage: detach <command> [<argument> ...]", file=sys.stderr)
         return 64
+    handoff_path = os.environ.get("DETACH_HANDOFF_FILE")
+    if handoff_path:
+        return _spawn_with_handoff(argv, handoff_path)
     try:
         child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  start_new_session=True, close_fds=True)

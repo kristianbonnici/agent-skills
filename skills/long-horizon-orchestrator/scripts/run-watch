@@ -1199,6 +1199,7 @@ def usable(payload, name: str) -> bool:
             and strings(payload.get("blind", [])) and strings(payload.get("times", []))
             and isinstance(payload.get("once", []), list) and len(payload.get("once", [])) <= ONCE_KEPT
             and all(strings(p) and len(p) == 2 and ONCE_ID.fullmatch(p[0]) for p in payload.get("once", []))
+            and strings(payload.get("cleanup_eligible", []))
             and isinstance(payload.get("summary", {}), dict))
 
 
@@ -1536,9 +1537,11 @@ def main(argv: list[str]) -> int:
     if watch.get("repo"):
         run_paths.append(watch["repo"])
     task_procs = {}
+    direct_task_roots = {}
     for tid, task in tasks.items():
         folders = (task["worktree"], os.path.join(run_dir, tid))
         roots = [pid for pid, c in cwd.items() if any(inside(c, f) for f in folders) and pid in procs]
+        direct_task_roots[tid] = roots
         task_procs[tid] = descendants(roots, kids)
     runs_own = set().union(*task_procs.values()) if task_procs else set()
     for pid, p in procs.items():
@@ -2100,10 +2103,21 @@ def main(argv: list[str]) -> int:
                 cleanup_seen.pop(tid, None)
                 continue
             task_run_dir = os.path.join(run_dir, tid)
-            named_pids = [q for q, p in procs.items() if q not in infra_pids
-                          and (names_path(p["args"], wt) or names_path(p["args"], task_run_dir))]
-            mpids = (task_procs.get(tid, set()) | descendants(named_pids, kids)) & set(procs) - infra_pids
-            has_live_work = any((not agent_cli(procs[p])) or recent_cpu(p) >= BUSY_SHARE or gpu_moved(p) for p in mpids)
+            # Use only task-specific ownership (cwd or args naming worktree/task folder), never the ±30s
+            # Codex app-server start-time heuristic, and ignore idle agent sessions and their idle children
+            # (such as idle MCP/language servers) so an unsettled thread does not suppress cleanup forever.
+            cwd_roots = {p for p in direct_task_roots.get(tid, ()) if p in procs and p not in infra_pids}
+            named_roots = {q for q, p in procs.items() if q not in infra_pids
+                           and (names_path(p["args"], wt) or names_path(p["args"], task_run_dir))}
+            owned_roots = cwd_roots | named_roots
+            agent_roots = {p for p in owned_roots if agent_cli(procs[p])}
+            agent_tree = (descendants(agent_roots, kids) & set(procs)) - infra_pids
+            standalone_roots = owned_roots - agent_roots - agent_tree
+            has_live_work = bool(standalone_roots) or any(
+                recent_cpu(p) >= BUSY_SHARE or gpu_moved(p)
+                or (not agent_cli(procs[p]) and (names_path(procs[p]["args"], wt) or names_path(procs[p]["args"], task_run_dir)))
+                for p in agent_tree
+            )
             if has_live_work:
                 cleanup_seen.pop(tid, None)
                 continue
@@ -2148,6 +2162,8 @@ def main(argv: list[str]) -> int:
         cleanup_told.clear()
         cleanup_seen.clear()
 
+    remote_cleanup_eligible: dict[str, set[str] | None] = {}
+
     def cleanup_line_valid(line: str) -> bool:
         if not line.startswith("cleanup "):
             return True
@@ -2161,7 +2177,17 @@ def main(argv: list[str]) -> int:
         tid = parts[1].rstrip(":")
         if as_computer is None and len(parts) >= 4 and parts[2] == "on":
             tinfo = all_tasks.get(tid)
-            return isinstance(tinfo, dict) and tinfo.get("status") == "merged" and not tinfo.get("cleaned")
+            if not (isinstance(tinfo, dict) and tinfo.get("status") == "merged" and not tinfo.get("cleaned")):
+                return False
+            host = parts[3].rstrip(":")
+            matched_host = next((rn for rn in remote_cleanup_eligible if rn.casefold() == host.casefold()), None)
+            if matched_host is not None:
+                elig = remote_cleanup_eligible[matched_host]
+                if elig is not None:
+                    return tid in elig
+            elif any(rn.casefold() == host.casefold() for rn in remote):
+                return False
+            return True
         return tid in cleanup_eligible
 
     # The other computers' checks: their lines, each naming the computer, their times for times.log, and
@@ -2175,6 +2201,8 @@ def main(argv: list[str]) -> int:
             jobs[name][0].join(SSH_S + 10)
         payload, why = (None, cfg["error"]) if "error" in cfg else remote_result(name, cfg, dict(jobs[name][1]))
         if payload is not None:
+            remote_cleanup_eligible[name] = (set(payload["cleanup_eligible"])
+                                             if "cleanup_eligible" in payload else None)
             if why:
                 lines.append(f"note on {name}: {why}")
             # one-time lines come until the result carrying them arrives here: those this wake's ack named
@@ -2202,6 +2230,7 @@ def main(argv: list[str]) -> int:
                                       and (v is None or (isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v < 1e6)))
                                       or (k in ("keep_awake", "sampler") and v in ("up", "DOWN", "none"))}}
             continue
+        remote_cleanup_eligible[name] = set()
         running_there = sorted(t for t, v in mine.items() if v.get("status", "running") == "running")
         lines.append(f"unreachable {name}: {why}; " + (f"its running tasks ({', '.join(running_there)}) are blind this wake: read "
                      "their threads (with its environmentId)" if running_there else "no task of the run is running there") +
@@ -2265,9 +2294,22 @@ def main(argv: list[str]) -> int:
         # A watch.json with no "ack" (an orchestrator's run-watch older than 5.10.1, or a hand run) gets every
         # line in "lines", as before, and leaves the pending ones as they are.
         ack = {a for a in watch["ack"] if isinstance(a, str)} if isinstance(watch.get("ack"), list) else set()
-        once = [p for p in (state.get("once") if isinstance(state.get("once"), list) else [])
-                if isinstance(p, list) and len(p) == 2 and all(isinstance(x, str) for x in p) and ONCE_ID.fullmatch(p[0])
-                and p[0] not in ack and cleanup_line_valid(p[1])]   # only what the orchestrator's run-watch will read (a damaged or stale entry is left out)
+        once = []
+        for p in (state.get("once") if isinstance(state.get("once"), list) else []):
+            if not (isinstance(p, list) and len(p) == 2 and all(isinstance(x, str) for x in p) and ONCE_ID.fullmatch(p[0])):
+                continue
+            if p[0] in ack:
+                continue
+            if not cleanup_line_valid(p[1]):
+                parts_drop = p[1].split()
+                if len(parts_drop) >= 2:
+                    cleanup_told.pop(parts_drop[1].rstrip(":"), None)
+                continue
+            once.append(p)
+        if cleanup_told:
+            state["cleanup_told"] = cleanup_told
+        else:
+            state.pop("cleanup_told", None)
         seq = state.get("once_seq")
         seq = seq if isinstance(seq, int) and not isinstance(seq, bool) and 0 <= seq < 10 ** 8 else 0   # IDs stay ONCE_ID-shaped
         every = [] if "ack" in watch else lines
@@ -2290,7 +2332,7 @@ def main(argv: list[str]) -> int:
         try:   # out to the orchestrator before the state marks anything told; if it can't be, nothing is saved
             print(REMOTE_MARK + json.dumps({"protocol": REMOTE_PROTOCOL, "computer": as_computer, "lines": every,
                                             "once": once, "blind": sorted(blind_told), "summary": summary,
-                                            "times": times}), flush=True)
+                                            "times": times, "cleanup_eligible": sorted(cleanup_eligible)}), flush=True)
         except OSError:
             return 0
         signal.alarm(0)   # it went out: the state is saved whatever the time
@@ -2300,9 +2342,20 @@ def main(argv: list[str]) -> int:
             print(f"note: couldn't write {state_path}: {e}", file=sys.stderr)
     else:
         # Pending local one-time lines from an earlier interrupted heartbeat/watcher stay queued until delivered.
-        prev_once = [p for p in (state.get("local_once") if isinstance(state.get("local_once"), list) else [])
-                     if isinstance(p, list) and len(p) == 2 and all(isinstance(x, str) for x in p) and ONCE_ID.fullmatch(p[0])
-                     and cleanup_line_valid(p[1])]
+        prev_once = []
+        for p in (state.get("local_once") if isinstance(state.get("local_once"), list) else []):
+            if not (isinstance(p, list) and len(p) == 2 and all(isinstance(x, str) for x in p) and ONCE_ID.fullmatch(p[0])):
+                continue
+            if not cleanup_line_valid(p[1]):
+                parts_drop = p[1].split()
+                if len(parts_drop) >= 2 and not (len(parts_drop) >= 4 and parts_drop[2] == "on"):
+                    cleanup_told.pop(parts_drop[1].rstrip(":"), None)
+                continue
+            prev_once.append(p)
+        if cleanup_told:
+            state["cleanup_told"] = cleanup_told
+        else:
+            state.pop("cleanup_told", None)
         out_lines = [line for _, line in prev_once] + lines
         defer_ack_path = os.environ.get("RUN_WATCH_DEFER_ACK")
         if defer_ack_path:
