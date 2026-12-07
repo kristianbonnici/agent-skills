@@ -18,11 +18,13 @@ Inputs inspected (missing optional files are recorded as coverage gaps, never fa
   - Every collected remote <run directory>/computers/<computer>/**/review*/review.json
 
 Anomaly categories:
-  - reviewer-tail       round wall-clock exceeds slowest paid reviewer by > 2.0m
+  - reviewer-tail       round wall-clock exceeds slowest paid reviewer by > 2.0m, or one paid
+                        reviewer took >= 3x and > 5.0m longer than the round's 2nd-slowest paid one
   - zero-yield-slot     optional/free reviewer in a >=3-paid Deep round added > 2.0m tail
                         latency or spent >= 2.0m in a launched skipped attempt for 0 unique blockers
-  - gate-churn          stopped or >=3-round gate (with round-by-round blocker titles inline and
-                        >=3-round same-finding blocker recurrence highlights), non-blocker cap
+  - gate-churn          stopped or >=3-round gate (with round-by-round blocker titles inline,
+                        >=3-round same-finding blocker recurrence highlights and the round-1
+                        follow-ups fixed mid-gate), non-blocker cap
                         breach (gate >= 8.16.0, matching review-records), historical extra
                         zero-blocker round, or post-gate rework folder (review-fixup*, review-split*)
   - cost-or-task-outlier  review share >= 35% of complete run cost, review > task cost on >= 2
@@ -92,6 +94,8 @@ CATEGORY_ORDER = (
 )
 
 TAIL_THRESHOLD_MIN = 2.0
+PAID_SKEW_RATIO = 3.0
+PAID_SKEW_MIN = 5.0
 SKIPPED_MIN_THRESHOLD = 2.0
 REVIEW_COST_SHARE_THRESHOLD = 0.35
 SINGLE_TASK_SHARE_THRESHOLD = 0.40
@@ -432,7 +436,7 @@ def validate_review_record(record: object) -> str | None:
             return f'reviewer "{rev["name"]}" has invalid minutes'
         if "provider_instance" in rev and not non_empty_text(rev["provider_instance"]):
             return f'reviewer "{rev["name"]}" has invalid provider_instance'
-        if "round_minutes" in rev:
+        if rev.get("round_minutes") is not None:   # null means not recorded, as review-records reads it
             rrm = rev["round_minutes"]
             if not isinstance(rrm, dict) or not all(isinstance(k, str) and is_minutes(v) for k, v in rrm.items()):
                 return f'reviewer "{rev["name"]}" has invalid round_minutes'
@@ -545,6 +549,10 @@ def analyze_gate(
     skipped = record.get("skipped") or []
     round_minutes = record.get("round_minutes") or {}
 
+    def tier(entry: dict) -> str:
+        """The gate's one paid/free/other classification of a reviewer or skipped entry."""
+        return classify_reviewer(entry["name"], entry.get("provider_instance"), gate_tuple, level)
+
     rev_rounds = {r["name"]: r["rounds"] for r in reviewers}
     rev_numbered = {name: {x for x in rs if is_pos_int(x)} for name, rs in rev_rounds.items()}
     numbered_rounds = sorted({r for rs in rev_numbered.values() for r in rs})
@@ -608,7 +616,7 @@ def analyze_gate(
         paid_in_round = [
             rev for rev in reviewers
             if r_match in rev["rounds"]
-            and classify_reviewer(rev["name"], rev.get("provider_instance"), gate_tuple, level) == "paid"
+            and tier(rev) == "paid"
         ]
         if not paid_in_round:
             continue
@@ -625,7 +633,7 @@ def analyze_gate(
         for rev in reviewers:
             if r_match not in rev["rounds"]:
                 continue
-            r_class = classify_reviewer(rev["name"], rev.get("provider_instance"), gate_tuple, level)
+            r_class = tier(rev)
             if r_class == "paid":
                 continue
             np_mins, np_exact = reviewer_round_minutes(rev, r_match)
@@ -681,6 +689,7 @@ def analyze_gate(
                     f"({bound_prefix}+{fmt_min(stretch)} tail stretch){tail_note}"
                 ),
                 "details": {
+                    "reason": "round_stretch",
                     "task": task,
                     "gate_folder": gate_folder,
                     "computer": computer,
@@ -707,6 +716,58 @@ def analyze_gate(
                     f"{r_label} ({fmt_min(r_mins)}) tail beyond slowest paid cannot be bounded",
                 ))
 
+    # --- 1a'. reviewer-tail: one paid reviewer >= 3x and > 5m slower than the 2nd-slowest paid ----
+    # The slow reviewer needs exact minutes for the round; every other paid reviewer needs exact
+    # minutes or a gate-wide upper bound (so the comparison never overstates the gap).
+    for r in numbered_rounds:
+        paid_timings = [(rev, *reviewer_round_minutes(rev, r)) for rev in reviewers
+                        if r in rev["rounds"] and tier(rev) == "paid"]
+        if len(paid_timings) < 2 or any(m is None for _, m, _ in paid_timings):
+            continue
+        exact = [(rev, float(m)) for rev, m, ex in paid_timings if ex]  # type: ignore[arg-type]
+        if not exact:
+            continue
+        slow_rev, slow_min = max(exact, key=lambda x: x[1])
+        others = [(rev, float(m), ex) for rev, m, ex in paid_timings if rev is not slow_rev]  # type: ignore[arg-type]
+        second_rev, second_min, second_exact = max(others, key=lambda x: x[1])
+        if slow_min < PAID_SKEW_RATIO * second_min or slow_min - second_min <= PAID_SKEW_MIN:
+            continue
+        slow_canon = reviewer_key(slow_rev["name"])
+        unique_in_round = sum(
+            1 for info in numbered_blockers.get(r, {}).values()
+            if {reviewer_key(n) for n in info["reviewers"]} == {slow_canon}
+        )
+        unique_in_gate = unique_blockers_by_canon.get(slow_canon, 0)
+        second_str = fmt_min(second_min) if second_exact else f"<= {fmt_min(second_min)} (gate-wide)"
+        ratio_str = f"{slow_min / second_min:.1f}x" if second_min > 0 else "vs 0m"
+        anomalies.append({
+            "category": "reviewer-tail",
+            "severity": "warning",
+            "round": run_round,
+            "subject": f"{subject} (round {r})",
+            "source": rel_path,
+            "message": (
+                f"paid reviewer {slow_rev['name']} took {fmt_min(slow_min)} in round {r} vs {second_str} for "
+                f"2nd-slowest paid {second_rev['name']} ({ratio_str}, +{fmt_min(slow_min - second_min)}); "
+                f"unique blockers: {unique_in_round} in round {r}, {unique_in_gate} in gate"
+            ),
+            "details": {
+                "reason": "paid_reviewer_skew",
+                "task": task,
+                "gate_folder": gate_folder,
+                "computer": computer,
+                "source": rel_path,
+                "round": r,
+                "reviewer": slow_rev["name"],
+                "reviewer_minutes": round(slow_min, 1),
+                "second_reviewer": second_rev["name"],
+                "second_minutes": round(second_min, 1),
+                "second_exact": second_exact,
+                "unique_blockers_round": unique_in_round,
+                "unique_blockers_gate": unique_in_gate,
+            },
+        })
+
     # --- 1b. zero-yield-slot (>=3-paid Deep rounds) ---------------------------------------------
     if level == "deep":
         deep_3paid_rounds: list[int] = []
@@ -714,7 +775,7 @@ def analyze_gate(
             paid_in_r = [
                 rev for rev in reviewers
                 if r in rev["rounds"]
-                and classify_reviewer(rev["name"], rev.get("provider_instance"), gate_tuple, level) == "paid"
+                and tier(rev) == "paid"
             ]
             paid_canons = {reviewer_key(rev["name"]) for rev in paid_in_r}
             if len(paid_canons) < 3:
@@ -731,7 +792,7 @@ def analyze_gate(
             for rev in reviewers:
                 if r not in rev["rounds"]:
                     continue
-                if classify_reviewer(rev["name"], rev.get("provider_instance"), gate_tuple, level) != "free":
+                if tier(rev) != "free":
                     continue
                 canon = reviewer_key(rev["name"])
                 if unique_blockers_by_canon.get(canon, 0) > 0:
@@ -809,7 +870,7 @@ def analyze_gate(
             for s in skipped:
                 if s.get("launched") is False:
                     continue
-                if classify_reviewer(s["name"], s.get("provider_instance"), gate_tuple, level) != "free":
+                if tier(s) != "free":
                     continue
                 if not is_minutes(s.get("minutes")):
                     continue
@@ -913,6 +974,9 @@ def analyze_gate(
             if recurring_blockers
             else ""
         )
+        # round-1 follow-ups fixed alongside round-1 blockers (looks are cap breaches, counted in 2b)
+        r1_fixed = sum(1 for (fr, _), info in fixed_fu_entries.items() if fr == 1 and info["numbered"])
+        r1_str = f" (R1 follow-ups fixed: {r1_fixed})" if r1_fixed else ""
         sev = "high" if (result == "stopped" or any(rb["max_consecutive"] >= 3 for rb in recurring_blockers)) else "warning"
         anomalies.append({
             "category": "gate-churn",
@@ -922,7 +986,7 @@ def analyze_gate(
             "source": rel_path,
             "message": (
                 f"{level.capitalize()} gate {why_trigger} (result={result}); "
-                f"blocker counts: {progression}{recur_str}{note_str}"
+                f"blocker counts: {progression}{r1_str}{recur_str}{note_str}"
             ),
             "details": {
                 "reason": "stopped_or_multi_round",
@@ -934,6 +998,7 @@ def analyze_gate(
                 "result": result,
                 "numbered_rounds": len(numbered_rounds),
                 "blocker_progression": progression,
+                "r1_follow_ups_fixed": r1_fixed,
                 "note": note,
                 "recurring_blockers": recurring_blockers,
                 "blockers_by_round": blockers_by_round,
