@@ -87,6 +87,7 @@ legacy.pop("round_minutes", None)
 for rev in legacy["reviewers"]:
     rev.pop("provider_instance", None)
     rev.pop("minutes", None)
+    rev.pop("round_minutes", None)
 for skip in legacy["skipped"]:
     skip.pop("provider_instance", None)
     skip.pop("minutes", None)
@@ -1683,6 +1684,211 @@ assert "Non-blocker cap exceeded (review.json only): 3 gates (2 extra rounds aft
 t818_json = json.loads(subprocess.run([sys.executable, "-I", script, "totals", "--json"], capture_output=True, text=True, env=env818, timeout=60).stdout)
 assert t818_json["gates"] == 4 and t818_json["from"] == {"review.json": 4, "handoff tables": 0}, t818_json
 assert t818_json["non_blocker_cap"] == {"gates": 3, "extra_rounds": 2, "fixed_follow_ups": 2}, t818_json
+
+# 12. 8.21.0 per-pass reviewers[].round_minutes validation and totals fallback (L-KAJ2).
+rev_rm_ok = copy.deepcopy(example)
+rev_rm_ok["reviewers"][0]["round_minutes"] = {"1": 0, "2": 2.5, "visual look": 1.5, "rebase look": 1.0,
+                                              "second opinion": 0.5, "reply": 0.2}
+rev_rm_ok["reviewers"][1]["round_minutes"] = None
+rev_rm_ok["reviewers"][2]["round_minutes"] = {}
+rev_rm_dir = save(os.path.join(work, "rev-rm-ok"), rev_rm_ok)
+assert run("table", rev_rm_dir).returncode == 0
+assert run("check-next", rev_rm_dir).returncode in (0, 1)
+
+# Rejected reviewers[].round_minutes shapes (type, bad keys, bad values, raw JSON NaN/Infinity) fail both table and check-next.
+for label, bad_rm, expected_msg in (
+    ("list", [4.2], '"round_minutes" isn\'t an object mapping rounds to minutes'),
+    ("bool", True, '"round_minutes" isn\'t an object mapping rounds to minutes'),
+    ("int", 5, '"round_minutes" isn\'t an object mapping rounds to minutes'),
+    ("str", "1: 4.2", '"round_minutes" isn\'t an object mapping rounds to minutes'),
+    ("bad-key-empty", {"": 1}, '"round_minutes" key "" isn\'t a round number or named look'),
+    ("bad-key-zero", {"0": 1}, '"round_minutes" key "0" isn\'t a round number or named look'),
+    ("bad-key-neg", {"-1": 1}, '"round_minutes" key "-1" isn\'t a round number or named look'),
+    ("bad-key-leading0", {"01": 1}, '"round_minutes" key "01" isn\'t a round number or named look'),
+    ("bad-key-float", {"1.5": 1}, '"round_minutes" key "1.5" isn\'t a round number or named look'),
+    ("bad-key-label", {"round 1": 1}, '"round_minutes" key "round 1" isn\'t a round number or named look'),
+    ("bad-key-unicode", {"1\u0660": 1}, "isn't a round number or named look"),
+    ("bad-key-space-look", {" visual look ": 1}, "isn't a round number or named look"),
+    ("bad-val-neg", {"1": -0.1}, '"round_minutes"["1"] isn\'t a number of minutes'),
+    ("bad-val-bool-t", {"1": True}, '"round_minutes"["1"] isn\'t a number of minutes'),
+    ("bad-val-bool-f", {"1": False}, '"round_minutes"["1"] isn\'t a number of minutes'),
+    ("bad-val-str", {"1": "4.2"}, '"round_minutes"["1"] isn\'t a number of minutes'),
+    ("bad-val-none", {"1": None}, '"round_minutes"["1"] isn\'t a number of minutes'),
+    ("bad-val-over", {"1": 10001}, '"round_minutes"["1"] isn\'t a number of minutes'),
+    ("bad-val-huge", {"1": 10 ** 400}, '"round_minutes"["1"] isn\'t a number of minutes'),
+):
+    bad_rec = copy.deepcopy(example)
+    bad_rec["reviewers"][0]["round_minutes"] = bad_rm
+    bad_dir = save(os.path.join(work, "bad", f"rev-rm-{label}"), bad_rec)
+    for cmd in ("table", "check-next"):
+        res = run(cmd, bad_dir)
+        assert res.returncode == 64 and res.stdout == "" and expected_msg in res.stderr, (label, cmd, res.returncode, res.stderr)
+
+for nonfinite in ("NaN", "Infinity", "-Infinity"):
+    nf_rev = copy.deepcopy(clean)
+    nf_dir = save(os.path.join(work, "bad", f"rev-rm-nf-{nonfinite}"), nf_rev)
+    raw = json.dumps(nf_rev).replace('"rounds": [1]', f'"rounds": [1], "round_minutes": {{"1": {nonfinite}}}')
+    write(os.path.join(nf_dir, "review.json"), raw)
+    for cmd in ("table", "check-next"):
+        res = run(cmd, nf_dir)
+        assert res.returncode == 64 and '"round_minutes"["1"] isn\'t a number of minutes' in res.stderr, (nonfinite, cmd, res.stderr)
+
+# Totals: uses reviewers[].minutes when present (no double counting with round_minutes), falls back to summing
+# reviewers[].round_minutes when minutes is omitted, ignores null/empty round_minutes and reply-only reviewers.
+state821 = os.path.join(work, "state-821")
+env821 = dict(os.environ, XDG_STATE_HOME=state821)
+t821 = copy.deepcopy(clean)
+t821["gate"], t821["date"], t821["round_minutes"] = "8.21.0", "2026-12-07", {"1": 6.0, "2": 2.0}
+t821["reviewers"] = [
+    {"name": "Codex GPT-6.2 Sol, medium", "minutes": 7.5, "round_minutes": {"1": 5.0, "2": 2.5},
+     "rounds": [1, 2], "reports": ["round-1-sol.md", "round-2-sol.md"]},
+    {"name": "Claude Sonnet 5.5, high", "round_minutes": {"1": 4.2, "2": 1.3},
+     "rounds": [1, 2], "reports": ["round-1-sonnet.md", "round-2-sonnet.md"]},
+    {"name": "Claude Opus 5.5, high", "round_minutes": None,
+     "rounds": [1], "reports": ["round-1-opus.md"]},
+    {"name": "Gemini 4 Neon, xhigh", "round_minutes": {},
+     "rounds": [1], "reports": ["round-1-neon.md"]},
+    {"name": "Gemini 4 Neon, high", "round_minutes": {"reply": 1.0},
+     "rounds": ["reply"], "reports": ["reply-1-neon.md"]},
+]
+save(os.path.join(state821, "agent-skills", "review-gate", "20261207-0100-app"), t821)
+tot821 = json.loads(subprocess.run([sys.executable, "-I", script, "totals", "--json"],
+                                   capture_output=True, text=True, env=env821, timeout=60).stdout)
+assert tot821["durations"]["reviewers"] == {
+    "GPT-6.2 Sol": {"reviews": 1, "total_minutes": 7.5},
+    "Claude Sonnet 5.5": {"reviews": 1, "total_minutes": 5.5},
+}, tot821["durations"]
+
+# 13. 8.21.0 mechanical 3-consecutive-round same-finding blocker stop in check-next (L-KAJ2).
+sol_r1234 = {"name": "Codex GPT-6.2 Sol, medium", "rounds": [1, 2, 3, 4],
+             "reports": [f"round-{i}-sol.md" for i in (1, 2, 3, 4)]}
+sonnet_r1234 = {"name": "Claude Sonnet 5.5, high", "rounds": [1, 2, 3, 4],
+                "reports": [f"round-{i}-sonnet.md" for i in (1, 2, 3, 4)]}
+
+def blk(fid, rnd, rev=None, tag="blocker", rtag="blocker", commit=None, why=None, reply=None, look=None):
+    entry = {"id": fid, "round": rnd, "reviewer": rev or sol_r1234["name"], "reviewer_tag": rtag,
+             "tag": tag, "checked": "test", "title": f"Finding {fid} in round {rnd}"}
+    if commit is not None:
+        entry["commit"] = commit
+    if why is not None:
+        entry["why"] = why
+    if reply is not None:
+        entry["reply"] = reply
+    if look is not None:
+        entry["look"] = look
+    return entry
+
+# 13a. Falling total blockers (5 -> 3 -> 2 -> 1), but finding #20 is a blocker in R2, R3, R4 -> STOP!
+rec_3consec = base_cap([sol_r1234], [
+    blk(1, 1, commit="0000001"), blk(2, 1, commit="0000002"), blk(3, 1, commit="0000003"),
+    blk(4, 1, commit="0000004"), blk(5, 1, commit="0000005"),
+    blk(20, 2, commit="0000020"), blk(6, 2, commit="0000006"), blk(7, 2, commit="0000007"),
+    blk(20, 3, commit="0000021"), blk(8, 3, commit="0000008"),
+    blk(20, 4),
+], result="in progress")
+rec_3consec["gate"] = "8.21.0"
+cn_3c = run("check-next", save(os.path.join(work, "cap", "recur-3-falling"), rec_3consec))
+assert cn_3c.returncode == 1 and cn_3c.stdout.startswith("STOP:") and \
+    "finding #20 was a blocker in 3 consecutive numbered rounds (rounds 2, 3, 4)" in cn_3c.stdout and \
+    "did not fall" not in cn_3c.stdout, (cn_3c.returncode, cn_3c.stdout)
+diag_3c = module.cap_diagnostics(rec_3consec)
+assert diag_3c["non_decreasing_rounds"] == [] and diag_3c["recurring_blockers"] == [(20, [2, 3, 4])], diag_3c
+# Finalized as "stopped": table succeeds cleanly with no non-blocker cap breach.
+rec_3c_stopped = copy.deepcopy(rec_3consec)
+rec_3c_stopped["result"] = "stopped"
+tb_3c = run("table", save(os.path.join(work, "cap", "recur-3-stopped"), rec_3c_stopped))
+assert tb_3c.returncode == 0 and "*Non-blocker cap exceeded:" not in tb_3c.stdout, (tb_3c.returncode, tb_3c.stdout, tb_3c.stderr)
+
+# 13b. 4 consecutive rounds (R1..R4) on finding #20 reports it ONCE with the full 4-round streak.
+rec_4consec = base_cap([sol_r1234], [
+    blk(20, 1, commit="0000010"), blk(1, 1, commit="0000001"), blk(2, 1, commit="0000002"), blk(3, 1, commit="0000003"),
+    blk(20, 2, commit="0000011"), blk(4, 2, commit="0000004"), blk(5, 2, commit="0000005"),
+    blk(20, 3, commit="0000012"), blk(6, 3, commit="0000006"),
+    blk(20, 4),
+], result="in progress")
+cn_4c = run("check-next", save(os.path.join(work, "cap", "recur-4-streak"), rec_4consec))
+assert cn_4c.returncode == 1 and cn_4c.stdout.count("finding #20") == 1 and \
+    "finding #20 was a blocker in 4 consecutive numbered rounds (rounds 1, 2, 3, 4)" in cn_4c.stdout, (cn_4c.returncode, cn_4c.stdout)
+
+# 13c. Non-consecutive rounds (R1, R3, R4 — absent in R2) while total blockers fall (5 -> 3 -> 2 -> 1) -> OK!
+rec_nonconsec = base_cap([sol_r1234], [
+    blk(20, 1, commit="0000020"), blk(1, 1, commit="0000001"), blk(2, 1, commit="0000002"),
+    blk(3, 1, commit="0000003"), blk(4, 1, commit="0000004"),
+    blk(5, 2, commit="0000005"), blk(6, 2, commit="0000006"), blk(7, 2, commit="0000007"),
+    blk(20, 3, commit="0000021"), blk(8, 3, commit="0000008"),
+    blk(20, 4),
+], result="in progress")
+cn_nc = run("check-next", save(os.path.join(work, "cap", "recur-nonconsec-ok"), rec_nonconsec))
+assert cn_nc.returncode == 0 and cn_nc.stdout.startswith("OK: round 4 has 1 blocker"), (cn_nc.returncode, cn_nc.stdout)
+assert module.cap_diagnostics(rec_nonconsec)["recurring_blockers"] == []
+
+# 13d. Finding downgraded to follow-up across R1, R2, R3 (even when reviewer_tag=="blocker") does NOT trigger stop.
+rec_fu_3 = base_cap([sol_r123], [
+    blk(1, 1, commit="0000001"), blk(2, 1, commit="0000002"), blk(3, 1, commit="0000003"),
+    blk(20, 1, tag="follow-up", rtag="blocker", why="Corner case", reply="holds"),
+    blk(4, 2, commit="0000004"), blk(5, 2, commit="0000005"),
+    blk(20, 2, tag="follow-up", rtag="blocker", why="Corner case", reply="holds"),
+    blk(6, 3),
+    blk(20, 3, tag="follow-up", rtag="blocker", why="Corner case"),
+], result="in progress")
+cn_fu3 = run("check-next", save(os.path.join(work, "cap", "recur-followup-ok"), rec_fu_3))
+assert cn_fu3.returncode == 0 and cn_fu3.stdout.startswith("OK: round 3 has 1 blocker"), (cn_fu3.returncode, cn_fu3.stdout)
+assert module.cap_diagnostics(rec_fu_3)["recurring_blockers"] == []
+
+# 13e. Multiple reviewers raising #20 in R1 and R2 is only 2 consecutive rounds -> OK;
+#      two distinct findings (#7 and #20) both in R1, R2, R3 report both deterministically.
+rec_two_revs = base_cap([sol_r12, {"name": "Claude Sonnet 5.5, high", "rounds": [1, 2],
+                                   "reports": ["round-1-sonnet.md", "round-2-sonnet.md"]}], [
+    blk(20, 1, rev=sol_r12["name"], commit="0000001"),
+    blk(20, 1, rev="Claude Sonnet 5.5, high", commit="0000001"),
+    blk(1, 1, rev=sol_r12["name"], commit="0000002"),
+    blk(20, 2, rev=sol_r12["name"]),
+    blk(20, 2, rev="Claude Sonnet 5.5, high"),
+], result="in progress")
+cn_2rev = run("check-next", save(os.path.join(work, "cap", "recur-two-revs-ok"), rec_two_revs))
+assert cn_2rev.returncode == 0 and cn_2rev.stdout.startswith("OK: round 2 has 1 blocker"), (cn_2rev.returncode, cn_2rev.stdout)
+
+rec_two_fids = base_cap([sol_r123], [
+    blk(20, 1, commit="0000001"), blk(7, 1, commit="0000001"), blk(1, 1, commit="0000001"), blk(2, 1, commit="0000001"),
+    blk(20, 2, commit="0000002"), blk(7, 2, commit="0000002"), blk(3, 2, commit="0000002"),
+    blk(20, 3), blk(7, 3),
+], result="in progress")
+cn_2fid = run("check-next", save(os.path.join(work, "cap", "recur-two-fids"), rec_two_fids))
+assert cn_2fid.returncode == 1 and "finding #7 was a blocker in 3 consecutive numbered rounds (rounds 1, 2, 3)" in cn_2fid.stdout and \
+    "finding #20 was a blocker in 3 consecutive numbered rounds (rounds 1, 2, 3)" in cn_2fid.stdout, (cn_2fid.returncode, cn_2fid.stdout)
+
+# 13f. Skipped visual-look integer: numbered rounds [1, 3, 4] are 3 consecutive numbered rounds -> STOP;
+#      visual look (round 2) + numbered rounds [3, 4] is only 2 numbered rounds -> OK.
+rec_skip_vis_stop = base_cap(
+    [{"name": "Claude Sonnet 5.5, high", "rounds": [1, "visual look", 3, 4],
+      "reports": ["round-1-sonnet.md", "look-1-sonnet.md", "round-3-sonnet.md", "round-4-sonnet.md"]}],
+    [
+        blk(20, 1, rev="Claude Sonnet 5.5, high", commit="0000001"),
+        blk(1, 1, rev="Claude Sonnet 5.5, high", commit="0000001"),
+        blk(2, 1, rev="Claude Sonnet 5.5, high", commit="0000001"),
+        blk(99, 2, rev="Claude Sonnet 5.5, high", commit="0000002", look="visual look"),
+        blk(20, 3, rev="Claude Sonnet 5.5, high", commit="0000003"),
+        blk(3, 3, rev="Claude Sonnet 5.5, high", commit="0000003"),
+        blk(20, 4, rev="Claude Sonnet 5.5, high"),
+    ],
+    result="in progress",
+)
+cn_sv_stop = run("check-next", save(os.path.join(work, "cap", "recur-skip-vis-stop"), rec_skip_vis_stop))
+assert cn_sv_stop.returncode == 1 and "finding #20 was a blocker in 3 consecutive numbered rounds (rounds 1, 3, 4)" in cn_sv_stop.stdout, (cn_sv_stop.returncode, cn_sv_stop.stdout)
+
+rec_vis_not_num = base_cap(
+    [{"name": "Claude Sonnet 5.5, high", "rounds": [1, "visual look", 3, 4],
+      "reports": ["round-1-sonnet.md", "look-1-sonnet.md", "round-3-sonnet.md", "round-4-sonnet.md"]}],
+    [
+        blk(20, 2, rev="Claude Sonnet 5.5, high", commit="0000001", look="visual look"),
+        blk(20, 3, rev="Claude Sonnet 5.5, high", commit="0000002"),
+        blk(21, 3, rev="Claude Sonnet 5.5, high", commit="0000002"),
+        blk(20, 4, rev="Claude Sonnet 5.5, high"),
+    ],
+    result="in progress",
+)
+cn_vnn = run("check-next", save(os.path.join(work, "cap", "recur-vis-not-num"), rec_vis_not_num))
+assert cn_vnn.returncode == 0 and cn_vnn.stdout.startswith("OK: round 4 has 1 blocker"), (cn_vnn.returncode, cn_vnn.stdout)
 
 print("review-gate-test: ok")
 EOF

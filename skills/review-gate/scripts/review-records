@@ -18,7 +18,7 @@ folder's path. It first checks the record:
   - from review-gate 5.0.0, the reviewer's reply wherever the author tagged its blocker lower, no
     reply anywhere else, and one answer from a reviewer for a finding in a round;
   - for a gate that passed, a commit for every blocker, in the latest round that raised it;
-  - optional duration fields (reviewer/skipped/incident "minutes", gate "round_minutes") when present;
+  - optional duration fields (reviewer/skipped/incident "minutes", gate and reviewer "round_minutes") when present;
   - optional "provider_instance", "excluded_instances", "skipped[].launched", and "incidents[]",
     flagging any reviewer or "skipped" entry whose recorded instance matches "excluded_instances" or
     any --forbid-instance <id> flag, requiring "provider_instance" on reviewers and on every
@@ -35,7 +35,8 @@ present, applying mid-gate relaxation of omitted "date", uncommitted blockers, a
 finalized results) and checks whether another numbered re-review round may start. Prints "OK: ..."
 (exit 0) when the latest numbered round (or an unambiguous post-round visual look) has at least one
 blocker, blocker counts are still converging under the 5-round limit (fewer than two non-decreasing
-numbered rounds after round 1), no rebase-look, ambiguous-look, or post-round non-visual named-look
+numbered rounds after round 1 and no single finding ID appearing as a blocker in 3 consecutive
+numbered rounds), no rebase-look, ambiguous-look, or post-round non-visual named-look
 blocker (such as "second opinion") is present, and no non-blocker cap breach is present; prints
 "STOP: ..." (exit 1) otherwise. Exits 64 on a missing, unreadable, or invalid record.
 
@@ -117,6 +118,18 @@ def valid_round_key(key):
     return isinstance(key, str) and (bool(POS_INT_KEY.match(key)) or key in NAMED_LOOKS)
 
 
+def validate_round_minutes(value, where_prefix, problems):
+    prefix = f"{where_prefix}: " if where_prefix else ""
+    if not isinstance(value, dict):
+        problems.append(f'{prefix}"round_minutes" isn\'t an object mapping rounds to minutes')
+        return
+    for rkey, rval in value.items():
+        if not valid_round_key(rkey):
+            problems.append(f'{prefix}"round_minutes" key "{one_line(rkey)[:40]}" isn\'t a round number or named look')
+        elif not is_minutes(rval):
+            problems.append(f'{prefix}"round_minutes"["{one_line(rkey)[:40]}"] isn\'t a number of minutes from 0 to {MAX_MINUTES}')
+
+
 def fmt_minutes(value):
     rounded = round(float(value), 1)
     if rounded == int(rounded):
@@ -180,15 +193,7 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False):
     excluded = record_excluded | {inst.strip() for inst in (forbidden_instances or ()) if text(inst)}
 
     if "round_minutes" in record:
-        round_minutes = record["round_minutes"]
-        if not isinstance(round_minutes, dict):
-            problems.append('"round_minutes" isn\'t an object mapping rounds to minutes')
-        else:
-            for rkey, rval in round_minutes.items():
-                if not valid_round_key(rkey):
-                    problems.append(f'"round_minutes" key "{one_line(rkey)[:40]}" isn\'t a round number or named look')
-                elif not is_minutes(rval):
-                    problems.append(f'"round_minutes"["{one_line(rkey)[:40]}"] isn\'t a number of minutes from 0 to {MAX_MINUTES}')
+        validate_round_minutes(record["round_minutes"], "", problems)
 
     reviewers = record.get("reviewers")
     names, answered_only, rev_rounds_map = [], set(), {}
@@ -226,6 +231,8 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False):
             problems.append(f'{where}: "provider_instance" is missing, though excluded instances are enforced')
         if "minutes" in reviewer and not is_minutes(reviewer["minutes"]):
             problems.append(f'{where}: "minutes" isn\'t a number of minutes from 0 to {MAX_MINUTES}')
+        if "round_minutes" in reviewer and reviewer["round_minutes"] is not None:
+            validate_round_minutes(reviewer["round_minutes"], where, problems)
     if not names and record.get("result") in ("passed", "stopped", "reported"):
         problems.append('no reviewer is listed, and "result" isn\'t "no reviewer"')
     gate_numbered = {r for rs in rev_rounds_map.values() for r in rs if is_int(r)}
@@ -444,8 +451,9 @@ def cap_diagnostics(record):
         when any rebase-look or ambiguous-look blocker is recorded (regardless of round ordering),
         when a post-round non-visual named look (such as "second opinion") raised a blocker, when
         two numbered rounds after round 1 fail to reduce the blocker count (consecutive or sawtooth,
-        with >= 1 blocker each, evaluated across all numbered rounds), when the 5-round limit is
-        reached, or when any cap breach is present;
+        with >= 1 blocker each, evaluated across all numbered rounds), when any single finding ID
+        appears as a blocker in 3 consecutive numbered rounds (even while total blockers fall), when
+        the 5-round limit is reached, or when any cap breach is present;
       - table and totals surface cap breaches only for gates from review-gate 8.16.0 onward
         (cap_enforced), keeping compliant older records unflagged.
     """
@@ -546,6 +554,20 @@ def cap_diagnostics(record):
         and len(numbered_blockers.get(curr, ())) >= len(numbered_blockers.get(prev, ()))
     ]
 
+    blocker_ids = sorted({fid for ids in numbered_blockers.values() for fid in ids})
+    recurring_blockers = []
+    for fid in blocker_ids:
+        run_rounds = []
+        for r in numbered_rounds:
+            if fid in numbered_blockers.get(r, ()):
+                run_rounds.append(r)
+            else:
+                if len(run_rounds) >= 3:
+                    recurring_blockers.append((fid, list(run_rounds)))
+                run_rounds = []
+        if len(run_rounds) >= 3:
+            recurring_blockers.append((fid, list(run_rounds)))
+
     stop_reasons = []
     latest_round = numbered_rounds[-1] if numbered_rounds else None
     latest_blockers = 0
@@ -608,6 +630,12 @@ def cap_diagnostics(record):
                 f"blocker count did not fall in {len(non_decreasing)} rounds ({steps}); "
                 "stop instead of launching another numbered round"
             )
+        for fid, run in recurring_blockers:
+            rlist = ", ".join(str(r) for r in run)
+            stop_reasons.append(
+                f"finding #{fid} was a blocker in {len(run)} consecutive numbered rounds (rounds {rlist}); "
+                "stop instead of launching another numbered round"
+            )
         if len(numbered_rounds) >= MAX_ROUNDS and latest_blockers > 0:
             stop_reasons.append(
                 f"reached the {MAX_ROUNDS}-round limit ({len(numbered_rounds)} numbered rounds); "
@@ -630,6 +658,7 @@ def cap_diagnostics(record):
         "latest_is_visual_look": latest_is_visual_look,
         "latest_look_round": latest_look_round,
         "non_decreasing_rounds": non_decreasing,
+        "recurring_blockers": recurring_blockers,
         "extra_rounds": extra_rounds,
         "fixed_follow_ups": fixed_follow_ups,
         "breached": breached,
@@ -891,8 +920,13 @@ def gate_from_record(folder):
         if all(look == "reply" for look in reviewer["rounds"]):
             continue
         if "minutes" in reviewer:
-            label = reviewer_key(reviewer["name"])
-            reviewer_minutes[label] = reviewer_minutes.get(label, 0.0) + float(reviewer["minutes"])
+            mins = float(reviewer["minutes"])
+        elif reviewer.get("round_minutes"):
+            mins = sum(float(v) for v in reviewer["round_minutes"].values())
+        else:
+            continue
+        label = reviewer_key(reviewer["name"])
+        reviewer_minutes[label] = reviewer_minutes.get(label, 0.0) + mins
     cap = cap_diagnostics(record)
     cap_breached = cap["cap_enforced"] and cap["breached"]
     return {"source": "record", "date": record["date"], "level": record["level"],
