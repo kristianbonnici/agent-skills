@@ -855,6 +855,12 @@ Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers
 
 → *review-gate 8.21.0 (owner, 2026-12-07, `L-KAJ2`).*
 
+## Bounding "cheap" round-1 follow-up fixes (2026-12-08)
+
+- **Defining "cheap" narrowly:** §4 and §5 let round 1 fix "cheap" follow-ups alongside a blocker but never said what cheap was. Across 14 gates of one multi-round orchestrated run that had round-1 blockers, the author fixed 95 round-1 follow-ups in-gate (3–15 per gate, median 6.5), several of them new validation passes, merge logic or version-gated branches rather than local edits; 6 of those 14 gates raised new blockers in round 2, one Standard gate rising from 6 to 7. Each round-1 fix commit mixed blocker fixes with that new code, so round 2 had to review both and could not tell whose regression a new blocker was. One definition in §4 (a strictly local few-line edit: wording, a constant or typo, a single-line guard, adding no helper, parser, branch or code path beyond that guard and no behavior change beyond the defect), reused by §4's pre-existing rule and §5's cap, keeps broader fixes listed open for post-merge instead of entering mid-gate. `check-next` cannot judge size, so the rule stays the author's judgment and the reviewers'.
+
+→ *review-gate 8.22.0 (orchestrated run, 2026-12-08).*
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change:
