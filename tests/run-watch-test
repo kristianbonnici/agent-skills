@@ -37,6 +37,7 @@ SYSTEM_DIALOG = "/System/Library/Frameworks/Security.framework/Versions/A/MachSe
 work = os.path.realpath(tempfile.mkdtemp(prefix="run-watch-test."))
 started_lock = threading.Lock()
 all_started = []
+live_pgids = set()
 inner_probes = []  # list of dicts: {"proc": Popen, "tmp": str, "desc_pids": set[int], "desc_pgids": set[int]}
 cancelled = threading.Event()
 
@@ -54,6 +55,7 @@ def spawn(cmd, cwd, tracked, **kw):
                              start_new_session=True, **kw)
         tracked.append(p)
         all_started.append(p)
+        live_pgids.add(p.pid)
     return p
 
 
@@ -73,6 +75,8 @@ def stop_procs(procs_list):
                 all_started.remove(p)
             except ValueError:
                 pass
+            if not _pgid_alive(p.pid):
+                live_pgids.discard(p.pid)
 
 
 def stamp(t):
@@ -114,6 +118,7 @@ def run_cmd(cmd, *, cwd=None, env=None, timeout=120, check=False, **kw):
             **kw,
         )
         all_started.append(p)
+        live_pgids.add(p.pid)
     completed = False
     try:
         out, err = p.communicate(timeout=timeout)
@@ -144,6 +149,7 @@ def _start_watch(run_dir, env, *extra):
             start_new_session=True,
         )
         all_started.append(p)
+        live_pgids.add(p.pid)
     return p
 
 
@@ -168,6 +174,8 @@ def _cleanup_watch(p, force_kill_group=False):
             all_started.remove(p)
         except ValueError:
             pass
+        if not _pgid_alive(p.pid):
+            live_pgids.discard(p.pid)
 
 
 def run_watch(run_dir, env, *extra, timeout=120):
@@ -831,18 +839,18 @@ def sc_no_watch_and_often():
         assert helper_dead, f"helper {exited_helper_pid} survived timed-out group after leader exited"
 
         # Final descendant sweep check: _descendant_tree([os.getpid()]) must walk live children while excluding self.
-        probe_child = subprocess.Popen(["sleep", "60"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        probe_child = spawn(["sleep", "60"], sub, tracked)
         try:
             own_desc_pids, own_desc_pgids = _descendant_tree([os.getpid()])
             assert probe_child.pid in own_desc_pids, (probe_child.pid, own_desc_pids)
             assert probe_child.pid in own_desc_pgids, (probe_child.pid, own_desc_pgids)
             assert os.getpid() not in own_desc_pids and os.getpgrp() not in own_desc_pgids
         finally:
+            stop_procs([probe_child])
             try:
-                os.killpg(probe_child.pid, signal.SIGKILL)
-            except OSError:
+                tracked.remove(probe_child)
+            except ValueError:
                 pass
-            probe_child.wait(timeout=5)
     finally:
         stop_procs(tracked)
 
@@ -2285,23 +2293,38 @@ def main():
         with started_lock:
             leftover = list(all_started)
         stop_procs(leftover)
-        rem_pids, rem_pgids = _descendant_tree([os.getpid()])
-        for pg in rem_pgids:
-            try:
-                os.killpg(pg, signal.SIGKILL)
-            except OSError:
-                pass
-        for pid in rem_pids:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-        if rem_pids or rem_pgids:
-            settle_deadline = time.monotonic() + 1.0
+        with started_lock:
+            pgids_to_sweep = set(live_pgids)
+        rem_pids, rem_pgids = _descendant_tree([os.getpid()], pgids_to_sweep)
+        all_pgids = set(rem_pgids) | pgids_to_sweep
+        all_pids = set(rem_pids)
+        if all_pgids or all_pids:
+            settle_deadline = time.monotonic() + 2.0
             while time.monotonic() < settle_deadline:
-                if not any(_pgid_alive(pg) for pg in rem_pgids) and not any(_pid_alive(pid) for pid in rem_pids):
+                for pg in list(all_pgids):
+                    try:
+                        os.killpg(pg, signal.SIGKILL)
+                    except ProcessLookupError:
+                        all_pgids.discard(pg)
+                    except OSError:
+                        pass
+                for pid in list(all_pids):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        all_pids.discard(pid)
+                    except OSError:
+                        pass
+                all_pgids = {pg for pg in all_pgids if _pgid_alive(pg)}
+                all_pids = {pid for pid in all_pids if _pid_alive(pid)}
+                if not all_pgids and not all_pids:
                     break
+                more_pids, more_pgids = _descendant_tree([os.getpid()], all_pgids)
+                all_pgids |= more_pgids
+                all_pids |= more_pids
                 time.sleep(0.02)
+            with started_lock:
+                live_pgids.difference_update(pgids_to_sweep - all_pgids)
         shutil.rmtree(work, ignore_errors=True)
         if os.path.exists(work):
             time.sleep(0.05)
