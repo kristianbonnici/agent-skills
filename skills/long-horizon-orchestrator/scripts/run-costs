@@ -5,6 +5,7 @@ API, not what the subscriptions cost: most of the work runs on flat-rate plans o
 
 Usage: run-costs <run directory> [--orchestrator <thread ID>] [--from <ISO time>] [--to <ISO time>]
                  [--task <task ID>=<thread ID>]... [--computer <name>] [--json <file>] [--markdown <file>]
+                 [--round <N|latest> [--facts <file>]]
 
 The run: <run directory>/watch.json gives the tasks' thread IDs ("tasks": {"A": {"thread": ...}}), the
 run's start ("started") and, when the orchestrator recorded them, its own thread ("orchestrator_thread")
@@ -13,6 +14,18 @@ Only tokens used between the start and the end count, since one orchestrator thr
 runs. --task names a task's thread instead, for a computer without the run's watch.json: on a run's
 other computer, its finish steps run run-costs with --from, --task for each task that ran there and
 --json <run directory>/costs.json, and share-usage sends that file to the orchestrator's computer.
+
+A run in rounds: --round <N|latest> also counts one round on its own, from the rounds in the run's facts file
+(--facts, by default <run directory>/facts.json: "rounds" with each "n", "start" and "end", as local
+"YYYY-MM-DD HH:MM" or "HH:MM" times on the run's first day, or ISO times; a task's round is its "round",
+else the latest round that had started 15 minutes after its launch, as run-charts reads it). The round runs
+from its start to its end, else the next round's start, else the run's end. Its cost is every token the run's
+threads used inside it, less the lines of other rounds' tasks that counted nothing there; another computer's
+lines count only for that computer's tasks in the round. The JSON keeps the whole run's figures and adds
+"round" ({"n", "rounds", "title", "from", "to", "tasks", "lines", "totals", "table", "paragraph",
+"all_rounds"}), and the printed text leads with the round's table and paragraph, then one line for the whole
+run ("All 3 rounds: $410 at API prices (…)") and the whole run's table. A run with one round or none is
+counted as before.
 
 Several computers: each line says which computer its thread ran on (--computer, else watch.json's
 "computer", else this computer's LocalHostName). On the orchestrator's computer, every
@@ -1372,7 +1385,7 @@ def money(v: float) -> str:
     return f"${v:,.0f}" if v >= 100 else f"${v:,.2f}"
 
 
-def markdown(data: dict, t: dict) -> str:
+def markdown(data: dict, t: dict, scope: str | None = None) -> str:
     owners = ["orchestrator"] + sorted({l["owner"] for l in data["lines"]} - {"orchestrator"})
     out = [f"| | Total | " + " | ".join(t["by_model"]) + " |", "|---|---|" + "---|" * len(t["by_model"])]
     for owner in owners:
@@ -1396,7 +1409,8 @@ def markdown(data: dict, t: dict) -> str:
     gaps = [f"{why}: {n} thread{'s' if n != 1 else ''}" for why, n in t["incomplete"].items()]
     if t.get("malformed"):
         gaps.append(f"{t['malformed']} malformed log record(s) skipped")
-    paragraph = (f"Cost at API prices (estimate): {money(t['total'])} — what the run's tokens would have cost at the providers' "
+    paragraph = (f"{scope + ' cost' if scope else 'Cost'} at API prices (estimate): {money(t['total'])} — what the "
+                 f"{'round' if scope else 'run'}'s tokens would have cost at the providers' "
                  f"API list prices, not what the subscriptions cost. By role: {roles}. By model: {models}."
                  + (" By computer: " + ", ".join(f"{c} {money(v)}" for c, v in sorted(t["by_computer"].items(), key=lambda kv: -kv[1])) + "."
                     if several(data) and t.get("by_computer") else "")
@@ -1490,6 +1504,88 @@ def merge_computers(data: dict, run_dir: Path, own: str | None, watch: dict) -> 
         data["computers"] = sorted({own or "this computer", *arrived})
 
 
+def fact_time(value, anchor: datetime) -> float | None:
+    """A facts time as epoch seconds: "YYYY-MM-DD HH:MM" in local time, as run-charts reads the facts, "HH:MM" on
+    the anchor's local day, or an ISO time (one without an offset in local time)."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if re.fullmatch(r"\d{1,2}:\d{2}", value):
+        hours, minutes = (int(v) for v in value.split(":"))
+        if hours > 23 or minutes > 59:
+            return None
+        return anchor.replace(hour=hours, minute=minutes, second=0, microsecond=0).timestamp()
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def pick_round(facts: dict, which: str, start: float, end: float, watch_tasks: dict) -> dict | None:
+    """The round --round names, with its span inside the run's and its task IDs; None for a run with one round
+    or none, which is counted whole. Raises ValueError, with the reason, for a round it can't find or read."""
+    rounds = facts.get("rounds") if isinstance(facts, dict) else None
+    if rounds is None:
+        rounds = []
+    if not isinstance(rounds, list) or not all(isinstance(r, dict) for r in rounds):
+        raise ValueError("its \"rounds\" must be a list of objects")
+    anchor = datetime.fromtimestamp(start)
+    numbered = []
+    for i, r in enumerate(rounds, 1):
+        n = r.get("n", i)
+        if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+            raise ValueError(f"round {i}'s \"n\" must be a whole number, 1 or more")
+        begins = fact_time(r.get("start"), anchor)
+        if begins is None:
+            raise ValueError(f"round {n} has no start it can read")
+        ends = fact_time(r.get("end"), anchor) if r.get("end") else None
+        if r.get("end") and ends is None:
+            raise ValueError(f"round {n}'s end can't be read")
+        numbered.append({"n": n, "title": str(r.get("title") or ""), "start": begins, "end": ends})
+    want = max((r["n"] for r in numbered), default=1) if which == "latest" else int(which)
+    if len(numbered) < 2 and want == (numbered[0]["n"] if numbered else 1):
+        return None
+    chosen = next((r for r in numbered if r["n"] == want), None)
+    if chosen is None:
+        raise ValueError(f"it has no round {want}: its rounds are {', '.join(str(r['n']) for r in numbered) or '1 (the whole run)'}")
+    later = [r["start"] for r in numbered if r["start"] > chosen["start"]]
+    upto = chosen["end"] if chosen["end"] is not None else min(later) if later else end
+    begins, upto = max(chosen["start"], start), min(upto, end)
+    if upto <= begins:
+        raise ValueError(f"round {want} lies outside the run's span")
+
+    def launched_in(moment: float | None) -> int | None:
+        if moment is not None and moment > upto:
+            return None   # launched after the round's span: none of its tokens can fall in it
+        started = [r["n"] for r in numbered if moment is not None and moment >= r["start"] - 15 * 60]
+        return max(started) if started else numbered[0]["n"]
+    members = {}
+    for t in facts.get("tasks") or []:
+        if not isinstance(t, dict) or not isinstance(t.get("id"), str):
+            continue
+        given = t.get("round")
+        members[t["id"]] = given if isinstance(given, int) and not isinstance(given, bool) else launched_in(fact_time(t.get("launched"), anchor))
+    for task, info in (watch_tasks or {}).items():   # a task the facts don't list: by its launch in watch.json
+        if str(task) not in members and isinstance(info, dict):
+            members[str(task)] = launched_in(stamp(info.get("launched")))
+    return {"n": want, "rounds": len(numbered), "title": chosen["title"], "start": begins, "end": upto,
+            "tasks": sorted(t for t, n in members.items() if n == want), "others": {t for t, n in members.items() if n != want}}
+
+
+def round_only(data: dict, chosen: dict, own: str | None) -> None:
+    """Keeps a round's lines: the orchestrator's and the round's tasks', and another round's task only where this
+    computer counted tokens of it inside the round (a follow-up sent to its thread); another computer's lines of
+    another round's task, and lines that counted nothing, are dropped, and so are those tasks' missing costs."""
+    def used(l: dict) -> bool:
+        tokens = l.get("tokens") or {}
+        return l.get("usd") is not None and (l["usd"] > 0 or any(num(v) for v in tokens.values()))
+    others = chosen["others"]
+    data["lines"] = [l for l in data["lines"]
+                     if l["owner"] not in others or (l.get("computer") == own and used(l))]
+    missing = {c: [t for t in ids if t not in others] for c, ids in (data.get("computers_missing") or {}).items()}
+    data["computers_missing"] = {c: ids for c, ids in missing.items() if ids}
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="run-costs", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("run")
@@ -1500,7 +1596,15 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--computer")
     parser.add_argument("--json")
     parser.add_argument("--markdown")
+    parser.add_argument("--round", metavar="N|latest")
+    parser.add_argument("--facts")
     args = parser.parse_args(argv)
+    if args.round is not None and args.round != "latest" and not re.fullmatch(r"[1-9][0-9]*", args.round):
+        print(f"run-costs: --round takes a round's number or latest, not {args.round!r}", file=sys.stderr)
+        return 2
+    if args.facts and args.round is None:
+        print("run-costs: --facts goes with --round", file=sys.stderr)
+        return 2
     run_dir = Path(args.run)
     named = {}
     for pair in args.task:
@@ -1527,6 +1631,27 @@ def main(argv: list[str]) -> int:
     orchestrator = args.orchestrator or watch.get("orchestrator_thread")
     tasks = named or {str(k): v.get("thread") for k, v in (watch.get("tasks") or {}).items() if isinstance(v, dict) and v.get("thread")}
     own = args.computer or (watch.get("computer") if isinstance(watch.get("computer"), str) else None) or this_computer()
+    chosen = None
+    if args.round is not None:
+        facts_path = Path(args.facts) if args.facts else run_dir / "facts.json"
+        try:
+            facts = json.loads(facts_path.read_text())
+        except FileNotFoundError:
+            if args.facts:
+                print(f"run-costs: can't read {facts_path}: no such file", file=sys.stderr)
+                return 2
+            facts = {}   # no facts yet: a run with one round
+            if args.round != "latest" and args.round != "1":
+                print(f"run-costs: --round {args.round} needs the run's rounds, and {facts_path} doesn't exist", file=sys.stderr)
+                return 2
+        except (OSError, ValueError, RecursionError) as e:
+            print(f"run-costs: can't read {facts_path}: {e}", file=sys.stderr)
+            return 2
+        try:
+            chosen = pick_round(facts, args.round, start, end, watch.get("tasks") if isinstance(watch.get("tasks"), dict) else {})
+        except ValueError as e:
+            print(f"run-costs: --round {args.round}: {facts_path}: {e}", file=sys.stderr)
+            return 2
     try:
         data = collect(run_dir, orchestrator, start, end, tasks)
     except (sqlite3.Error, OSError) as e:
@@ -1540,6 +1665,31 @@ def main(argv: list[str]) -> int:
     data["totals"] = totals(data)
     text = markdown(data, data["totals"])
     data["table"], data["paragraph"] = text.split("\n\n", 1)[0], text.split("\n\n", 1)[1].strip()
+    if chosen:
+        try:
+            part = collect(run_dir, orchestrator, chosen["start"], chosen["end"], tasks)
+        except (sqlite3.Error, OSError) as e:
+            print(f"run-costs: T3 Code's records at {userdata()} can't be read ({e}); this works only for a run under T3", file=sys.stderr)
+            return 2
+        for l in part["lines"]:
+            l["computer"] = own
+        merge_computers(part, run_dir, own, watch)
+        round_only(part, chosen, own)
+        part["orchestrator_counted"] = bool(orchestrator)
+        rt = totals(part)
+        rtext = markdown(part, rt, scope=f"Round {chosen['n']}")
+        t = data["totals"]
+        roles = ", ".join(f"{k}s {money(t['by_role'][k])}" if k != "orchestrator" else f"orchestrator {money(t['by_role'][k])}"
+                          for k in ("orchestrator", "task", "reviewer", "helper") if t["by_role"].get(k))
+        partial = bool(t["incomplete"] or t.get("computers_missing") or not data["orchestrator_counted"])
+        whole = (f"All {chosen['rounds']} rounds: {money(t['total'])}{'+' if partial else ''} at API prices"
+                 + (f" ({roles})" if roles else "") + ("; some threads not counted" if partial else "") + ".")
+        data["round"] = {"n": chosen["n"], "rounds": chosen["rounds"], "title": chosen["title"],
+                         "from": datetime.fromtimestamp(chosen["start"]).astimezone().isoformat(timespec="minutes"),
+                         "to": datetime.fromtimestamp(chosen["end"]).astimezone().isoformat(timespec="minutes"),
+                         "tasks": chosen["tasks"], "lines": part["lines"], "totals": rt,
+                         "table": rtext.split("\n\n", 1)[0], "paragraph": rtext.split("\n\n", 1)[1].strip(), "all_rounds": whole}
+        text = rtext + "\n" + whole + "\n\nAll rounds:\n\n" + data["table"] + "\n"
     if args.json:
         Path(args.json).write_text(json.dumps(data, indent=1) + "\n")
     if args.markdown:

@@ -106,6 +106,16 @@ else a letter: assets/marks/marks.json.
 
 Usage:
   run-charts <facts.json> <output folder> [--render] [--puppeteer-config <file>] [--repo <integration checkout>]
+             [--round <N|latest>]
+
+--round leads a run in rounds with one round (its number, or latest): summary.txt's run-time, usage, cost
+and efficiency lines are that round's (its span: its start to its end, else the next round's start, else the
+run's end; its tasks; the orchestrator's turns, pauses and sleeps inside it; its own "worked_minutes" and
+"wakes" when the round gives them; the cost from run-costs --round; its tasks' review gates, with
+final-fix-<n>'s, and the longest wait inside it), then one line for the whole run ("All 3
+rounds (…): 11 tasks, 10 merged; ≈ $410 at API prices, reviews 24% of cost."). The map's header and efficiency
+strip lead with the round, and the other rounds' tasks fold under their round cards. A run with one round
+or none is unchanged.
 
 Both time axes draw a stretch of 45 minutes or more with no task or orchestrator turn as a narrow cut.
 
@@ -432,7 +442,7 @@ def timeline(facts: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def summary(facts: dict) -> str:
+def summary(facts: dict, label: str = "Run time") -> str:
     """The report's run-time line, so nobody adds up durations by hand."""
     tasks = timed(facts["tasks"])
     clock = Clock(times_of(facts))
@@ -450,7 +460,7 @@ def summary(facts: dict) -> str:
     named = lambda p: [i for i in re.findall(r"[A-Za-z0-9_-]+", p.get("which", "")) if i in ids]
     paused = sum(clock.minutes(p["start"], p["end"]) for p in facts.get("pauses", []) if not named(p))
     some = list(dict.fromkeys(i for p in facts.get("pauses", []) for i in named(p)))
-    text = f"Run time: {span(clock.minutes(start, end))} ({short(start)}–{short(end)})"
+    text = f"{label}: {span(clock.minutes(start, end))} ({short(start)}–{short(end)})"
     if paused:
         text += f", including {span(paused)} paused for quota"
     if some:
@@ -466,7 +476,7 @@ def summary(facts: dict) -> str:
         most = max(most, running)
     parts = []
     if run.get("worked_minutes") is not None:
-        wakes = f" over {run['wakes']} wakes" if run.get("wakes") else ""
+        wakes = f" over {run['wakes']} wake{'s' if run['wakes'] != 1 else ''}" if run.get("wakes") else ""
         parts.append(f"the orchestrator worked {span(int(run['worked_minutes']))}{wakes}")
     if tasks:
         parts.append(f"the tasks worked {span(worked)} together, with at most {most} running at once")
@@ -476,6 +486,134 @@ def summary(facts: dict) -> str:
     if not (run.get("start") and run.get("end")):
         text += " (From the first launch to the last finish; the run's own start and end weren't given.)"
     return text
+
+
+def facts_clock(facts: dict) -> Clock:
+    """The facts' clock, over every time they give, the turns included (as map_data reads them)."""
+    run = facts.get("run") or {}
+    return Clock(times_of(facts) + [v for item in [run, *facts["tasks"]] for turn in item.get("turns") or [] for v in turn])
+
+
+def task_rounds(facts: dict) -> dict[str, int]:
+    """Each task's round, as the map draws it: its "round", else the latest round that had started 15 minutes
+    after its launch, else the first round. Empty for a run without rounds."""
+    rounds = facts.get("rounds") or []
+    if not rounds:
+        return {}
+    clock = facts_clock(facts)
+    at = lambda v: datetime.strptime(v, clock.format) if v else None
+    starts = [(int(rd.get("n") or i), at(rd.get("start"))) for i, rd in enumerate(rounds, 1)]
+
+    def launched_in(value) -> int:
+        m = at(value)
+        started = [n for n, a in starts if a is not None and m is not None and m >= a - timedelta(minutes=15)]
+        return max(started) if started else starts[0][0]
+    return {t["id"]: int(t["round"]) if is_number(t.get("round")) else launched_in(t.get("launched")) for t in facts["tasks"]}
+
+
+def pick_round(facts: dict, which: str | None) -> dict | None:
+    """The round --round names ("latest" or its number), with its "n"; None when it isn't given or the run has
+    one round or none, where the round is the whole run and nothing changes."""
+    if which is None:
+        return None
+    numbered = [(int(rd.get("n") or i), rd) for i, rd in enumerate(facts.get("rounds") or [], 1)]
+    if which != "latest" and not re.fullmatch(r"[1-9][0-9]*", which):
+        raise SystemExit(f"run-charts: --round takes a round's number or latest, not {which!r}")
+    want = max((n for n, _ in numbered), default=1) if which == "latest" else int(which)
+    if len(numbered) < 2 and want == (numbered[0][0] if numbered else 1):
+        return None
+    for n, rd in numbered:
+        if n == want:
+            return dict(rd, n=n)
+    listed = ", ".join(str(n) for n, _ in numbered) or "1 (the whole run)"
+    raise SystemExit(f"run-charts: --round {which}: the facts' rounds are {listed}")
+
+
+def round_view(facts: dict, rd: dict) -> tuple[dict, set[str]]:
+    """One round's facts alone, and its task IDs: the round's span (to its end, else the next round's start,
+    else the run's end or the latest time given), its tasks, the run's turns and pauses inside it and the sleeps
+    touching it, so its run-time and usage lines come out as a run's would. The orchestrator's worked time and wakes are its
+    turns inside the span, or the round's own "worked_minutes" and "wakes" when the facts give them."""
+    clock = facts_clock(facts)
+    at = lambda v: datetime.strptime(v, clock.format)
+    run = facts.get("run") or {}
+    rounds = facts["rounds"]
+    start = rd["start"]
+    later = [r["start"] for r in rounds if r.get("start") and at(r["start"]) > at(start)]
+    known = times_of(facts) + [v for item in [run, *facts["tasks"]] for turn in item.get("turns") or [] for v in turn]
+    end = rd.get("end") or (min(later, key=at) if later else None) or run.get("end") or max(known, key=at)
+    end = max(start, end, key=at)
+    ids = {i for i, n in task_rounds(facts).items() if n == rd["n"]}
+    every = {t["id"] for t in facts["tasks"]}
+
+    def inside(items, clip=True) -> list[dict]:
+        """The pauses (clipped to the round) or sleeps (whole, so a dark-wake sample at its edge stays out)
+        that touch the round."""
+        out = []
+        for item in items or []:
+            a, b = item["start"], item.get("end") or end
+            if at(b) <= at(start) or at(a) >= at(end):
+                continue
+            named = {i for i in re.findall(r"[A-Za-z0-9_-]+", item.get("which", ""))} & every if clip else set()
+            if named and not named & ids:
+                continue   # a pause that stopped only other rounds' tasks
+            out.append(dict(item, start=max(a, start, key=at), end=min(b, end, key=at)) if clip else item)
+        return out
+    turns = [[max(a, start, key=at), min(b, end, key=at)] for a, b in run.get("turns") or []
+             if at(start) <= at(a) <= at(end) or at(a) < at(start) < at(b)]
+    view_run = {k: v for k, v in run.items() if k not in ("start", "end", "turns", "worked_minutes", "wakes")}
+    view_run.update(start=start, end=end)
+    if run.get("turns"):
+        view_run.update(turns=turns, worked_minutes=sum(clock.minutes(a, b) for a, b in turns), wakes=len(turns))
+    for key in ("worked_minutes", "wakes"):
+        if is_number(rd.get(key)):
+            view_run[key] = rd[key]
+    tasks = []
+    for t in facts["tasks"]:
+        if t["id"] not in ids:
+            continue
+        t = {k: v for k, v in t.items() if k != "pictures"}
+        t["needs"] = [x for x in t.get("needs") or [] if x in ids]
+        for key in ("took_place_of", "replaces"):
+            if t.get(key) and t[key] not in ids:
+                del t[key]
+        tasks.append(t)
+    view = {k: v for k, v in facts.items() if k not in ("rounds", "tasks", "pauses", "asleep", "run", "costs")}
+    view.update(run=view_run, tasks=tasks, pauses=inside(facts.get("pauses")), asleep=inside(facts.get("asleep"), clip=False))
+    return view, ids
+
+
+def round_costs(costs: dict | None, n: int) -> dict | None:
+    """The round's own figures in a run-costs JSON (run-costs --round), shaped as a whole costs file, or None."""
+    block = (costs or {}).get("round")
+    if isinstance(block, dict) and block.get("n") == n and isinstance(block.get("totals"), dict):
+        return block
+    return None
+
+
+def all_rounds_line(facts: dict, costs: dict | None, eff: dict | None) -> str:
+    """One brief line for the whole run, after a round's own lines: how many rounds, from when to when,
+    its tasks, and its cost and review share."""
+    clock = facts_clock(facts)
+    run = facts.get("run") or {}
+    rounds = facts.get("rounds") or []
+    tasks = timed(facts["tasks"])
+    start = run.get("start") or (rounds[0].get("start") if rounds else None) or min((t["launched"] for t in tasks), default=None)
+    end = run.get("end") or max((t["ended"] for t in tasks), default=None)
+    if clock.dated:
+        show = lambda v: datetime.strptime(v, clock.format).strftime("%a %H:%M")
+    else:
+        show = lambda v: v
+    merged = sum(1 for t in facts["tasks"] if t.get("status", "merged") == "merged")
+    text = f"All {len(rounds)} rounds" + (f" ({show(start)}–{show(end)})" if start and end else "")
+    text += f": {len(facts['tasks'])} task{'s' if len(facts['tasks']) != 1 else ''}, {merged} merged"
+    t = (costs or {}).get("totals") if isinstance(costs, dict) else None
+    if isinstance(t, dict) and is_number(t.get("total")):
+        partial = bool(t.get("incomplete") or t.get("computers_missing") or t.get("orchestrator_counted") is False)
+        text += f"; ≈ {money_text(t['total'])}{'+' if partial else ''} at API prices"
+    if eff and eff.get("review_share_pct") is not None:
+        text += f", reviews {eff['review_share_pct']}% of cost"
+    return text + "."
 
 
 def render(folder: Path, puppeteer_config: str | None) -> None:
@@ -1068,7 +1206,7 @@ def sampling_ended(usage: dict) -> float | None:
     return last if usage["t1"] >= last // 1 + 1 else None
 
 
-def usage_line(usage: dict) -> str:
+def usage_line(usage: dict, label: str = "Usage") -> str:
     """The report's usage line for summary.txt: each subscription's windows from start to end, in percent
     left, the Mac's peaks, and where sampling ended if the run went on past it."""
     parts = []
@@ -1083,7 +1221,7 @@ def usage_line(usage: dict) -> str:
     api = usage.get("api")
     if api:
         parts.append(f"Claude API credits {dollars(api['first'])} → {dollars(api['last'])} left {api_note(api)}")
-    text = "Usage: " + "; ".join(parts) + "." if parts else "Usage:"
+    text = f"{label}: " + "; ".join(parts) + "." if parts else f"{label}:"
     machines = usage.get("computers")
     if not machines:
         sentence = mac_sentence(usage.get("peaks"), "The Mac", "the Mac")
@@ -1501,10 +1639,10 @@ def review_share_from_costs(costs: dict | None) -> tuple[int | None, str, float 
     return int(math.floor(pct_val + 0.5)), "ok", round(rev_usd, 2), round(tot_usd, 2)
 
 
-def _scan_review_entries(run_dir: Path) -> tuple[list[Path], int]:
+def _scan_review_entries(run_dir: Path, tasks: set[str] | None = None) -> tuple[list[Path], int]:
     """Locate local (<run_dir>/<task>/review*/review.json) and collected remote
     (<run_dir>/computers/<computer>/<task>/review*/review.json) gate records without following symlinks,
-    also counting symlinked review* folders skipped for safety."""
+    also counting symlinked review* folders skipped for safety; with tasks, only those task folders'."""
     found: list[Path] = []
     skipped_folders = 0
 
@@ -1548,10 +1686,10 @@ def _scan_review_entries(run_dir: Path) -> tuple[list[Path], int]:
                 except OSError:
                     continue
                 for rtask in rtasks:
-                    if rtask.name.startswith(".") or not is_real_dir(rtask):
+                    if rtask.name.startswith(".") or not is_real_dir(rtask) or (tasks is not None and rtask.name not in tasks):
                         continue
                     scan_task_dir(comp_dir / rtask.name)
-        else:
+        elif tasks is None or entry.name in tasks:
             scan_task_dir(run_dir / entry.name)
     return found, skipped_folders
 
@@ -1743,7 +1881,7 @@ def _local_review_record_metrics(record: dict) -> tuple[str, int, int] | None:
     return lvl, len(numbered_rounds), extra
 
 
-def review_gate_metrics(run_dir: Path, *, use_sibling: bool = True) -> dict | None:
+def review_gate_metrics(run_dir: Path, *, use_sibling: bool = True, tasks: set[str] | None = None) -> dict | None:
     """Aggregate finished review.json records under run_dir: level split, avg numbered rounds/gate,
     zero-blocker extra rounds (reusing sibling review-gate 8.19.0 review-records when available, with
     a parity-tested local fallback), and count of skipped unreadable/malformed/schema-invalid records."""
@@ -1751,7 +1889,7 @@ def review_gate_metrics(run_dir: Path, *, use_sibling: bool = True) -> dict | No
     total_gates = 0
     total_rounds = 0
     total_extra = 0
-    paths, skipped_invalid = _scan_review_entries(run_dir)
+    paths, skipped_invalid = _scan_review_entries(run_dir, tasks)
     rr = load_review_records() if use_sibling else None
     for path in paths:
         raw, status = _safe_read_text_status(path, run_dir)
@@ -2076,13 +2214,14 @@ def _usage_modal_day(facts: dict, run_dir: Path, candidates):
     return best[0] if len(best) == 1 else None
 
 
-def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | None, str, bool]:
+def longest_wait_metrics(facts: dict, run_dir: Path, only_round: int | None = None) -> tuple[int | None, str | None, str, bool]:
     """Return (longest_minutes, kind, detail, has_times_log) from times.log and facts.json on one
     offset-aware timeline. Checks explicit quota pauses (facts.pauses), local Mac sleep spans
     (times.log local slept and facts.asleep, deduplicated), and quiet gaps >= 45m merged across
     <= 15m active islands to match run-map.html's QUIET. When facts.rounds defines multiple active
     round windows, all spans and quiet gaps are restricted to within each round window (excluding
-    inter-round gaps and measuring any first-activity launch wait from that round's own start)."""
+    inter-round gaps and measuring any first-activity launch wait from that round's own start); with
+    only_round, only that round's window counts."""
     candidates: list[tuple[int, int, str, str]] = []   # (minutes, priority, kind, detail)
     times_log_sleeps_dated: set[tuple[str, str]] = set()
     times_log_sleeps_hm: set[tuple[str, str]] = set()
@@ -2156,7 +2295,9 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
     def add_span(sa: int, sb: int, priority: int, kind: str, detail: str, windows=None) -> None:
         if sb <= sa:
             return
-        active_windows = round_spans if windows is None else windows
+        active_windows = [w for w in (round_spans if windows is None else windows) if only_round is None or only_round in w[2]]
+        if not active_windows and only_round is not None and (round_spans if windows is None else windows):
+            return   # every window it touches belongs to another round
         if not active_windows:
             mins = (sb - sa) // 60
             if mins > 0:
@@ -2412,9 +2553,9 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
         # Clip real-year times.log sleeps against resolved active round windows. When rounds resolve
         # per-round (some may stay None), clip log sleeps only against resolved rounds and let
         # unresolved rounds fall back cleanly to facts.asleep without false cross-day HH:MM dedup.
-        per_round_sleep_windows: list[tuple[int, int]] = []
+        per_round_sleep_windows: list[tuple[int, int, set[int]]] = []
         if round_spans and per_round_days is not None:
-            for (ws_s, we_s, _), rd_day in zip(round_spans, per_round_days):
+            for (ws_s, we_s, rnums), rd_day in zip(round_spans, per_round_days):
                 if rd_day is None:
                     continue
                 dt_s = datetime.fromtimestamp(ws_s, tz=timezone.utc)
@@ -2422,7 +2563,7 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
                 w_start = resolve_epoch(datetime(rd_day.year, rd_day.month, rd_day.day, dt_s.hour, dt_s.minute))
                 w_end = resolve_epoch(datetime(rd_day.year, rd_day.month, rd_day.day, dt_e.hour, dt_e.minute))
                 if w_end > w_start:
-                    per_round_sleep_windows.append((w_start, w_end))
+                    per_round_sleep_windows.append((w_start, w_end, rnums))
 
         can_clip_log_sleeps = not round_spans or clock.dated or undated_day is not None or bool(per_round_sleep_windows)
         if can_clip_log_sleeps:
@@ -2444,7 +2585,7 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
                 # already clipped on their true calendar day, so never re-project them onto another
                 # round's date); project unpaired facts.asleep entries onto resolved rounds and
                 # preserve facts.asleep directly on any unresolved round window.
-                for (ws_s, we_s, _), rd_day in zip(round_spans, per_round_days):
+                for (ws_s, we_s, rnums), rd_day in zip(round_spans, per_round_days):
                     if rd_day is not None:
                         if is_logged_hm:
                             continue
@@ -2460,12 +2601,12 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
                             dt_e = datetime.fromtimestamp(we_s, tz=timezone.utc)
                             w_start = resolve_epoch(datetime(rd_day.year, rd_day.month, rd_day.day, dt_s.hour, dt_s.minute))
                             w_end = resolve_epoch(datetime(rd_day.year, rd_day.month, rd_day.day, dt_e.hour, dt_e.minute))
-                            add_span(sa_r, sb_r, 1, "sleep", reason_z, windows=[(w_start, w_end)])
+                            add_span(sa_r, sb_r, 1, "sleep", reason_z, windows=[(w_start, w_end, rnums)])
                     else:
                         sa_u = to_epoch(raw_s)
                         sb_u = to_epoch(raw_e) if raw_e else open_end
                         if sa_u is not None and sb_u is not None and sb_u > sa_u:
-                            add_span(sa_u, sb_u, 1, "sleep", reason_z, windows=[(ws_s, we_s)])
+                            add_span(sa_u, sb_u, 1, "sleep", reason_z, windows=[(ws_s, we_s, rnums)])
                 continue
             if can_clip_log_sleeps and raw_s and raw_e:
                 if clock.dated:
@@ -2517,7 +2658,9 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
                         owned = [idx for idx in containing if owner_round is not None and owner_round in round_spans[idx][2]]
                         target_idx = owned[0] if len(owned) == 1 else containing[-1]
                     per_round[target_idx].append((a, a))
-            for idx, (ws, _we, _) in enumerate(round_spans):
+            for idx, (ws, _we, rnums) in enumerate(round_spans):
+                if only_round is not None and only_round not in rnums:
+                    continue
                 r_intervals = per_round[idx]
                 if r_intervals:
                     if idx > 0:
@@ -2547,13 +2690,15 @@ def _missing_computers(costs: dict | None) -> list[str]:
     return []
 
 
-def efficiency_data(facts: dict, run_dir: Path, out_dir: Path | None, costs: dict | None) -> dict | None:
+def efficiency_data(facts: dict, run_dir: Path, out_dir: Path | None, costs: dict | None,
+                    tasks: set[str] | None = None, only_round: int | None = None) -> dict | None:
     """One shared deterministic efficiency dict for summary.txt, run-map.html, and run-map-t3.html.
-    Returns None when none of costs.json, finished review*/review.json, or times.log is present."""
+    Returns None when none of costs.json, finished review*/review.json, or times.log is present.
+    With tasks and only_round, one round's: its tasks' gates and the longest wait inside its window."""
     eff_costs = load_costs_for_efficiency(facts, costs, out_dir)
     share_pct, share_status, rev_usd, tot_usd = review_share_from_costs(eff_costs)
-    gates_info = review_gate_metrics(run_dir)
-    wait_mins, wait_kind, wait_detail, has_times_log = longest_wait_metrics(facts, run_dir)
+    gates_info = review_gate_metrics(run_dir, tasks=tasks)
+    wait_mins, wait_kind, wait_detail, has_times_log = longest_wait_metrics(facts, run_dir, only_round)
     has_valid_gates = bool(gates_info and gates_info["gates_total"] > 0)
     if eff_costs is None and not has_valid_gates and not has_times_log:
         return None
@@ -2586,7 +2731,7 @@ def efficiency_data(facts: dict, run_dir: Path, out_dir: Path | None, costs: dic
     }
 
 
-def efficiency_line(eff: dict | None) -> str:
+def efficiency_line(eff: dict | None, label: str = "Efficiency") -> str:
     """The one-line deterministic efficiency breakdown for summary.txt."""
     if not eff:
         return ""
@@ -2608,7 +2753,7 @@ def efficiency_line(eff: dict | None) -> str:
         avg = "avg rounds/gate n/a"
         extra = "zero-blocker extra rounds n/a"
     wait = f"longest wait {eff['longest_wait_text']}" if eff["longest_wait_text"] is not None else "longest wait n/a"
-    return f"Efficiency: {rev} | {gates} | {avg} | {extra} | {wait}"
+    return f"{label}: {rev} | {gates} | {avg} | {extra} | {wait}"
 
 
 def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET) -> tuple[dict, list[str], list[str]]:
@@ -2753,7 +2898,7 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET) -> tuple[
         started = [rd["n"] for rd in rounds if rd["start"] is not None and m is not None and m >= rd["start"] - 15]
         return max(started) if started else (rounds[0]["n"] if rounds else None)
 
-    round_of = {t["id"]: int(t["round"]) if is_number(t.get("round")) else round_at(minute(t.get("launched"))) for t in facts["tasks"]}
+    round_of = task_rounds(facts)
     tasks = []
     for t in facts["tasks"]:
         launched, ended = minute(t.get("launched")), minute(t.get("ended"))
@@ -3092,6 +3237,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--render", action="store_true")
     parser.add_argument("--puppeteer-config")
     parser.add_argument("--repo", help="the integration checkout: with rounds, each task's built_on is found from git blame")
+    parser.add_argument("--round", metavar="N|latest", help="a run in rounds: lead summary.txt and the map with this round")
     args = parser.parse_args(argv)
     try:
         facts = json.loads(Path(args.facts).read_text())
@@ -3108,6 +3254,7 @@ def main(argv: list[str]) -> int:
         for ref in (t.get("needs") or []) + [t.get("took_place_of"), t.get("replaces")]:
             if ref and ref not in ids:
                 raise SystemExit(f"run-charts: task {t['id']} refers to unknown task {ref}")
+    focus = pick_round(facts, args.round)
     if args.repo and facts.get("rounds"):
         found = built_on(facts, args.repo)
         for t in facts["tasks"]:
@@ -3116,19 +3263,50 @@ def main(argv: list[str]) -> int:
     folder = Path(args.output)
     folder.mkdir(parents=True, exist_ok=True)
     eff = efficiency_data(facts, base, folder, costs)
-    data, _, paths = map_data(facts, base, costs=costs, efficiency=eff)
+    tail = ""
+    if focus:   # one round first: its own lines, then one line for the whole run
+        n = focus["n"]
+        view, ids = round_view(facts, focus)
+        rcosts = round_costs(costs, n)
+        if costs and not rcosts:
+            print(f"run-charts: the costs file has no figures for round {n} (run run-costs with --round); "
+                  "summary.txt gives only the whole run's cost", file=sys.stderr)
+        reff = efficiency_data(facts, base, None, rcosts, tasks=ids | {f"final-fix-{n}"}, only_round=n)
+        rusage = map_data(view, base, costs=None, efficiency=None)[0].get("usage")
+        line = summary(view, label=f"Round {n} run time")
+        extra = usage_line(rusage, label=f"Round {n} usage") if rusage else ""
+        cost_line = rcosts.get("paragraph", "") if rcosts else ""
+        eff_line = efficiency_line(reff, label=f"Round {n} efficiency")
+        tail = all_rounds_line(facts, costs, eff)
+        data, _, paths = map_data(facts, base, costs=costs, efficiency=reff)
+        clock = facts_clock(facts)
+        mine = [t for t in facts["tasks"] if t["id"] in ids]
+        whole = (costs or {}).get("totals") or {}
+        partial = lambda t: bool(t.get("incomplete") or t.get("computers_missing") or t.get("orchestrator_counted") is False)
+        data["focus"] = {
+            "n": n, "title": focus.get("title", ""), "rounds": len(facts["rounds"]), "tasks": len(mine),
+            "count": {st: sum(1 for t in mine if t.get("status", "merged") == st) for st in ("merged", "blocked", "failed", "parked")},
+            "minutes": clock.minutes(view["run"]["start"], view["run"]["end"]),
+            "cost": {"total": rcosts["totals"].get("total"), "incomplete": partial(rcosts["totals"])} if rcosts else None,
+            "all": {"tasks": len(facts["tasks"]), "merged": sum(1 for t in facts["tasks"] if t.get("status", "merged") == "merged"),
+                    "cost": whole.get("total") if is_number(whole.get("total")) else None, "incomplete": partial(whole)},
+        }
+    else:
+        data, _, paths = map_data(facts, base, costs=costs, efficiency=eff)
+        line = summary(facts)
+        usage = data.get("usage")
+        extra = usage_line(usage) if usage else ""
+        cost_line = costs.get("paragraph", "") if costs else ""
+        eff_line = efficiency_line(eff)
     usage = data.get("usage")
     (folder / "graph.mmd").write_text(graph(facts))
     (folder / "timeline.mmd").write_text(timeline(facts))
-    line = summary(facts)
-    extra = usage_line(usage) if usage else ""
-    cost_line = costs.get("paragraph", "") if costs else ""
-    eff_line = efficiency_line(eff)
     (folder / "summary.txt").write_text(
         line + "\n"
         + (extra + "\n" if extra else "")
         + (cost_line + "\n" if cost_line else "")
         + (eff_line + "\n" if eff_line else "")
+        + (tail + "\n" if tail else "")
     )
     print(f"run-charts: wrote {folder / 'graph.mmd'}, {folder / 'timeline.mmd'} and {folder / 'summary.txt'}")
     charts = usage_mermaid(usage, facts) if usage else {}
@@ -3145,6 +3323,8 @@ def main(argv: list[str]) -> int:
         print(extra)
     if eff_line:
         print(eff_line)
+    if tail:
+        print(tail)
     if args.render:
         render(folder, args.puppeteer_config)
     return 0
