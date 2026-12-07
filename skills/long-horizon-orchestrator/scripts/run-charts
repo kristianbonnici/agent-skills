@@ -1896,40 +1896,146 @@ _MONTH_NAMES = (
     ("may", "may"), ("jun", "june"), ("jul", "july"), ("aug", "august"),
     ("sep", "sept", "september"), ("oct", "october"), ("nov", "november"), ("dec", "december"),
 )
+_MONTH_MAP = {name: idx for idx, names in enumerate(_MONTH_NAMES, 1) for name in names}
+_WEEKDAY_RE = re.compile(
+    r"\b(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b\.?",
+    re.I,
+)
+_MONTH_ALT = "|".join(sorted(_MONTH_MAP.keys(), key=len, reverse=True))
+_DATE_TOKEN_RE = re.compile(
+    rf"(?P<mon>\b(?:{_MONTH_ALT})\b\.?)|(?P<day>(?<!\d)\d{{1,2}}(?!\d))|(?P<range>[–—-]|\bto\b)|(?P<sep>&|\band\b|/|[,;])",
+    re.I,
+)
 
 
-def _match_facts_date(raw_date, candidates) -> list:
-    """Return candidate dates matching facts['date'] (ISO YYYY-MM-DD, English month+day, or day ranges like '6-7 Dec')."""
+def _parse_facts_date_spec(raw_date):
+    """Parse facts['date'] independently of times.log into (active, is_multi, allow_fn).
+    Handles ISO YYYY-MM-DD (single or multiple/range), English month+day, weekday prefixes,
+    and day ranges/lists such as '6–7 Dec', 'Sat 6 – Sun 7 Dec', '6 & 7 Dec', '6/7 Dec',
+    or 'Dec 6-8, 2026'. Multi-day declarations stay is_multi=True even on sparse logs."""
     if not isinstance(raw_date, str) or not raw_date.strip():
-        return []
+        return False, False, (lambda _d: True)
     text = raw_date.strip()
-    iso_matches = [d for d in candidates if re.search(rf"(?<!\d){d.year:04d}-{d.month:02d}-{d.day:02d}(?!\d)", text)]
-    if iso_matches:
-        return iso_matches
-    years = {int(y) for y in re.findall(r"(?<!\d)((?:19|20)\d{2})(?!\d)", text)}
-    matched = set()
-    for month_idx, names in enumerate(_MONTH_NAMES, 1):
-        mon_pat = "|".join(names)
-        # Numeric day ranges such as "6-7 Dec", "6–7 Dec", "Dec 6-7", or "December 6–8".
-        for m in re.finditer(
-            rf"(?<!\d)(\d{{1,2}})\s*[–—-]\s*(\d{{1,2}})\s*\b(?:{mon_pat})\b"
-            rf"|\b(?:{mon_pat})\b\.?\s*(\d{{1,2}})\s*[–—-]\s*(\d{{1,2}})(?!\d)",
-            text,
-            re.I,
-        ):
-            a_s, b_s = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
-            lo, hi = sorted((int(a_s), int(b_s)))
-            for d in candidates:
-                if d.month == month_idx and lo <= d.day <= hi and (not years or d.year in years):
-                    matched.add(d)
-    for d in candidates:
-        if d in matched or (years and d.year not in years):
+
+    # 1. Explicit ISO YYYY-MM-DD dates (single, range, or list).
+    iso_dates = []
+    for m in re.finditer(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)", text):
+        try:
+            iso_dates.append(datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date())
+        except ValueError:
             continue
-        mon_pat = "|".join(_MONTH_NAMES[d.month - 1])
-        day_pat = rf"(?<!\d)0?{d.day}(?!\d)"
-        if re.search(rf"\b(?:{mon_pat})\b\.?\s*{day_pat}|{day_pat}\s*\b(?:{mon_pat})\b", text, re.I):
-            matched.add(d)
-    return sorted(matched)
+    if iso_dates:
+        allowed_iso = set(iso_dates)
+        # Expand an explicit 2-endpoint ISO range ("2026-12-06 – 2026-12-08" / "to").
+        if len(iso_dates) == 2 and re.search(r"\d{4}-\d{2}-\d{2}\s*(?:[–—-]|\bto\b)\s*\d{4}-\d{2}-\d{2}", text, re.I):
+            lo, hi = sorted(iso_dates)
+            if 0 < (hi - lo).days <= 31:
+                cur = lo
+                while cur <= hi:
+                    allowed_iso.add(cur)
+                    cur += timedelta(days=1)
+        is_multi = len(allowed_iso) > 1
+        return True, is_multi, (lambda d, _s=allowed_iso: d in _s)
+
+    # 2. English month + day(s) after stripping 4-digit years and weekday words.
+    years = {int(y) for y in re.findall(r"(?<!\d)((?:19|20)\d{2})(?!\d)", text)}
+    cleaned = re.sub(r"(?<!\d)(?:19|20)\d{2}(?!\d)", " ", text)
+    cleaned = _WEEKDAY_RE.sub(" ", cleaned)
+    tokens: list[tuple[str, object]] = []
+    for m in _DATE_TOKEN_RE.finditer(cleaned):
+        if m.group("mon"):
+            mon_key = m.group("mon").rstrip(".").lower()
+            tokens.append(("MON", _MONTH_MAP[mon_key]))
+        elif m.group("day"):
+            day_val = int(m.group("day"))
+            if 1 <= day_val <= 31:
+                tokens.append(("DAY", day_val))
+        elif m.group("range"):
+            tokens.append(("RANGE", "-"))
+        elif m.group("sep"):
+            tokens.append(("SEP", m.group("sep")))
+
+    if not any(kind == "MON" for kind, _ in tokens):
+        return False, False, (lambda _d: True)
+
+    month_days: set[tuple[int, int]] = set()
+    # Cross-month ranges: DAY MON RANGE DAY MON or MON DAY RANGE MON DAY.
+    # For each month token, bind adjacent day numbers (including ranges and separated lists).
+    def expand_days(items: list[tuple[str, object]]) -> list[int]:
+        out_days: list[int] = []
+        i = 0
+        while i < len(items):
+            if items[i][0] == "DAY":
+                d1 = int(items[i][1])
+                if i + 2 < len(items) and items[i + 1][0] == "RANGE" and items[i + 2][0] == "DAY":
+                    d2 = int(items[i + 2][1])
+                    lo, hi = sorted((d1, d2))
+                    out_days.extend(range(lo, hi + 1))
+                    i += 3
+                    continue
+                out_days.append(d1)
+            i += 1
+        return out_days
+
+    # Partition tokens around MON tokens so both "6-7 Dec" / "6 & 7 Dec" and "Dec 6-7" / "30 Nov - 1 Dec" resolve cleanly.
+    mon_positions = [i for i, (k, _) in enumerate(tokens) if k == "MON"]
+    # Check if every DAY appears before its MON ("6–7 Dec", "30 Nov – 1 Dec") or after ("Dec 6–7", "Nov 30 – Dec 1").
+    claimed = [False] * len(tokens)
+    for pos_idx, mpos in enumerate(mon_positions):
+        mon = int(tokens[mpos][1])
+        # First collect consecutive DAY/RANGE/SEP immediately preceding mpos (if unclaimed).
+        left_start = mpos
+        while left_start > 0 and not claimed[left_start - 1] and tokens[left_start - 1][0] in ("DAY", "RANGE", "SEP"):
+            left_start -= 1
+        left_slice = tokens[left_start:mpos]
+        left_days = expand_days(left_slice)
+        if left_days:
+            for j in range(left_start, mpos):
+                claimed[j] = True
+            for d in left_days:
+                month_days.add((mon, d))
+            continue
+        # Otherwise collect consecutive DAY/RANGE/SEP immediately following mpos (up to next MON or RANGE before next MON's day).
+        next_mpos = mon_positions[pos_idx + 1] if pos_idx + 1 < len(mon_positions) else len(tokens)
+        right_end = mpos + 1
+        while right_end < next_mpos and not claimed[right_end] and tokens[right_end][0] in ("DAY", "RANGE", "SEP"):
+            # Stop before a trailing RANGE/SEP that connects to the next month's leading day ("Nov 30 - 1 Dec").
+            if tokens[right_end][0] in ("RANGE", "SEP") and right_end + 1 < next_mpos and next_mpos < len(tokens):
+                # Look ahead: if there is a single DAY right before next_mpos, leave RANGE+DAY for next_mpos.
+                if right_end + 2 == next_mpos and tokens[right_end + 1][0] == "DAY":
+                    break
+            right_end += 1
+        right_slice = tokens[mpos + 1:right_end]
+        right_days = expand_days(right_slice)
+        if right_days:
+            for j in range(mpos + 1, right_end):
+                claimed[j] = True
+            for d in right_days:
+                month_days.add((mon, d))
+
+    if not month_days:
+        return False, False, (lambda _d: True)
+    # Expand a 2-endpoint cross-month range (e.g. "30 Nov – 2 Dec") across month boundaries (<= 31 days).
+    if len(mon_positions) == 2 and len(month_days) == 2 and any(k == "RANGE" for k, _ in tokens):
+        pts = sorted(month_days)
+        (m1, d1), (m2, d2) = pts[0], pts[1]
+        if m1 != m2:
+            # Handle Dec -> Jan wrap as well as normal m1 < m2.
+            y1, y2 = (2024, 2025) if (m1 == 12 and m2 == 1) else (2024, 2024)
+            try:
+                lo_dt, hi_dt = datetime(y1, m1, d1).date(), datetime(y2, m2, d2).date()
+                if lo_dt > hi_dt:
+                    lo_dt, hi_dt = hi_dt, lo_dt
+                if 0 < (hi_dt - lo_dt).days <= 31:
+                    cur = lo_dt
+                    while cur <= hi_dt:
+                        month_days.add((cur.month, cur.day))
+                        cur += timedelta(days=1)
+            except ValueError:
+                pass
+
+    is_multi = len(month_days) > 1
+    return True, is_multi, (lambda d, _md=month_days, _yrs=years: (not _yrs or d.year in _yrs) and (d.month, d.day) in _md)
 
 
 def _usage_modal_day(facts: dict, run_dir: Path, candidates):
@@ -2122,8 +2228,13 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
             rounds to facts.asleep), or (None, None) when dates conflict or cannot be established."""
             if not all_log_days:
                 return None, None
-            if len(all_log_days) == 1:
-                return next(iter(all_log_days)), None
+
+            # Parse facts.date independently of times.log and constrain ALL candidate log dates to it
+            # (including the single-day shortcut and sparse logs so declared ranges never collapse).
+            date_active, date_is_multi, date_allows = _parse_facts_date_spec(facts.get("date"))
+            allowed_days = {d for d in all_log_days if date_allows(d)}
+            if not allowed_days:
+                return None, None
 
             def round_window_on(ws_s: int, we_s: int, d) -> tuple[int, int]:
                 dt_s = datetime.fromtimestamp(ws_s, tz=timezone.utc)
@@ -2147,13 +2258,13 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
                         if len(hits) == 1 and len(hits[0]) == 1:
                             task_round_map[tid] = next(iter(hits[0]))
 
-            # Collect in-round task-event dates per round: an event establishes a round's date only
-            # when its timestamp actually falls inside that round's clock window on ev_dt.date()
-            # (so an out-of-window late merge on the next day never moves a round to the wrong day).
+            # Collect in-round task-event dates per round across all_log_days (for conflict checks)
+            # and constrained to allowed_days (for resolution).
             any_known_task_event = any(tid in task_round_map for tid, _ in local_events)
+            all_event_round_days: list[set] = []
             event_round_days: list[set] = []
             for ws_s, we_s, rnums in synth_spans:
-                days_for_round = set()
+                all_ds = set()
                 for tid, ev_dt in local_events:
                     if any_known_task_event and task_round_map.get(tid) not in rnums:
                         continue
@@ -2161,93 +2272,113 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
                     w_start, w_end = round_window_on(ws_s, we_s, d)
                     ep = int(ev_dt.timestamp()) if ev_dt.tzinfo is not None else resolve_epoch(ev_dt)
                     if w_start <= ep <= w_end + 59:
-                        days_for_round.add(d)
-                event_round_days.append(days_for_round)
+                        all_ds.add(d)
+                all_event_round_days.append(all_ds)
+                event_round_days.append({d for d in all_ds if d in allowed_days})
 
-            # 1. Explicit run-level facts.date takes precedence over loose heuristics, but conflicts
-            #    against in-round task events fail closed (unresolved) rather than picking a wrong day.
-            date_matches = _match_facts_date(facts.get("date"), all_log_days)
-            explicit_single_day = date_matches[0] if len(date_matches) == 1 else None
-            explicit_is_multi = len(date_matches) > 1
-            if explicit_single_day is not None:
-                if any(ds - {explicit_single_day} for ds in event_round_days):
+            # 1. Single declared date or single unconstrained log day.
+            if date_active and not date_is_multi:
+                if any(ds - allowed_days for ds in all_event_round_days):
                     return None, None
-                return explicit_single_day, None
+                if len(allowed_days) == 1:
+                    return next(iter(allowed_days)), None
+            elif not date_active and len(allowed_days) == 1:
+                return next(iter(allowed_days)), None
 
-            def unique_sleep_day_for_round(ws_s: int, we_s: int):
+            def round_bounds_for(idx: int, rd_days: list[object]) -> tuple[int | None, int | None]:
+                """Chronological (lower_start, upper_end) bounds from already-resolved numbered rounds."""
+                my_rnums = synth_spans[idx][2]
+                my_min, my_max = min(my_rnums), max(my_rnums)
+                lower: int | None = None
+                upper: int | None = None
+                for j, rd_d in enumerate(rd_days):
+                    if rd_d is None or j == idx:
+                        continue
+                    other_rnums = synth_spans[j][2]
+                    o_start, o_end = round_window_on(synth_spans[j][0], synth_spans[j][1], rd_d)
+                    if max(other_rnums) < my_min:
+                        lower = o_end if lower is None else max(lower, o_end)
+                    elif min(other_rnums) > my_max:
+                        upper = o_start if upper is None else min(upper, o_start)
+                return lower, upper
+
+            def sleep_hits_for_round(ws_s: int, we_s: int, lower: int | None = None, upper: int | None = None) -> list:
                 hits = []
-                for d in sorted(all_log_days):
+                for d in sorted(allowed_days):
                     w_start, w_end = round_window_on(ws_s, we_s, d)
-                    if w_end > w_start and any((min(sb, w_end) - max(sa, w_start)) // 60 > 0 for sa, sb, _ in log_sleep_spans):
+                    if w_end <= w_start:
+                        continue
+                    if lower is not None and w_start < lower:
+                        continue
+                    if upper is not None and w_end > upper:
+                        continue
+                    if any((min(sb, w_end) - max(sa, w_start)) // 60 > 0 for sa, sb, _ in log_sleep_spans):
                         hits.append(d)
-                return hits[0] if len(hits) == 1 else None
+                return hits
 
-            # 2. Per-round resolution from in-round task events.
+            # 2. Per-round resolution from in-round task events, applying numbered-round chronological
+            #    bounds before any sleep-based fill for eventless rounds.
             if any(event_round_days):
                 rd_days: list[object] = [
                     next(iter(ds)) if len(ds) == 1 else None
                     for ds in event_round_days
                 ]
                 resolved_ev_days = {d for d in rd_days if d is not None}
-                # Fill unresolved rounds that have a unique logged sleep day; if all event-resolved
-                # rounds agree on one day and an unresolved round has no overlapping sleeps on any
-                # other day, share that single run day.
                 for idx, (ws_s, we_s, _) in enumerate(synth_spans):
                     if rd_days[idx] is not None or len(event_round_days[idx]) > 1:
                         continue
-                    sleep_day = unique_sleep_day_for_round(ws_s, we_s)
-                    if sleep_day is not None:
-                        rd_days[idx] = sleep_day
-                    elif len(resolved_ev_days) == 1 and not explicit_is_multi:
-                        any_other = any(
-                            d != next(iter(resolved_ev_days))
-                            and any(
-                                (min(sb, round_window_on(ws_s, we_s, d)[1]) - max(sa, round_window_on(ws_s, we_s, d)[0])) // 60 > 0
-                                for sa, sb, _ in log_sleep_spans
-                            )
-                            for d in all_log_days
-                        )
-                        if not any_other:
-                            rd_days[idx] = next(iter(resolved_ev_days))
+                    lower, upper = round_bounds_for(idx, rd_days)
+                    hits = sleep_hits_for_round(ws_s, we_s, lower, upper)
+                    if len(hits) == 1:
+                        rd_days[idx] = hits[0]
+                    elif len(hits) == 0 and len(resolved_ev_days) == 1 and not date_is_multi:
+                        cand_d = next(iter(resolved_ev_days))
+                        w_start, w_end = round_window_on(ws_s, we_s, cand_d)
+                        if (lower is None or w_start >= lower) and (upper is None or w_end <= upper):
+                            rd_days[idx] = cand_d
                 resolved_all = {d for d in rd_days if d is not None}
                 if not resolved_all:
                     return None, None
-                if len(resolved_all) == 1 and all(d is not None for d in rd_days):
+                if len(resolved_all) == 1 and not date_is_multi and all(d is not None for d in rd_days):
                     return next(iter(resolved_all)), None
                 return None, rd_days
 
-            # 3. No in-round task events: check run-level explicit evidence (facts.asleep, usage).
-            if not explicit_is_multi:
+            # 3. No in-round task events: check run-level explicit evidence (facts.asleep, usage) on allowed_days.
+            if not date_is_multi:
                 asleep_hm = {(z.get("start"), z.get("end")) for z in facts.get("asleep") or [] if z.get("start") and z.get("end")}
                 if asleep_hm:
-                    asleep_days = {a.date() for a, b, _ in raw_log_sleeps if (a.strftime("%H:%M"), b.strftime("%H:%M")) in asleep_hm}
+                    asleep_days = {
+                        a.date() for a, b, _ in raw_log_sleeps
+                        if a.date() in allowed_days and (a.strftime("%H:%M"), b.strftime("%H:%M")) in asleep_hm
+                    }
                     if len(asleep_days) == 1:
                         return next(iter(asleep_days)), None
 
-                usage_day = _usage_modal_day(facts, run_dir, all_log_days)
+                usage_day = _usage_modal_day(facts, run_dir, allowed_days)
                 if usage_day is not None:
                     return usage_day, None
 
-            # 4. Last fallback when no events or run-level date exist: per-round unique overlapping sleep day.
-            sleep_rd_days = [unique_sleep_day_for_round(ws_s, we_s) for ws_s, we_s, _ in synth_spans]
+            # 4. Last fallback when no events or run-level date exist: per-round unique overlapping sleep day
+            #    (constrained to allowed_days and checked for numbered-round chronological order).
+            sleep_rd_days: list[object] = []
+            for ws_s, we_s, _ in synth_spans:
+                hits = sleep_hits_for_round(ws_s, we_s)
+                sleep_rd_days.append(hits[0] if len(hits) == 1 else None)
+            # Drop any pair that violates numbered-round chronological order.
+            for idx in range(len(synth_spans)):
+                if sleep_rd_days[idx] is None:
+                    continue
+                lower, upper = round_bounds_for(idx, sleep_rd_days)
+                w_start, w_end = round_window_on(synth_spans[idx][0], synth_spans[idx][1], sleep_rd_days[idx])
+                if (lower is not None and w_start < lower) or (upper is not None and w_end > upper):
+                    sleep_rd_days[idx] = None
             resolved_sleep = {d for d in sleep_rd_days if d is not None}
-            if len(resolved_sleep) == 1 and not explicit_is_multi:
+            if len(resolved_sleep) == 1 and not date_is_multi:
                 d_only = next(iter(resolved_sleep))
-                # Verify no unresolved round has ambiguous multi-day sleeps colliding with d_only.
-                ambig = False
-                for idx, (ws_s, we_s, _) in enumerate(synth_spans):
-                    if sleep_rd_days[idx] is not None:
-                        continue
-                    hits = [
-                        d for d in all_log_days
-                        if any(
-                            (min(sb, round_window_on(ws_s, we_s, d)[1]) - max(sa, round_window_on(ws_s, we_s, d)[0])) // 60 > 0
-                            for sa, sb, _ in log_sleep_spans
-                        )
-                    ]
-                    if len(hits) > 1:
-                        ambig = True
-                        break
+                ambig = any(
+                    sleep_rd_days[idx] is None and len(sleep_hits_for_round(ws_s, we_s)) > 1
+                    for idx, (ws_s, we_s, _) in enumerate(synth_spans)
+                )
                 if not ambig:
                     return d_only, None
             if resolved_sleep:
@@ -2258,17 +2389,25 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
         to_epoch = make_to_epoch(undated_day)
         round_spans, open_end = compute_round_spans(to_epoch)
         per_round_days: list[object] | None = None
-        if round_spans and not clock.dated and undated_day is None:
-            multi_round_day, per_round_days = resolve_round_dates(round_spans)
-            if multi_round_day is not None:
-                cand_to_epoch = make_to_epoch(multi_round_day)
-                cand_spans, cand_open_end = compute_round_spans(cand_to_epoch)
-                if cand_spans:
-                    undated_day = multi_round_day
-                    to_epoch = cand_to_epoch
-                    round_spans = cand_spans
-                    open_end = cand_open_end
-                    per_round_days = None
+        if round_spans and not clock.dated:
+            synth_to_epoch = make_to_epoch(None)
+            synth_spans, synth_open_end = compute_round_spans(synth_to_epoch)
+            if synth_spans:
+                multi_round_day, per_round_days = resolve_round_dates(synth_spans)
+                if multi_round_day is not None:
+                    cand_to_epoch = make_to_epoch(multi_round_day)
+                    cand_spans, cand_open_end = compute_round_spans(cand_to_epoch)
+                    if cand_spans:
+                        undated_day = multi_round_day
+                        to_epoch = cand_to_epoch
+                        round_spans = cand_spans
+                        open_end = cand_open_end
+                        per_round_days = None
+                else:
+                    undated_day = None
+                    to_epoch = synth_to_epoch
+                    round_spans = synth_spans
+                    open_end = synth_open_end
 
         # Clip real-year times.log sleeps against resolved active round windows. When rounds resolve
         # per-round (some may stay None), clip log sleeps only against resolved rounds and let
@@ -2300,10 +2439,15 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
             raw_s, raw_e = z.get("start"), z.get("end")
             reason_z = str(z.get("reason") or "").strip()
             if round_spans and per_round_days is not None:
-                # Project facts.asleep onto each resolved round's own date (date-aware dedup against
-                # times_log_sleep_epochs) and clip directly against any unresolved round window.
+                is_logged_hm = bool(raw_s and raw_e and (raw_s, raw_e) in times_log_sleeps_hm)
+                # For resolved rounds, skip HH:MM entries already present in times.log (they were
+                # already clipped on their true calendar day, so never re-project them onto another
+                # round's date); project unpaired facts.asleep entries onto resolved rounds and
+                # preserve facts.asleep directly on any unresolved round window.
                 for (ws_s, we_s, _), rd_day in zip(round_spans, per_round_days):
                     if rd_day is not None:
+                        if is_logged_hm:
+                            continue
                         rd_to_ep = make_to_epoch(rd_day)
                         sa_r = rd_to_ep(raw_s)
                         sb_r = rd_to_ep(raw_e) if raw_e else rd_to_ep(

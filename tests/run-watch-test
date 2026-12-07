@@ -18,6 +18,7 @@ import math
 import os
 import plistlib
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -310,7 +311,7 @@ def sc_vm_pmset():
         with open(pmset_log, "w") as f:
             f.write("\n".join(log_lines) + "\n")
         with open(pmset, "w") as f:
-            f.write(f"#!/bin/sh\ncat {pmset_log}\n")
+            f.write(f"#!/bin/sh\ncat {shlex.quote(pmset_log)}\n")
         os.chmod(pmset, 0o755)
         vm_env = base_env(sub, RUN_WATCH_PMSET=pmset)
 
@@ -765,15 +766,17 @@ def sc_no_watch_and_often():
         bad = run_cmd([sys.executable, "-I", script, os.path.join(sub, "missing")])
         assert bad.returncode == 2, bad.stderr
 
-        # run_watch() timeout cleanup: kill the entire process group (including slow helper child) before untracking
-        to_run = os.path.join(sub, "timeout-run")
+        # run_watch() timeout cleanup: kill the entire process group (including slow helper child) before untracking.
+        # Use a temp subfolder with spaces and shell metacharacters to ensure paths are never interpreted as shell syntax.
+        to_base = os.path.join(sub, "timeout space 'q' $(echo pwn)")
+        to_run = os.path.join(to_base, "timeout-run")
         os.makedirs(to_run)
         with open(os.path.join(to_run, "watch.json"), "w") as f:
             json.dump({"started": stamp(time.time() - 600), "tasks": {}}, f)
-        slow_pid_file = os.path.join(sub, "slow-pmset.pid")
-        slow_pmset = os.path.join(sub, "slow-pmset")
+        slow_pid_file = os.path.join(to_base, "slow-pmset.pid")
+        slow_pmset = os.path.join(to_base, "slow-pmset")
         with open(slow_pmset, "w") as f:
-            f.write(f"#!/bin/sh\necho $$ > {slow_pid_file}\nexec sleep 30\n")
+            f.write(f"#!/bin/sh\nprintf '%s\\n' \"$$\" > {shlex.quote(slow_pid_file)}\nexec sleep 30\n")
         os.chmod(slow_pmset, 0o755)
         slow_env = base_env(sub, RUN_WATCH_PMSET=slow_pmset)
         timed_out = False
@@ -802,11 +805,11 @@ def sc_no_watch_and_often():
 
         # Exited-leader timeout cleanup: leader spawns a helper inheriting stdout and exits 0 immediately;
         # communicate() times out while leader is already dead, and _cleanup_watch must still kill the group.
-        exited_helper_pid_file = os.path.join(sub, "exited-leader-helper.pid")
+        exited_helper_pid_file = os.path.join(to_base, "exited-leader-helper.pid")
         exited_timed_out = False
         try:
             run_cmd(
-                ["/bin/sh", "-c", f"(sleep 30) & echo $! > {exited_helper_pid_file}; exit 0"],
+                ["/bin/sh", "-c", '(sleep 30) & echo "$!" > "$1"; exit 0', "sh", exited_helper_pid_file],
                 timeout=0.5,
             )
         except subprocess.TimeoutExpired:
@@ -826,6 +829,20 @@ def sc_no_watch_and_often():
                 break
             sleep_cancellable(0.05)
         assert helper_dead, f"helper {exited_helper_pid} survived timed-out group after leader exited"
+
+        # Final descendant sweep check: _descendant_tree([os.getpid()]) must walk live children while excluding self.
+        probe_child = subprocess.Popen(["sleep", "60"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            own_desc_pids, own_desc_pgids = _descendant_tree([os.getpid()])
+            assert probe_child.pid in own_desc_pids, (probe_child.pid, own_desc_pids)
+            assert probe_child.pid in own_desc_pgids, (probe_child.pid, own_desc_pgids)
+            assert os.getpid() not in own_desc_pids and os.getpgrp() not in own_desc_pgids
+        finally:
+            try:
+                os.killpg(probe_child.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            probe_child.wait(timeout=5)
     finally:
         stop_procs(tracked)
 
@@ -1204,7 +1221,7 @@ def sc_owner_settings_forget_ack():
         plistlib.dump({"readingSpeed": 1, "windowSection": "highlight", "notch": {"x": 2}, "apiToken": "b",
                        "long": "y" * 60, "same": True, "added": "k3Jd8sLq0Zp2Xv7Rt5Yw9"}, f, fmt=plistlib.FMT_XML)
     fake_defaults = os.path.join(bin_dir, "fake-defaults")
-    good_defaults_script = f"#!/bin/sh\n[ \"$2\" = com.example.app ] || {{ echo \"Domain $2 does not exist\" >&2; exit 1; }}\ncat {current}\n"
+    good_defaults_script = f"#!/bin/sh\n[ \"$2\" = com.example.app ] || {{ echo \"Domain $2 does not exist\" >&2; exit 1; }}\ncat {shlex.quote(current)}\n"
     with open(fake_defaults, "w") as f:
         f.write(good_defaults_script)
     os.chmod(fake_defaults, 0o755)
@@ -1912,7 +1929,12 @@ def _descendant_tree(seed_pids, seed_pgids=()):
     visited_pgids = set()
     queue = []
     for p in seed_pids:
-        if p > 1 and p != my_pid and p not in visited_pids:
+        if p == my_pid:
+            for child in children.get(my_pid, ()):
+                if child > 1 and child != my_pid and child not in visited_pids:
+                    visited_pids.add(child)
+                    queue.append(child)
+        elif p > 1 and p not in visited_pids:
             visited_pids.add(p)
             queue.append(p)
     for pg in seed_pgids:
@@ -2274,6 +2296,12 @@ def main():
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
+        if rem_pids or rem_pgids:
+            settle_deadline = time.monotonic() + 1.0
+            while time.monotonic() < settle_deadline:
+                if not any(_pgid_alive(pg) for pg in rem_pgids) and not any(_pid_alive(pid) for pid in rem_pids):
+                    break
+                time.sleep(0.02)
         shutil.rmtree(work, ignore_errors=True)
         if os.path.exists(work):
             time.sleep(0.05)
