@@ -1983,52 +1983,65 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
 
     if has_facts_timing:
         clock = Clock(values)
-        # For undated HH:MM facts, anchor to times.log's single local date (preferring tz_marks,
-        # then commit/merged/report event dates, then naive sleep dates), else synthetic 2000-01-01 UTC.
-        undated_day = None
-        if not clock.dated:
-            mark_days = {m.date() for m in tz_marks}
-            if len(mark_days) == 1:
-                undated_day = next(iter(mark_days))
-            elif len(event_days) == 1:
-                undated_day = next(iter(event_days))
-            elif len(naive_sleep_days) == 1:
-                undated_day = next(iter(naive_sleep_days))
+        # For undated HH:MM facts, preserve legacy single-round anchoring (unique tz_marks day, else
+        # synthetic 2000-01-01 UTC). Only when multiple active round windows exist, fall back to a
+        # unique local date across all times.log events/sleeps so real-year sleeps can clip cleanly.
+        mark_days = {m.date() for m in tz_marks}
+        legacy_undated_day = next(iter(mark_days)) if (not clock.dated and len(mark_days) == 1) else None
+        all_log_days = mark_days | event_days | naive_sleep_days
+        multi_round_day = legacy_undated_day
+        if not clock.dated and multi_round_day is None and len(all_log_days) == 1:
+            multi_round_day = next(iter(all_log_days))
 
-        def to_epoch(value: str | None) -> int | None:
-            if not value:
-                return None
-            if clock.dated:
-                return resolve_epoch(datetime.strptime(value, clock.format))
-            h, mn = value.split(":")
-            if undated_day is not None:
-                return resolve_epoch(datetime(undated_day.year, undated_day.month, undated_day.day, int(h), int(mn)))
-            return int(datetime(2000, 1, 1, int(h), int(mn), tzinfo=timezone.utc).timestamp())
+        def make_to_epoch(anchor_day):
+            def _to_epoch(value: str | None) -> int | None:
+                if not value:
+                    return None
+                if clock.dated:
+                    return resolve_epoch(datetime.strptime(value, clock.format))
+                h, mn = value.split(":")
+                if anchor_day is not None:
+                    return resolve_epoch(datetime(anchor_day.year, anchor_day.month, anchor_day.day, int(h), int(mn)))
+                return int(datetime(2000, 1, 1, int(h), int(mn), tzinfo=timezone.utc).timestamp())
+            return _to_epoch
 
         known = values + [t[k] for t in facts["tasks"] for k in ("launched", "ended") if t.get(k)]
-        open_end = to_epoch(run.get("end")) if run.get("end") else max((e for v in known if (e := to_epoch(v)) is not None), default=None)
 
-        raw_rounds: list[tuple[int, int | None]] = []
-        for rd in facts.get("rounds") or []:
-            rs = to_epoch(rd.get("start"))
-            if rs is not None:
-                raw_rounds.append((rs, to_epoch(rd.get("end"))))
-        raw_rounds.sort(key=lambda r: r[0])
-        merged_rounds: list[list[int]] = []
-        for idx, (rs, re_) in enumerate(raw_rounds):
-            if re_ is None:
-                next_rs = raw_rounds[idx + 1][0] if idx + 1 < len(raw_rounds) else None
-                end_cand = open_end if open_end is not None else rs
-                if next_rs is not None and next_rs >= rs:
-                    end_cand = min(end_cand, next_rs)
-                re_ = max(rs, end_cand)
-            elif re_ < rs:
-                re_ = rs
-            if merged_rounds and rs < merged_rounds[-1][1]:
-                merged_rounds[-1][1] = max(merged_rounds[-1][1], re_)
-            else:
-                merged_rounds.append([rs, re_])
-        round_spans = [(ws, we) for ws, we in merged_rounds] if len(merged_rounds) > 1 else []
+        def compute_round_spans(to_ep) -> tuple[list[tuple[int, int]], int | None]:
+            open_e = to_ep(run.get("end")) if run.get("end") else max((e for v in known if (e := to_ep(v)) is not None), default=None)
+            raw_r: list[tuple[int, int | None]] = []
+            for rd in facts.get("rounds") or []:
+                rs = to_ep(rd.get("start"))
+                if rs is not None:
+                    raw_r.append((rs, to_ep(rd.get("end"))))
+            raw_r.sort(key=lambda r: r[0])
+            merged_r: list[list[int]] = []
+            for idx, (rs, re_) in enumerate(raw_r):
+                if re_ is None:
+                    next_rs = raw_r[idx + 1][0] if idx + 1 < len(raw_r) else None
+                    end_cand = open_e if open_e is not None else rs
+                    if next_rs is not None and next_rs >= rs:
+                        end_cand = min(end_cand, next_rs)
+                    re_ = max(rs, end_cand)
+                if re_ <= rs:
+                    continue
+                if merged_r and rs < merged_r[-1][1]:
+                    merged_r[-1][1] = max(merged_r[-1][1], re_)
+                else:
+                    merged_r.append([rs, re_])
+            return ([(ws, we) for ws, we in merged_r] if len(merged_r) > 1 else []), open_e
+
+        undated_day = legacy_undated_day
+        to_epoch = make_to_epoch(undated_day)
+        round_spans, open_end = compute_round_spans(to_epoch)
+        if round_spans and multi_round_day is not None and multi_round_day != undated_day:
+            cand_to_epoch = make_to_epoch(multi_round_day)
+            cand_spans, cand_open_end = compute_round_spans(cand_to_epoch)
+            if cand_spans:
+                undated_day = multi_round_day
+                to_epoch = cand_to_epoch
+                round_spans = cand_spans
+                open_end = cand_open_end
 
         # Only clip real-year times.log sleeps against round_spans when both share the same date epoch;
         # if undated HH:MM facts have no unique day in times.log, let facts.asleep represent within-round sleeps.
@@ -2074,8 +2087,16 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
         if not round_spans:
             candidates.extend(_quiet_gap_candidates(intervals))
         else:
+            last_idx = len(round_spans) - 1
             for idx, (ws, we) in enumerate(round_spans):
-                r_intervals = [(max(a, ws), min(b, we)) for a, b in intervals if b >= ws and a <= we]
+                owns_end = idx == last_idx or round_spans[idx + 1][0] > we
+                r_intervals: list[tuple[int, int]] = []
+                for a, b in intervals:
+                    if b > a:
+                        if b > ws and a < we:
+                            r_intervals.append((max(a, ws), min(b, we)))
+                    elif ws <= a < we or (owns_end and a == we):
+                        r_intervals.append((a, a))
                 if r_intervals:
                     if idx > 0:
                         r_intervals.append((ws, ws))
