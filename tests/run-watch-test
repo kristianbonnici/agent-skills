@@ -45,21 +45,11 @@ def sleep_cancellable(seconds):
 
 
 def spawn(cmd, cwd, tracked, **kw):
-    if cancelled.is_set():
-        raise InterruptedError("cancelled")
-    p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True, **kw)
     with started_lock:
         if cancelled.is_set():
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            try:
-                p.wait(timeout=5)
-            except Exception:
-                pass
             raise InterruptedError("cancelled")
+        p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True, **kw)
         tracked.append(p)
         all_started.append(p)
     return p
@@ -107,46 +97,79 @@ def result(cid, t, text="ok"):
             "message": {"content": [{"type": "tool_result", "tool_use_id": cid, "content": text}]}}
 
 
-def git(*args, cwd):
-    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=cwd,
-                   check=True, capture_output=True)
-
-
-def run_watch(run_dir, env, *extra, timeout=120):
-    if cancelled.is_set():
-        raise InterruptedError("cancelled")
-    p = subprocess.Popen(
-        [sys.executable, "-I", script, run_dir, *extra],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-        start_new_session=True,
-    )
+def run_cmd(cmd, *, cwd=None, env=None, timeout=120, check=False, **kw):
     with started_lock:
         if cancelled.is_set():
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            try:
-                p.wait(timeout=5)
-            except Exception:
-                pass
             raise InterruptedError("cancelled")
+        p = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+            **kw,
+        )
         all_started.append(p)
     try:
         out, err = p.communicate(timeout=timeout)
     finally:
-        with started_lock:
-            try:
-                all_started.remove(p)
-            except ValueError:
-                pass
+        _cleanup_watch(p)
     if cancelled.is_set():
         raise InterruptedError("cancelled")
-    assert p.returncode == 0, (p.returncode, err, out)
-    return out.splitlines()
+    if check and p.returncode != 0:
+        raise subprocess.CalledProcessError(p.returncode, cmd, output=out, stderr=err)
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
+def git(*args, cwd):
+    run_cmd(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=cwd, check=True)
+
+
+def _start_watch(run_dir, env, *extra):
+    with started_lock:
+        if cancelled.is_set():
+            raise InterruptedError("cancelled")
+        p = subprocess.Popen(
+            [sys.executable, "-I", script, run_dir, *extra],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        all_started.append(p)
+    return p
+
+
+def _cleanup_watch(p):
+    if p.poll() is None:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            pass
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            pass
+    for stream in (p.stdout, p.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    with started_lock:
+        try:
+            all_started.remove(p)
+        except ValueError:
+            pass
+
+
+def run_watch(run_dir, env, *extra, timeout=120):
+    res = run_cmd([sys.executable, "-I", script, run_dir, *extra], env=env, timeout=timeout)
+    assert res.returncode == 0, (res.returncode, res.stderr, res.stdout)
+    return res.stdout.splitlines()
 
 
 def lines_for(lines, word, task):
@@ -259,12 +282,12 @@ def sc_vm_pmset():
         if has_cc:
             with open(qemu + ".c", "w") as f:
                 f.write("#include <unistd.h>\nint main(void) { sleep(60); return 0; }\n")
-            has_cc = subprocess.run(["cc", "-o", qemu, qemu + ".c"], capture_output=True).returncode == 0
+            has_cc = run_cmd(["cc", "-o", qemu, qemu + ".c"]).returncode == 0
         if has_cc:
             qp = spawn([qemu], sub, tracked)
             deadline = time.monotonic() + 3.0
             while time.monotonic() < deadline:
-                if subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(qp.pid)], capture_output=True, text=True).stdout.strip():
+                if run_cmd(["/bin/ps", "-o", "comm=", "-p", str(qp.pid)]).stdout.strip():
                     break
                 sleep_cancellable(0.05)
 
@@ -376,7 +399,7 @@ def sc_core_hangs():
                 f.write(text)
             git("commit", "-q", "-am", name, cwd=other)
             git("merge", "-q", "--ff-only", name, cwd=repo)
-            branch_heads[name] = subprocess.run(["git", "-C", other, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+            branch_heads[name] = run_cmd(["git", "-C", other, "rev-parse", "HEAD"]).stdout.strip()
 
         t_ready_file = os.path.join(elsewhere, "t-sock-ready")
         t_call = time.time()
@@ -420,7 +443,7 @@ def sc_core_hangs():
         # Wait for O's child (sleep 600) and T's loopback TCP socket so we know exact readiness time.
         ready_deadline = time.monotonic() + 10.0
         while time.monotonic() < ready_deadline:
-            o_kids = subprocess.run(["pgrep", "-P", str(procs["O"].pid)], capture_output=True, text=True).stdout.split()
+            o_kids = run_cmd(["pgrep", "-P", str(procs["O"].pid)]).stdout.split()
             if o_kids and os.path.exists(t_ready_file):
                 break
             sleep_cancellable(0.05)
@@ -552,7 +575,7 @@ def sc_core_hangs():
         assert str(server.pid) not in a[0], text
         # a lease that holds its turn is judged by its command: the stuck command is named, not the lease
         o = lines_for(out, "hang", "O")
-        held = subprocess.run(["pgrep", "-P", str(procs["O"].pid)], capture_output=True, text=True).stdout.split()
+        held = run_cmd(["pgrep", "-P", str(procs["O"].pid)]).stdout.split()
         assert len(o) == 1 and held and f"kill {held[0]}" in o[0] and f"kill {procs['O'].pid}" not in o[0], (held, text)
         # idle now but busy earlier, or holding a network connection: a look, not a kill
         p = lines_for(out, "idle", "P")
@@ -590,10 +613,10 @@ def sc_core_hangs():
         assert any(line.startswith(f"keep-awake: caffeinate pid {dead.pid}") for line in out), text
         assert not any(line.startswith("sampler:") for line in out), text
         # exact times, once
-        head = subprocess.run(["git", "-C", wt["A"], "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        head = run_cmd(["git", "-C", wt["A"], "rev-parse", "HEAD"]).stdout.strip()
         assert any(line.startswith("commit A ") and head[:10] in line and "the change" in line for line in out), text
         assert any(line.startswith("merged A ") and head[:10] in line and "into main" in line for line in out), text
-        sibling = subprocess.run(["git", "-C", sib, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        sibling = run_cmd(["git", "-C", sib, "rev-parse", "HEAD"]).stdout.strip()
         assert not any(line.startswith("merged A ") and sibling[:10] in line for line in out), text
         assert any(line.startswith("merged A ") and branch_heads["task/a-m3"][:10] in line for line in out), text
         assert not any(line.startswith("merged A ") and branch_heads["task/a-m2"][:10] in line for line in out), text
@@ -734,10 +757,45 @@ def sc_no_watch_and_often():
             run_watch(run_dir, often)
         assert a_samples()[0] == first and len(a_samples()) <= 9, a_samples()
 
-        bad = subprocess.run([sys.executable, "-I", script], capture_output=True, text=True)
+        bad = run_cmd([sys.executable, "-I", script])
         assert bad.returncode == 2 and "Usage" in bad.stderr, bad.stderr
-        bad = subprocess.run([sys.executable, "-I", script, os.path.join(sub, "missing")], capture_output=True, text=True)
+        bad = run_cmd([sys.executable, "-I", script, os.path.join(sub, "missing")])
         assert bad.returncode == 2, bad.stderr
+
+        # run_watch() timeout cleanup: kill the entire process group (including slow helper child) before untracking
+        to_run = os.path.join(sub, "timeout-run")
+        os.makedirs(to_run)
+        with open(os.path.join(to_run, "watch.json"), "w") as f:
+            json.dump({"started": stamp(time.time() - 600), "tasks": {}}, f)
+        slow_pid_file = os.path.join(sub, "slow-pmset.pid")
+        slow_pmset = os.path.join(sub, "slow-pmset")
+        with open(slow_pmset, "w") as f:
+            f.write(f"#!/bin/sh\necho $$ > {slow_pid_file}\nexec sleep 30\n")
+        os.chmod(slow_pmset, 0o755)
+        slow_env = base_env(sub, RUN_WATCH_PMSET=slow_pmset)
+        timed_out = False
+        try:
+            run_watch(to_run, slow_env, timeout=1.0)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        assert timed_out, "expected run_watch() to raise TimeoutExpired on hung helper"
+        assert os.path.exists(slow_pid_file) and open(slow_pid_file).read().strip(), (
+            "expected slow pmset helper to start before run_watch() timeout"
+        )
+        slow_pid = int(open(slow_pid_file).read().strip())
+        dead = False
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(slow_pid, 0)
+            except ProcessLookupError:
+                dead = True
+                break
+            sleep_cancellable(0.05)
+        assert dead, f"timed-out run_watch() child process {slow_pid} survived cleanup"
+        ps_to = run_cmd(["/bin/ps", "-axo", "pid=,args="], timeout=5).stdout
+        stray_to = [l.strip() for l in ps_to.splitlines() if to_run in l]
+        assert not stray_to, f"timed-out run_watch() process survived cleanup: {stray_to}"
     finally:
         stop_procs(tracked)
 
@@ -797,7 +855,7 @@ def sc_blind_and_other_computer():
     assert not any(l.startswith("blind R") for l in again_r) and "R" in json.load(open(state_file))["blind"], again_r
 
     # without the run's own "computer", this computer's name decides: a task on it is read as usual
-    local_name = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True).stdout.strip() \
+    local_name = run_cmd(["scutil", "--get", "LocalHostName"]).stdout.strip() \
         if shutil.which("scutil") else ""
     local_name = local_name or socket.gethostname().split(".")[0]
     del w["computer"]
@@ -939,7 +997,7 @@ def sc_antigravity_main():
         ag_watch = os.path.join(ag_run, "watch.json")
         with open(ag_watch, "w") as f:
             json.dump({"started": stamp(old_ag), "tasks": ag_tasks}, f)
-        ag_out1 = subprocess.run([sys.executable, "-I", script, ag_run], capture_output=True, text=True, env=ag_env, timeout=120)
+        ag_out1 = run_cmd([sys.executable, "-I", script, ag_run], env=ag_env, timeout=120)
         assert ag_out1.returncode == 0 and "Traceback" not in ag_out1.stderr, (ag_out1.returncode, ag_out1.stderr)
         ag_lines1 = ag_out1.stdout.splitlines()
         ag_text1 = "\n".join(ag_lines1)
@@ -1002,7 +1060,7 @@ def sc_antigravity_main():
                     pass
             finally:
                 probe.close()
-            ag_locked = subprocess.run([sys.executable, "-I", script, ag_run], capture_output=True, text=True, env=ag_env, timeout=120)
+            ag_locked = run_cmd([sys.executable, "-I", script, ag_run], env=ag_env, timeout=120)
             assert ag_locked.returncode == 0 and "Traceback" not in ag_locked.stderr, (ag_locked.returncode, ag_locked.stderr)
             ag_locked_state = json.load(open(ag_state_path))
             assert "AG1" not in ag_locked_state["blind"] and ag_locked_state["sessions"]["AG1"].endswith("ag1-active-uuid.db"), ag_locked_state
@@ -1023,7 +1081,7 @@ def sc_antigravity_main():
                             "thread": "mcp:launch:ag10", "status": "running", "launched": stamp(time.time())}
         with open(ag_watch, "w") as f:
             json.dump({"started": stamp(old_ag), "tasks": ag_tasks}, f)
-        ag_out3 = subprocess.run([sys.executable, "-I", script, ag_run], capture_output=True, text=True, env=ag_env, timeout=120)
+        ag_out3 = run_cmd([sys.executable, "-I", script, ag_run], env=ag_env, timeout=120)
         assert ag_out3.returncode == 0 and "Traceback" not in ag_out3.stderr, (ag_out3.returncode, ag_out3.stderr)
         assert len(lines_for(ag_out3.stdout.splitlines(), "blind", "AG10")) == 1, ag_out3.stdout
         ag_state3 = json.load(open(os.path.join(ag_run, "run-watch.state.json")))
@@ -1068,7 +1126,7 @@ def sc_antigravity_ro():
         json.dump({"started": stamp(old_ag), "tasks": {
             "RO1": {"worktree": ro_wt, "harness": "antigravity", "thread": "mcp:launch:ro1", "status": "running", "launched": stamp(old_ag)},
         }}, f)
-    ro_seed = subprocess.run([sys.executable, "-I", script, ro_run], capture_output=True, text=True, env=ro_env, timeout=120)
+    ro_seed = run_cmd([sys.executable, "-I", script, ro_run], env=ro_env, timeout=120)
     assert ro_seed.returncode == 0 and "RO1" not in json.load(open(os.path.join(ro_run, "run-watch.state.json")))["blind"], ro_seed.stderr
     ro_con = sqlite3.connect(ro_db)
     ro_con.execute(
@@ -1092,7 +1150,7 @@ def sc_antigravity_ro():
                 pass
         finally:
             ro_probe.close()
-        ro_res = subprocess.run([sys.executable, "-I", script, ro_run], capture_output=True, text=True, env=ro_env, timeout=120)
+        ro_res = run_cmd([sys.executable, "-I", script, ro_run], env=ro_env, timeout=120)
         assert ro_res.returncode == 0 and "Traceback" not in ro_res.stderr, (ro_res.returncode, ro_res.stderr)
         ro_state = json.load(open(os.path.join(ro_run, "run-watch.state.json")))
         assert "RO1" not in ro_state["blind"] and ro_state["sessions"]["RO1"].endswith("ro1-remembered-uuid.db"), ro_state
@@ -1136,7 +1194,7 @@ def sc_owner_settings_forget_ack():
         json.dump(o_watch, f)
 
     def own(**kw):
-        done = subprocess.run([sys.executable, "-I", script, o_run], capture_output=True, text=True, env=dict(o_env, **kw), timeout=120)
+        done = run_cmd([sys.executable, "-I", script, o_run], env=dict(o_env, **kw), timeout=120)
         assert done.returncode == 0 and "Traceback" not in done.stderr, done.stderr
         return done.stdout.splitlines()
 
@@ -1175,9 +1233,13 @@ def sc_owner_settings_forget_ack():
     with open(current, "wb") as f:
         plistlib.dump({"readingSpeed": 1.2, "windowSection": "highlight", "notch": {"x": 2}, "apiToken": "b",
                        "long": "y" * 60, "same": True, "added": "k3Jd8sLq0Zp2Xv7Rt5Yw9"}, f)
-    both = [subprocess.Popen([sys.executable, "-I", script, o_run], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             env=o_env) for _ in range(2)]
-    ran = [p.communicate(timeout=120) for p in both]
+    both = []
+    try:
+        both = [_start_watch(o_run, o_env) for _ in range(2)]
+        ran = [p.communicate(timeout=120) for p in both]
+    finally:
+        for p in both:
+            _cleanup_watch(p)
     assert all(p.returncode == 0 for p in both) and not any("Traceback" in err for _, err in ran), ran
     said = [l for out_s, _ in ran for l in out_s.splitlines() if l.startswith("settings com.example.app: readingSpeed")]
     assert said == ["settings com.example.app: readingSpeed 1.4→1.2"], said
@@ -1188,16 +1250,15 @@ def sc_owner_settings_forget_ack():
     st["sessions"] = {"B": "/old/log.jsonl", "C": "/c.jsonl"}
     with open(st_path, "w") as f:
         json.dump(st, f)
-    forgot = subprocess.run([sys.executable, "-I", script, o_run, "--forget-session", "B"], capture_output=True, text=True, env=o_env)
+    forgot = run_cmd([sys.executable, "-I", script, o_run, "--forget-session", "B"], env=o_env)
     assert forgot.returncode == 0 and forgot.stdout.strip() == "forgot B's session", forgot
     assert json.load(open(st_path))["sessions"] == {"C": "/c.jsonl"}
     before_forget = open(st_path).read()
-    again = subprocess.run([sys.executable, "-I", script, o_run, "--forget-session", "B"], capture_output=True, text=True, env=o_env)
+    again = run_cmd([sys.executable, "-I", script, o_run, "--forget-session", "B"], env=o_env)
     assert again.returncode == 0 and "none was remembered" in again.stdout, again
     assert open(st_path).read() == before_forget
     for extra in (["--as", "den-mac"], ["--as", ""], ["--watch", "-"], ["--watch", ""], ["--ack-once", "1-1"], []):
-        bad_use = subprocess.run([sys.executable, "-I", script, o_run, *extra, "--forget-session", "" if not extra else "C"],
-                                 capture_output=True, text=True, env=o_env)
+        bad_use = run_cmd([sys.executable, "-I", script, o_run, *extra, "--forget-session", "" if not extra else "C"], env=o_env)
         assert bad_use.returncode == 2, (extra, bad_use)
     assert json.load(open(st_path))["sessions"] == {"C": "/c.jsonl"}
 
@@ -1213,10 +1274,9 @@ def sc_owner_settings_forget_ack():
     def2 = [l for l in own(RUN_WATCH_DEFER_ACK=ack_file) if l.startswith("settings ")]
     assert def2 == ["settings com.example.app: readingSpeed 1.4→1.5"], def2
     for bad_ack in ([o_run, "--ack-once", ""], [o_run, "--ack-once", "bad-id"], [o_run, "--as", "", "--ack-once", pending_ids[0]]):
-        res_bad = subprocess.run([sys.executable, "-I", script, *bad_ack], capture_output=True, text=True, env=o_env)
+        res_bad = run_cmd([sys.executable, "-I", script, *bad_ack], env=o_env)
         assert res_bad.returncode == 2, (bad_ack, res_bad)
-    ack_ok = subprocess.run([sys.executable, "-I", script, o_run, "--ack-once", ",".join(pending_ids)],
-                            capture_output=True, text=True, env=o_env)
+    ack_ok = run_cmd([sys.executable, "-I", script, o_run, "--ack-once", ",".join(pending_ids)], env=o_env)
     assert ack_ok.returncode == 0, ack_ok
     assert not any(l.startswith("settings ") for l in own(RUN_WATCH_DEFER_ACK=ack_file))
 
@@ -1230,7 +1290,7 @@ def sc_owner_settings_forget_ack():
     before_forget = open(st_path).read()
     with open(st_path, "w") as f:
         f.write("[1]")
-    broken = subprocess.run([sys.executable, "-I", script, o_run, "--forget-session", "C"], capture_output=True, text=True, env=o_env)
+    broken = run_cmd([sys.executable, "-I", script, o_run, "--forget-session", "C"], env=o_env)
     assert broken.returncode == 1 and "can't be read" in broken.stderr, broken
     assert open(st_path).read() == "[1]"
     with open(st_path, "w") as f:
@@ -1385,8 +1445,7 @@ def sc_watcher_and_finishing():
             f.write(f"{fake_watcher.pid}\n")
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline:
-            if "watch-wait" in subprocess.run(["/bin/ps", "-o", "args=", "-p", str(fake_watcher.pid)],
-                                              capture_output=True, text=True).stdout:
+            if "watch-wait" in run_cmd(["/bin/ps", "-o", "args=", "-p", str(fake_watcher.pid)]).stdout:
                 break
             sleep_cancellable(0.05)
         assert not any(l.startswith("watcher") for l in run_watch(w_run, env)), "a running watcher"
@@ -1594,8 +1653,7 @@ def sc_cleanup_defer_and_m12():
         ack_pairs = json.load(open(ack_file))
         ack_ids = ",".join(p[0] for p in ack_pairs if p[1].startswith("cleanup M5"))
         assert ack_ids
-        r_ack = subprocess.run([sys.executable, "-I", script, cl_run, "--ack-once", ack_ids],
-                               capture_output=True, text=True, env=cl_env, timeout=30)
+        r_ack = run_cmd([sys.executable, "-I", script, cl_run, "--ack-once", ack_ids], env=cl_env, timeout=30)
         assert r_ack.returncode == 0, r_ack.stderr
         assert not lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M5"), "acked cleanup stays throttled"
 
@@ -1659,7 +1717,7 @@ def sc_cleanup_live_and_own():
         cx2_srv = spawn([fake_codex_bin, "-c", "sleep 600; :", "codex", "app-server"], wts["CX2"], tracked)
         m11_deadline = time.monotonic() + 3.0
         while time.monotonic() < m11_deadline:
-            if subprocess.run(["pgrep", "-P", str(m11_agent.pid)], capture_output=True, text=True).stdout.split():
+            if run_cmd(["pgrep", "-P", str(m11_agent.pid)]).stdout.split():
                 break
             sleep_cancellable(0.05)
 
@@ -1717,7 +1775,7 @@ def sc_cleanup_reflog_and_update():
         f.write("picked\n")
     git("add", "cp.txt", cwd=cp_src_wt)
     git("commit", "-q", "-m", "source commit", cwd=cp_src_wt)
-    cp_sha = subprocess.run(["git", "-C", cp_src_wt, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    cp_sha = run_cmd(["git", "-C", cp_src_wt, "rev-parse", "HEAD"], check=True).stdout.strip()
     git("cherry-pick", cp_sha, cwd=cl_wt_m9)
     m9_gdir = open(os.path.join(cl_wt_m9, ".git")).read().split(":", 1)[1].strip()
     age_tree(cl_wt_m9, old_cl)
@@ -1757,7 +1815,7 @@ def sc_cleanup_reflog_and_update():
         json.dump({"scalar_parent": "old", "obj_parent": {"drop": 1, "stay": 2},
                    "tasks": {"T1": {"worktree": "/wt/t1", "status": "merged"}}}, f)
     os.chmod(upd_wpath, 0o600)
-    r_upd = subprocess.run(
+    r_upd = run_cmd(
         [sys.executable, "-I", script, upd_run, "--update-watch",
          json.dumps({
              "absent_parent": {"drop": None, "keep": 1, "deep": {"gone": None, "ok": 2}},
@@ -1767,13 +1825,13 @@ def sc_cleanup_reflog_and_update():
                        "T1-prev": {"thread": "thr-old", "status": "stopped"},
                        "T2": {"worktree": "/wt/t2", "status": "running", "session": None}},
          })],
-        capture_output=True, text=True, env=cl_env, timeout=30, umask=0o022,
+        env=cl_env, timeout=30, umask=0o022,
     )
     assert r_upd.returncode == 0, r_upd.stderr
     assert stat.S_IMODE(os.stat(upd_wpath).st_mode) == 0o600, oct(os.stat(upd_wpath).st_mode)
     os.chmod(upd_wpath, 0o640)
-    r_upd2 = subprocess.run([sys.executable, "-I", script, upd_run, "--update-watch", '{"extra": 1}'],
-                            capture_output=True, text=True, env=cl_env, timeout=30, umask=0o022)
+    r_upd2 = run_cmd([sys.executable, "-I", script, upd_run, "--update-watch", '{"extra": 1}'],
+                     env=cl_env, timeout=30, umask=0o022)
     assert r_upd2.returncode == 0, r_upd2.stderr
     assert stat.S_IMODE(os.stat(upd_wpath).st_mode) == 0o640, oct(os.stat(upd_wpath).st_mode)
 
@@ -1790,10 +1848,102 @@ def sc_cleanup_reflog_and_update():
         '{"tasks": "not-an-object"}',
         '{"tasks": {"T1": "not-an-object"}}',
     ):
-        r_bad = subprocess.run([sys.executable, "-I", script, upd_run, "--update-watch", bad_patch],
-                               capture_output=True, text=True, env=cl_env, timeout=30)
+        r_bad = run_cmd([sys.executable, "-I", script, upd_run, "--update-watch", bad_patch], env=cl_env, timeout=30)
         assert r_bad.returncode == 2, (bad_patch, r_bad.returncode, r_bad.stderr)
     assert "TYPO" not in json.load(open(upd_wpath))["tasks"]
+
+
+def _descendant_pids(root_pid):
+    out = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,pgid="], capture_output=True, text=True, timeout=5).stdout
+    children = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        try:
+            pid, ppid, _ = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        children.setdefault(ppid, []).append(pid)
+    seen = set()
+    queue = [root_pid]
+    while queue:
+        cur = queue.pop()
+        for child in children.get(cur, ()):
+            if child not in seen:
+                seen.add(child)
+                queue.append(child)
+    return seen
+
+
+def sc_cancel_cleanup():
+    """Verify tests/run-watch-test's own SIGTERM/SIGINT cleanup: exit 143/130, zero surviving children, temp dir removed."""
+    self_path = os.path.abspath(__file__)
+    for sig_name, sig_num in (("sigterm", signal.SIGTERM), ("sigint", signal.SIGINT)):
+        if cancelled.is_set():
+            return
+        probe_tmp = os.path.join(work, f"cancel-{sig_name}-tmp")
+        os.makedirs(probe_tmp)
+        env = dict(os.environ, TMPDIR=probe_tmp, RUN_WATCH_TEST_INNER="1")
+        with started_lock:
+            if cancelled.is_set():
+                raise InterruptedError("cancelled")
+            proc = subprocess.Popen(
+                [sys.executable, "-I", self_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                start_new_session=True,
+            )
+            all_started.append(proc)
+        try:
+            child_work = None
+            observed_desc = set()
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    out, err = proc.communicate(timeout=5)
+                    raise AssertionError(f"cancel probe ({sig_name}) exited early ({proc.returncode}): {err} {out}")
+                entries = [e for e in os.listdir(probe_tmp) if e.startswith("run-watch-test.")]
+                if entries:
+                    child_work = os.path.realpath(os.path.join(probe_tmp, entries[0]))
+                desc = _descendant_pids(proc.pid)
+                observed_desc |= desc
+                if child_work and len(desc) >= 2:
+                    break
+                sleep_cancellable(0.03)
+            assert child_work and len(observed_desc) >= 2, (sig_name, child_work, observed_desc)
+            # Capture one final descendant snapshot right before sending the signal.
+            observed_desc |= _descendant_pids(proc.pid)
+            proc.send_signal(sig_num)
+            out, err = proc.communicate(timeout=15)
+            assert proc.returncode == 128 + sig_num, (sig_name, proc.returncode, out, err)
+            # Verify every spawned descendant is dead and no process still references child_work.
+            wait_dead = time.monotonic() + 3.0
+            while time.monotonic() < wait_dead:
+                alive = []
+                for pid in observed_desc:
+                    try:
+                        os.kill(pid, 0)
+                        alive.append(pid)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        pass
+                if not alive:
+                    break
+                sleep_cancellable(0.05)
+            else:
+                raise AssertionError(f"descendant(s) survived {sig_name}: {alive}")
+            ps_args = subprocess.run(["/bin/ps", "-axo", "pid=,args="], capture_output=True, text=True, timeout=5).stdout
+            stray = [l.strip() for l in ps_args.splitlines() if child_work in l]
+            assert not stray, f"stray process(es) referencing {child_work} survived {sig_name}: {stray}"
+            assert not os.path.exists(child_work) and os.listdir(probe_tmp) == [], (
+                f"run-watch-test temp dir survived {sig_name}: {os.listdir(probe_tmp)}"
+            )
+        finally:
+            _cleanup_watch(proc)
 
 
 def main():
@@ -1831,11 +1981,14 @@ def main():
         sc_no_watch_and_often,
     ]
     pool = None
+    futures = {}
+    is_inner = os.environ.get("RUN_WATCH_TEST_INNER") == "1"
     try:
-        # Run VM check alone first so its temporary qemu-system-aarch64 process never overlaps with other scenarios.
-        sc_vm_pmset()
-        if cancelled.is_set():
-            return
+        if not is_inner:
+            # Run VM check alone first so its temporary qemu-system-aarch64 process never overlaps with other scenarios.
+            sc_vm_pmset()
+            if cancelled.is_set():
+                return
         max_workers = min(len(scenarios), max(4, min(8, os.cpu_count() or 4)))
         errors = []
         pool = ThreadPoolExecutor(max_workers=max_workers)
@@ -1855,16 +2008,36 @@ def main():
             for name, exc in errors:
                 print(f"FAILED scenario {name}: {exc!r}", file=sys.stderr)
             raise errors[0][1]
+        if not cancelled.is_set() and not is_inner:
+            sc_cancel_cleanup()
     finally:
         cancelled.set()
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
-        for _ in range(2):
+        # Kill all tracked child process groups first so blocked worker communicate() calls return immediately,
+        # then wait briefly for worker threads to finish so nothing recreates files under work before rmtree.
+        sweep_deadline = time.monotonic() + 1.0
+        while True:
             with started_lock:
                 leftover = list(all_started)
             stop_procs(leftover)
-            time.sleep(0.05)
+            if (not futures or all(f.done() for f in futures)) and not all_started:
+                break
+            if time.monotonic() >= sweep_deadline:
+                break
+            time.sleep(0.03)
+        with started_lock:
+            leftover = list(all_started)
+        stop_procs(leftover)
+        for pid in _descendant_pids(os.getpid()):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
         shutil.rmtree(work, ignore_errors=True)
+        if os.path.exists(work):
+            time.sleep(0.05)
+            shutil.rmtree(work, ignore_errors=True)
         if term_sig[0]:
             os._exit(128 + term_sig[0])
 
