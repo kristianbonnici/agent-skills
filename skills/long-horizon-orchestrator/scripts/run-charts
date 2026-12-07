@@ -529,11 +529,13 @@ def pick_round(facts: dict, which: str | None) -> dict | None:
     raise SystemExit(f"run-charts: --round {which}: the facts' rounds are {listed}")
 
 
-def round_view(facts: dict, rd: dict) -> tuple[dict, set[str]]:
-    """One round's facts alone, and its task IDs: the round's span (to its end, else the next round's start,
-    else the run's end or the latest time given), its tasks, the run's turns and pauses inside it and the sleeps
-    touching it, so its run-time and usage lines come out as a run's would. The orchestrator's worked time and wakes are its
-    turns inside the span, or the round's own "worked_minutes" and "wakes" when the facts give them."""
+def round_view(facts: dict, rd: dict) -> tuple[dict, set[str], bool]:
+    """One round's facts alone, its task IDs, and whether its end was given (not taken from the latest time):
+    the round's span (to its end, else the next round's start, else the run's end or the latest time given),
+    its tasks with their times, turns and pauses clipped to the span (a task may launch up to 15 minutes before
+    its round's start), the run's turns starting in it (the next round owns a turn on its first minute) and the
+    sleeps touching it, so its run-time and usage lines come out as a run's would. The orchestrator's worked time
+    and wakes are its turns inside the span, or the round's own "worked_minutes" and "wakes" when the facts give them."""
     clock = facts_clock(facts)
     at = lambda v: datetime.strptime(v, clock.format)
     run = facts.get("run") or {}
@@ -541,8 +543,11 @@ def round_view(facts: dict, rd: dict) -> tuple[dict, set[str]]:
     start = rd["start"]
     later = [r["start"] for r in rounds if r.get("start") and at(r["start"]) > at(start)]
     known = times_of(facts) + [v for item in [run, *facts["tasks"]] for turn in item.get("turns") or [] for v in turn]
-    end = rd.get("end") or (min(later, key=at) if later else None) or run.get("end") or max(known, key=at)
-    end = max(start, end, key=at)
+    given = rd.get("end") or (min(later, key=at) if later else None) or run.get("end")
+    end = max(start, given or max(known, key=at), key=at)
+    closing = not any(at(v) == at(end) for v in later)   # a turn on the last minute is this round's only when none starts then
+    inside_turn = lambda a, b: at(start) <= at(a) < at(end) or (closing and at(a) == at(end)) or at(a) < at(start) < at(b)
+    clip = lambda v: min(max(v, start, key=at), end, key=at)
     ids = {i for i, n in task_rounds(facts).items() if n == rd["n"]}
     every = {t["id"] for t in facts["tasks"]}
 
@@ -559,8 +564,7 @@ def round_view(facts: dict, rd: dict) -> tuple[dict, set[str]]:
                 continue   # a pause that stopped only other rounds' tasks
             out.append(dict(item, start=max(a, start, key=at), end=min(b, end, key=at)) if clip else item)
         return out
-    turns = [[max(a, start, key=at), min(b, end, key=at)] for a, b in run.get("turns") or []
-             if at(start) <= at(a) <= at(end) or at(a) < at(start) < at(b)]
+    turns = [[clip(a), clip(b)] for a, b in run.get("turns") or [] if inside_turn(a, b)]
     view_run = {k: v for k, v in run.items() if k not in ("start", "end", "turns", "worked_minutes", "wakes")}
     view_run.update(start=start, end=end)
     if run.get("turns"):
@@ -573,6 +577,15 @@ def round_view(facts: dict, rd: dict) -> tuple[dict, set[str]]:
         if t["id"] not in ids:
             continue
         t = {k: v for k, v in t.items() if k != "pictures"}
+        for key in ("launched", "ended"):
+            if t.get(key):
+                t[key] = clip(t[key])
+        if t.get("turns"):   # clipping only ever takes worked time away
+            t["turns"] = [[clip(a), clip(b)] for a, b in t["turns"] if inside_turn(a, b)]
+            in_span = sum(clock.minutes(a, b) for a, b in t["turns"])
+            t["worked_minutes"] = min(t["worked_minutes"], in_span) if is_number(t.get("worked_minutes")) else in_span
+        elif t.get("launched") and t.get("ended") and is_number(t.get("worked_minutes")):
+            t["worked_minutes"] = min(t["worked_minutes"], clock.minutes(t["launched"], t["ended"]))
         t["needs"] = [x for x in t.get("needs") or [] if x in ids]
         for key in ("took_place_of", "replaces"):
             if t.get(key) and t[key] not in ids:
@@ -580,15 +593,27 @@ def round_view(facts: dict, rd: dict) -> tuple[dict, set[str]]:
         tasks.append(t)
     view = {k: v for k, v in facts.items() if k not in ("rounds", "tasks", "pauses", "asleep", "run", "costs")}
     view.update(run=view_run, tasks=tasks, pauses=inside(facts.get("pauses")), asleep=inside(facts.get("asleep"), clip=False))
-    return view, ids
+    return view, ids, bool(given)
 
 
-def round_costs(costs: dict | None, n: int) -> dict | None:
-    """The round's own figures in a run-costs JSON (run-costs --round), shaped as a whole costs file, or None."""
+def round_costs(costs: dict | None, n: int, end: str | None = None, clock: Clock | None = None) -> dict | None:
+    """The round's own figures in a run-costs JSON (run-costs --round), shaped as a whole costs file, or None;
+    with the round's end (given, not guessed), None too when the block was counted to another end (more than
+    two minutes apart: the facts' round end moved after run-costs ran), with a note saying so."""
     block = (costs or {}).get("round")
-    if isinstance(block, dict) and block.get("n") == n and isinstance(block.get("totals"), dict):
-        return block
-    return None
+    if not (isinstance(block, dict) and block.get("n") == n and isinstance(block.get("totals"), dict)):
+        return None
+    if end and clock:
+        try:
+            counted = datetime.fromisoformat(str(block.get("to"))).astimezone().replace(tzinfo=None)
+            counted = datetime.strptime(counted.strftime(clock.format), clock.format)
+        except (TypeError, ValueError):
+            counted = None
+        if counted is None or abs((counted - datetime.strptime(end, clock.format)).total_seconds()) > 120:
+            print(f"run-charts: the costs file counts round {n} to {block.get('to')}, but the round ends at {end}: "
+                  "run run-costs --round again after updating facts.json; its round cost is left out", file=sys.stderr)
+            return None
+    return block
 
 
 def all_rounds_line(facts: dict, costs: dict | None, eff: dict | None) -> str:
@@ -609,7 +634,7 @@ def all_rounds_line(facts: dict, costs: dict | None, eff: dict | None) -> str:
     text += f": {len(facts['tasks'])} task{'s' if len(facts['tasks']) != 1 else ''}, {merged} merged"
     t = (costs or {}).get("totals") if isinstance(costs, dict) else None
     if isinstance(t, dict) and is_number(t.get("total")):
-        partial = bool(t.get("incomplete") or t.get("computers_missing") or t.get("orchestrator_counted") is False)
+        partial = bool(t.get("incomplete") or t.get("computers_missing") or t.get("malformed") or t.get("orchestrator_counted") is False)
         text += f"; ≈ {money_text(t['total'])}{'+' if partial else ''} at API prices"
     if eff and eff.get("review_share_pct") is not None:
         text += f", reviews {eff['review_share_pct']}% of cost"
@@ -2756,7 +2781,7 @@ def efficiency_line(eff: dict | None, label: str = "Efficiency") -> str:
     return f"{label}: {rev} | {gates} | {avg} | {extra} | {wait}"
 
 
-def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET) -> tuple[dict, list[str], list[str]]:
+def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_span: tuple[str, str] | None = None) -> tuple[dict, list[str], list[str]]:
     """The run map's data, with every time in minutes from the start of the run's first day, and
     the files it draws (marks, pictures) by index: once as the standalone page loads them, once as
     absolute paths for html_render."""
@@ -2969,6 +2994,8 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET) -> tuple[
         ends += [v for t in tasks if t["launched"] is not None and t["ended"] is not None for v in (t["launched"], t["ended"])]
         has_timeline = any(t["launched"] is not None and t["ended"] is not None for t in tasks)
         span_ = (min(ends), max(min(ends) + 1, *ends)) if ends and has_timeline else None
+        if usage_span:   # a round's own span, whatever its tasks' times
+            span_ = (minute(usage_span[0]), max(minute(usage_span[0]) + 1, minute(usage_span[1])))
         listed = (facts.get("usage") or {}).get("computers") or []
         computers = []
         for n, c in enumerate(listed if len(listed) > 1 else []):
@@ -3266,23 +3293,24 @@ def main(argv: list[str]) -> int:
     tail = ""
     if focus:   # one round first: its own lines, then one line for the whole run
         n = focus["n"]
-        view, ids = round_view(facts, focus)
-        rcosts = round_costs(costs, n)
-        if costs and not rcosts:
+        view, ids, end_given = round_view(facts, focus)
+        clock = facts_clock(facts)
+        whole_costs = load_costs_for_efficiency(facts, costs, folder)   # the facts' costs file, else <output>/costs.json
+        rcosts = round_costs(whole_costs, n, view["run"]["end"] if end_given else None, clock)
+        if whole_costs and not (whole_costs.get("round") or {}).get("n") == n:
             print(f"run-charts: the costs file has no figures for round {n} (run run-costs with --round); "
                   "summary.txt gives only the whole run's cost", file=sys.stderr)
         reff = efficiency_data(facts, base, None, rcosts, tasks=ids | {f"final-fix-{n}"}, only_round=n)
-        rusage = map_data(view, base, costs=None, efficiency=None)[0].get("usage")
+        rusage = map_data(view, base, costs=None, efficiency=None, usage_span=(view["run"]["start"], view["run"]["end"]))[0].get("usage")
         line = summary(view, label=f"Round {n} run time")
         extra = usage_line(rusage, label=f"Round {n} usage") if rusage else ""
         cost_line = rcosts.get("paragraph", "") if rcosts else ""
         eff_line = efficiency_line(reff, label=f"Round {n} efficiency")
-        tail = all_rounds_line(facts, costs, eff)
+        tail = all_rounds_line(facts, whole_costs, eff)
         data, _, paths = map_data(facts, base, costs=costs, efficiency=reff)
-        clock = facts_clock(facts)
         mine = [t for t in facts["tasks"] if t["id"] in ids]
-        whole = (costs or {}).get("totals") or {}
-        partial = lambda t: bool(t.get("incomplete") or t.get("computers_missing") or t.get("orchestrator_counted") is False)
+        whole = (whole_costs or {}).get("totals") or {}
+        partial = lambda t: bool(t.get("incomplete") or t.get("computers_missing") or t.get("malformed") or t.get("orchestrator_counted") is False)
         data["focus"] = {
             "n": n, "title": focus.get("title", ""), "rounds": len(facts["rounds"]), "tasks": len(mine),
             "count": {st: sum(1 for t in mine if t.get("status", "merged") == st) for st in ("merged", "blocked", "failed", "parked")},
