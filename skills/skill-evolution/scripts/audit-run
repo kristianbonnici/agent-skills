@@ -7,7 +7,7 @@ prints grouped anomalies (or structured JSON with --json) so post-run audits nev
 miss concrete numbers already sitting on disk.
 
 Usage:
-  audit-run <run directory> [--json]
+  audit-run <run directory> [--round <N|latest>] [--json]
 
 Inputs inspected (missing optional files are recorded as coverage gaps, never fatal):
   - <run directory>/facts.json
@@ -21,10 +21,10 @@ Anomaly categories:
   - reviewer-tail       round wall-clock exceeds slowest paid reviewer by > 2.0m
   - zero-yield-slot     optional/free reviewer in a >=3-paid Deep round added > 2.0m tail
                         latency or spent >= 2.0m in a launched skipped attempt for 0 unique blockers
-  - gate-churn          stopped or >=3-round gate (with round-by-round blocker titles inline),
-                        non-blocker cap breach (gate >= 8.16.0, matching review-records),
-                        historical extra zero-blocker round, or post-gate rework folder
-                        (review-fixup*, review-split*)
+  - gate-churn          stopped or >=3-round gate (with round-by-round blocker titles inline and
+                        >=3-round same-finding blocker recurrence highlights), non-blocker cap
+                        breach (gate >= 8.16.0, matching review-records), historical extra
+                        zero-blocker round, or post-gate rework folder (review-fixup*, review-split*)
   - cost-or-task-outlier  review share >= 35% of complete run cost, review > task cost on >= 2
                         tasks, single task > 40% of complete run cost (>= 3 tasks, relaunch
                         attempts merged), or single-task wall-clock outlier (> 40% of round/run
@@ -36,7 +36,7 @@ Anomaly categories:
 
 Exit codes:
   0: audit completed (whether 0 or more anomalies were flagged)
-  2: usage error, or <run directory> is missing / not an accessible directory
+  2: usage error, invalid/unknown --round, or <run directory> is missing / not an accessible directory
 """
 
 from __future__ import annotations
@@ -59,8 +59,8 @@ MAX_REMOTE_DEPTH = 6
 CAP_SINCE = (8, 16, 0)
 
 REVIEW_FOLDER = re.compile(r"^review(-[A-Za-z0-9][A-Za-z0-9._-]*)?$")
-REWORK_FOLDER = re.compile(r"^review-(?:fixup|split)(?:$|[._-])", re.I)
-PREV_OWNER_RE = re.compile(r"^(?P<base>.+)-prev(?:-\d+)?$")
+REWORK_FOLDER = re.compile(r"^review-(?:fixup|split)(?:$|[0-9._-])", re.I)
+PREV_OWNER_RE = re.compile(r"^(?P<base>.+)-prev(?:[0-9._-][A-Za-z0-9._-]*)?$", re.I)
 POS_INT_KEY = re.compile(r"\A[1-9][0-9]{0,5}\Z")
 VERSION_RE = re.compile(r"^\s*v?(\d{1,4})\.(\d{1,4})(?:\.(\d{1,4}))?", re.I)
 EFFORT_RE = re.compile(r",\s*(low|medium|high|extra[- ]high|xhigh|max)\b", re.I)
@@ -98,6 +98,10 @@ LONGEST_WAIT_UNEXPLAINED_MIN = 60
 
 DIR_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 FILE_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+
+class AuditUsageError(Exception):
+    """Raised on invalid CLI arguments or an unavailable requested --round."""
 
 
 # --- type & formatting helpers -------------------------------------------------------------------
@@ -143,6 +147,36 @@ def fmt_span(minutes: int) -> str:
 
 def fmt_usd(value: float) -> str:
     return f"${value:,.0f}" if value >= 100 else f"${value:,.2f}"
+
+
+def parse_round_arg(raw: str | None) -> int | str | None:
+    if raw is None:
+        return None
+    val = raw.strip()
+    if val.lower() == "latest":
+        return "latest"
+    if POS_INT_KEY.match(val):
+        return int(val)
+    raise AuditUsageError(f"invalid --round value {raw!r} (expected a positive integer >= 1 or 'latest')")
+
+
+def format_recurrence_label(rb: dict) -> str:
+    rounds_str = ", ".join(str(r) for r in rb["rounds"])
+    if rb["consecutive"]:
+        consec = f"{rb['count']} consecutive"
+    elif rb["max_consecutive"] >= 3:
+        consec = f"non-consecutive, max {rb['max_consecutive']} consecutive"
+    else:
+        consec = "non-consecutive"
+    return f"#{rb['id']} in rounds {rounds_str} ({consec})"
+
+
+def format_earlier_label(earlier_rounds: list[int]) -> str:
+    if len(earlier_rounds) == 1:
+        return f"Round {earlier_rounds[0]}"
+    if all(b == a + 1 for a, b in zip(earlier_rounds, earlier_rounds[1:])):
+        return f"Rounds {earlier_rounds[0]}..{earlier_rounds[-1]}"
+    return "Rounds " + ", ".join(str(r) for r in earlier_rounds)
 
 
 def reviewer_key(name: str) -> str:
@@ -486,7 +520,13 @@ def reviewer_round_minutes(rev: dict, r_match) -> tuple[float | None, bool]:
     return None, False
 
 
-def analyze_gate(entry: dict, record: dict, anomalies: list[dict], coverage_gaps: list[str]) -> None:
+def analyze_gate(
+    entry: dict,
+    record: dict,
+    anomalies: list[dict],
+    coverage_gaps: list[tuple[int | None, str]],
+    run_round: int | None = None,
+) -> None:
     """Run reviewer-tail, zero-yield-slot, and gate-churn checks on one validated review.json."""
     rel_path = entry["json_rel"]
     task = entry["task"]
@@ -497,7 +537,7 @@ def analyze_gate(entry: dict, record: dict, anomalies: list[dict], coverage_gaps
     level = record["level"]
     result = record["result"]
     gate_tuple = gate_version(record)
-    cap_enforced = (gate_tuple is None) or (gate_tuple >= CAP_SINCE)
+    cap_enforced = bool(gate_tuple) and gate_tuple >= CAP_SINCE
     reviewers = record["reviewers"]
     findings = record["findings"]
     skipped = record.get("skipped") or []
@@ -579,17 +619,21 @@ def analyze_gate(entry: dict, record: dict, anomalies: list[dict], coverage_gaps
         multi_round_paid = [rev["name"] for rev, _, ex in paid_timings if not ex]
         stretch = r_mins - max_paid_bound
 
-        non_paid_in_round = [
-            {
+        non_paid_in_round = []
+        for rev in reviewers:
+            if r_match not in rev["rounds"]:
+                continue
+            r_class = classify_reviewer(rev["name"], rev.get("provider_instance"), gate_tuple, level)
+            if r_class == "paid":
+                continue
+            np_mins, np_exact = reviewer_round_minutes(rev, r_match)
+            non_paid_in_round.append({
                 "name": rev["name"],
-                "class": classify_reviewer(rev["name"], rev.get("provider_instance"), gate_tuple, level),
-                "minutes": round(float(rev["minutes"]), 1) if "minutes" in rev else None,
+                "class": r_class,
+                "minutes": round(np_mins, 1) if np_mins is not None else None,
+                "exact_minutes": np_exact,
                 "unique_blockers": unique_blockers_by_canon.get(reviewer_key(rev["name"]), 0),
-            }
-            for rev in reviewers
-            if r_match in rev["rounds"]
-            and classify_reviewer(rev["name"], rev.get("provider_instance"), gate_tuple, level) != "paid"
-        ]
+            })
         launched_skipped = [
             {
                 "name": s["name"],
@@ -607,8 +651,13 @@ def analyze_gate(entry: dict, record: dict, anomalies: list[dict], coverage_gaps
                 extras.append(
                     "non-paid in round: "
                     + ", ".join(
-                        f"{x['name']} ({fmt_min(x['minutes']) if x['minutes'] is not None else 'n/a'}, "
-                        f"{x['unique_blockers']} unique blockers)"
+                        f"{x['name']} ("
+                        + (
+                            f"{fmt_min(x['minutes'])}{'' if x['exact_minutes'] else ' total'}"
+                            if x["minutes"] is not None
+                            else "n/a"
+                        )
+                        + f", {x['unique_blockers']} unique blockers)"
                         for x in non_paid_in_round
                     )
                 )
@@ -622,6 +671,7 @@ def analyze_gate(entry: dict, record: dict, anomalies: list[dict], coverage_gaps
             anomalies.append({
                 "category": "reviewer-tail",
                 "severity": "warning",
+                "round": run_round,
                 "subject": f"{subject} ({r_label})",
                 "source": rel_path,
                 "message": (
@@ -648,11 +698,12 @@ def analyze_gate(entry: dict, record: dict, anomalies: list[dict], coverage_gaps
             gap_key = ("tail", r_match)
             if gap_key not in attribution_gaps_seen:
                 attribution_gaps_seen.add(gap_key)
-                coverage_gaps.append(
+                coverage_gaps.append((
+                    run_round,
                     f"{subject} ({r_label}): paid reviewer(s) {', '.join(multi_round_paid)} span multiple rounds "
                     f"(gate-wide max {fmt_min(max_paid_bound)}); per-round paid minutes not recorded so "
-                    f"{r_label} ({fmt_min(r_mins)}) tail beyond slowest paid cannot be bounded"
-                )
+                    f"{r_label} ({fmt_min(r_mins)}) tail beyond slowest paid cannot be bounded",
+                ))
 
     # --- 1b. zero-yield-slot (>=3-paid Deep rounds) ---------------------------------------------
     if level == "deep":
@@ -683,7 +734,26 @@ def analyze_gate(entry: dict, record: dict, anomalies: list[dict], coverage_gaps
                 canon = reviewer_key(rev["name"])
                 if unique_blockers_by_canon.get(canon, 0) > 0:
                     continue
-                rev_mins, _ = reviewer_round_minutes(rev, r)
+                rev_mins, rev_is_exact = reviewer_round_minutes(rev, r)
+                if rev_mins is not None and not rev_is_exact:
+                    if (
+                        (max_paid_bound is not None and rev_mins > max_paid_bound + TAIL_THRESHOLD_MIN)
+                        or (
+                            multi_round_paid
+                            and (single_round_paid_max is None or rev_mins > single_round_paid_max + TAIL_THRESHOLD_MIN)
+                        )
+                    ):
+                        gap_key = ("zero-yield-free-multi", r, rev["name"])
+                        if gap_key not in attribution_gaps_seen:
+                            attribution_gaps_seen.add(gap_key)
+                            coverage_gaps.append((
+                                run_round,
+                                f"{subject} (round {r}): optional/free reviewer {rev['name']} spans multiple rounds "
+                                f"(gate-wide {fmt_min(rev_mins)}, 0 unique blockers); per-round minutes not recorded "
+                                f"so round {r} tail cannot be attributed",
+                            ))
+                    continue
+
                 added_tail = None
                 if max_paid_bound is not None:
                     if rev_mins is not None and rev_mins > max_paid_bound + TAIL_THRESHOLD_MIN:
@@ -694,6 +764,7 @@ def analyze_gate(entry: dict, record: dict, anomalies: list[dict], coverage_gaps
                     anomalies.append({
                         "category": "zero-yield-slot",
                         "severity": "warning",
+                        "round": run_round,
                         "subject": f"{subject} (round {r})",
                         "source": rel_path,
                         "message": (
@@ -721,11 +792,12 @@ def analyze_gate(entry: dict, record: dict, anomalies: list[dict], coverage_gaps
                     gap_key = ("zero-yield", r, rev["name"])
                     if gap_key not in attribution_gaps_seen and ("tail", r) not in attribution_gaps_seen:
                         attribution_gaps_seen.add(gap_key)
-                        coverage_gaps.append(
+                        coverage_gaps.append((
+                            run_round,
                             f"{subject} (round {r}): optional/free reviewer {rev['name']} ({fmt_min(rev_mins)}, "
                             f"0 unique blockers) could not be bounded against multi-round paid reviewer(s) "
-                            f"{', '.join(multi_round_paid)} (per-round paid minutes not recorded)"
-                        )
+                            f"{', '.join(multi_round_paid)} (per-round paid minutes not recorded)",
+                        ))
 
         if deep_3paid_rounds:
             for s in skipped:
@@ -745,6 +817,7 @@ def analyze_gate(entry: dict, record: dict, anomalies: list[dict], coverage_gaps
                 anomalies.append({
                     "category": "zero-yield-slot",
                     "severity": "warning",
+                    "round": run_round,
                     "subject": f"{subject} (skipped free slot)",
                     "source": rel_path,
                     "message": (
@@ -764,8 +837,44 @@ def analyze_gate(entry: dict, record: dict, anomalies: list[dict], coverage_gaps
                     },
                 })
 
-    # --- 2a. gate-churn: stopped or >=3 distinct numbered rounds --------------------------------
-    if result == "stopped" or len(numbered_rounds) >= 3:
+    # --- 2a. gate-churn: stopped, >=3 numbered rounds, or >=3-round same-finding blocker recurrence
+    blocker_rounds_by_id: dict[int, list[int]] = {}
+    for r in sorted(numbered_blockers):
+        for fid in numbered_blockers[r]:
+            blocker_rounds_by_id.setdefault(fid, []).append(r)
+
+    round_index = {r: idx for idx, r in enumerate(numbered_rounds)}
+    recurring_blockers: list[dict] = []
+    for fid, fid_rounds in sorted(blocker_rounds_by_id.items()):
+        if len(fid_rounds) < 3:
+            continue
+        if all(r in round_index for r in fid_rounds):
+            idxs = [round_index[r] for r in fid_rounds]
+        else:
+            idxs = fid_rounds
+        all_consecutive = all(b == a + 1 for a, b in zip(idxs, idxs[1:]))
+        max_run = 1
+        cur_run = 1
+        for a, b in zip(idxs, idxs[1:]):
+            if b == a + 1:
+                cur_run += 1
+                if cur_run > max_run:
+                    max_run = cur_run
+            else:
+                cur_run = 1
+        recurring_blockers.append({
+            "id": fid,
+            "rounds": fid_rounds,
+            "count": len(fid_rounds),
+            "consecutive": all_consecutive,
+            "max_consecutive": max_run,
+            "titles": [
+                {"round": r, "title": numbered_blockers[r][fid]["title"]}
+                for r in fid_rounds
+            ],
+        })
+
+    if result == "stopped" or len(numbered_rounds) >= 3 or recurring_blockers:
         progression = " -> ".join(str(len(numbered_blockers.get(r, {}))) for r in numbered_rounds) or "0"
         all_blocker_rounds = sorted(set(numbered_rounds) | set(look_blockers.keys()))
         blockers_by_round: list[dict] = []
@@ -793,14 +902,21 @@ def analyze_gate(entry: dict, record: dict, anomalies: list[dict], coverage_gaps
         if result == "stopped" and len(numbered_rounds) >= 3:
             why_trigger = f"stopped after {len(numbered_rounds)} numbered rounds"
         note_str = f" (note: {note})" if note else ""
+        recur_str = (
+            "; recurring blocker(s): " + ", ".join(format_recurrence_label(rb) for rb in recurring_blockers)
+            if recurring_blockers
+            else ""
+        )
+        sev = "high" if (result == "stopped" or any(rb["max_consecutive"] >= 3 for rb in recurring_blockers)) else "warning"
         anomalies.append({
             "category": "gate-churn",
-            "severity": "high" if result == "stopped" else "warning",
+            "severity": sev,
+            "round": run_round,
             "subject": subject,
             "source": rel_path,
             "message": (
                 f"{level.capitalize()} gate {why_trigger} (result={result}); "
-                f"blocker counts: {progression}{note_str}"
+                f"blocker counts: {progression}{recur_str}{note_str}"
             ),
             "details": {
                 "reason": "stopped_or_multi_round",
@@ -813,6 +929,7 @@ def analyze_gate(entry: dict, record: dict, anomalies: list[dict], coverage_gaps
                 "numbered_rounds": len(numbered_rounds),
                 "blocker_progression": progression,
                 "note": note,
+                "recurring_blockers": recurring_blockers,
                 "blockers_by_round": blockers_by_round,
             },
         })
@@ -864,6 +981,7 @@ def analyze_gate(entry: dict, record: dict, anomalies: list[dict], coverage_gaps
         anomalies.append({
             "category": "gate-churn",
             "severity": "warning",
+            "round": run_round,
             "subject": subject,
             "source": rel_path,
             "message": f"non_blocker_cap_exceeded: {'; '.join(parts)}",
@@ -885,6 +1003,7 @@ def analyze_gate(entry: dict, record: dict, anomalies: list[dict], coverage_gaps
         anomalies.append({
             "category": "gate-churn",
             "severity": "info",
+            "round": run_round,
             "subject": subject,
             "source": rel_path,
             "message": f"pre-8.16 gate had {len(extra_rounds)} extra round(s) after 0 blockers ({detail_str})",
@@ -1039,6 +1158,29 @@ def overlap_seconds(start: int, end: int, blocked: list[tuple[int, int]]) -> int
     return total
 
 
+def subtract_intervals(start: int, end: int, blocked: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return disjoint active sub-intervals of [start, end) after removing merged blocked intervals."""
+    if end <= start:
+        return []
+    if not blocked:
+        return [(start, end)]
+    out: list[tuple[int, int]] = []
+    cur = start
+    for a, b in blocked:
+        if b <= cur:
+            continue
+        if a >= end:
+            break
+        if a > cur:
+            out.append((cur, min(a, end)))
+        cur = max(cur, b)
+        if cur >= end:
+            break
+    if cur < end:
+        out.append((cur, end))
+    return out
+
+
 # --- costs.json audit ----------------------------------------------------------------------------
 
 def check_costs_completeness(costs: dict) -> tuple[bool, list[str]]:
@@ -1101,8 +1243,121 @@ def build_task_owner_resolver(facts: dict | None, raw_owners: set[str]):
     return resolve
 
 
-def audit_costs(run_dir: Path, root_fd: int, facts: dict | None,
-                anomalies: list[dict], coverage_gaps: list[str]) -> None:
+def build_round_context(facts: dict | None, to_epoch, extra_task_ids: set[str] | None = None) -> dict:
+    """Build round metadata and logical-task-to-round mapping from facts.json."""
+    rounds: list[dict] = []
+    facts_task_ids: set[str] = set()
+    tasks_raw: list = []
+
+    if isinstance(facts, dict):
+        raw_rounds = facts.get("rounds") if isinstance(facts.get("rounds"), list) else []
+        for idx, rd in enumerate(raw_rounds, 1):
+            if not isinstance(rd, dict):
+                continue
+            rn = int(rd["n"]) if is_pos_int(rd.get("n")) else idx
+            rs = to_epoch(rd.get("start"))
+            re_ = to_epoch(rd.get("end"))
+            rounds.append({"n": rn, "title": str(rd.get("title") or ""), "start": rs, "end": re_})
+
+        tasks_raw = facts.get("tasks") if isinstance(facts.get("tasks"), list) else []
+        for t in tasks_raw:
+            if isinstance(t, dict) and non_empty_text(t.get("id")):
+                facts_task_ids.add(t["id"].strip())
+
+    known_tasks = set(facts_task_ids) | (set(extra_task_ids) if extra_task_ids else set())
+    resolve_task = build_task_owner_resolver(facts, known_tasks)
+
+    def round_for_launch(launch_ep: int | None) -> int | None:
+        if not rounds:
+            return None
+        started = [
+            rd["n"]
+            for rd in rounds
+            if rd["start"] is not None and launch_ep is not None and launch_ep >= rd["start"] - 900
+        ]
+        return max(started) if started else rounds[0]["n"]
+
+    raw_task_round: dict[str, int] = {}
+    logical_task_round: dict[str, int] = {}
+
+    for t in tasks_raw:
+        if not isinstance(t, dict) or not non_empty_text(t.get("id")):
+            continue
+        raw_tid = t["id"].strip()
+        canon = resolve_task(raw_tid)
+        if is_pos_int(t.get("round")):
+            rn = int(t["round"])
+            raw_task_round[raw_tid] = rn
+            if raw_tid == canon:
+                logical_task_round[canon] = rn
+
+    for t in tasks_raw:
+        if not isinstance(t, dict) or not non_empty_text(t.get("id")):
+            continue
+        raw_tid = t["id"].strip()
+        canon = resolve_task(raw_tid)
+        if canon not in logical_task_round:
+            if raw_tid in raw_task_round:
+                logical_task_round[canon] = raw_task_round[raw_tid]
+            elif rounds:
+                inferred = round_for_launch(to_epoch(t.get("launched")))
+                if inferred is not None:
+                    raw_task_round.setdefault(raw_tid, inferred)
+                    logical_task_round.setdefault(canon, inferred)
+
+    for raw_tid in list(facts_task_ids):
+        canon = resolve_task(raw_tid)
+        if canon in logical_task_round:
+            raw_task_round.setdefault(raw_tid, logical_task_round[canon])
+
+    explicit_rounds = sorted(
+        {rd["n"] for rd in rounds} | set(raw_task_round.values()) | set(logical_task_round.values())
+    )
+    implicit_single_round = (facts is not None and not explicit_rounds)
+    available_rounds = explicit_rounds if explicit_rounds else ([1] if implicit_single_round else [])
+    is_multi_round = len(available_rounds) > 1
+
+    def lookup_task_round(tid: str | None) -> int | None:
+        if not non_empty_text(tid):
+            return None
+        raw = tid.strip()
+        canon = resolve_task(raw)
+        if canon in logical_task_round:
+            return logical_task_round[canon]
+        if raw in raw_task_round:
+            return raw_task_round[raw]
+        if implicit_single_round:
+            return 1
+        return None
+
+    def lookup_rel_round(rel: str) -> int | None:
+        parts = [p for p in rel.split("/") if p]
+        if len(parts) >= 2 and parts[0] != "computers":
+            cand = parts[0]
+            if cand in facts_task_ids or resolve_task(cand) in logical_task_round:
+                return lookup_task_round(cand)
+        elif len(parts) >= 4 and parts[0] == "computers":
+            for cand in reversed(parts[2:-1]):
+                if cand in facts_task_ids or resolve_task(cand) in logical_task_round:
+                    return lookup_task_round(cand)
+        return None
+
+    return {
+        "rounds": rounds,
+        "available_rounds": available_rounds,
+        "is_multi_round": is_multi_round,
+        "implicit_single_round": implicit_single_round,
+        "facts_task_ids": facts_task_ids,
+        "known_tasks": known_tasks,
+        "resolve_task": resolve_task,
+        "round_for_launch": round_for_launch,
+        "lookup_task_round": lookup_task_round,
+        "lookup_rel_round": lookup_rel_round,
+    }
+
+
+def audit_costs(run_dir: Path, root_fd: int, facts: dict | None, round_ctx: dict,
+                anomalies: list[dict], coverage_gaps: list[tuple[int | None, str]]) -> None:
     rel_parts: tuple[str, ...] = ("report", "costs.json")
     explicit_ref = False
     outside_ref: str | None = None
@@ -1128,21 +1383,23 @@ def audit_costs(run_dir: Path, root_fd: int, facts: dict | None,
     if status == "missing":
         if outside_ref is not None:
             gap = f"costs.json path in facts.json lies outside run directory ({outside_ref})"
-            coverage_gaps.append(gap)
+            coverage_gaps.append((None, gap))
             anomalies.append({
                 "category": "report-sanity",
                 "severity": "warning",
+                "round": None,
                 "subject": "report/costs.json",
                 "source": "facts.json",
                 "message": gap,
                 "details": {"reason": "costs_outside_run_dir", "source": "facts.json"},
             })
             return
-        coverage_gaps.append(f"{rel_costs} missing")
+        coverage_gaps.append((None, f"{rel_costs} missing"))
         if explicit_ref:
             anomalies.append({
                 "category": "report-sanity",
                 "severity": "warning",
+                "round": None,
                 "subject": rel_costs,
                 "source": "facts.json",
                 "message": f"{rel_costs} referenced by facts.json is missing",
@@ -1151,10 +1408,11 @@ def audit_costs(run_dir: Path, root_fd: int, facts: dict | None,
         return
     if status != "ok" or not isinstance(data, dict):
         msg = f"{rel_costs} unreadable/malformed: {detail or 'root is not a JSON object'}"
-        coverage_gaps.append(msg)
+        coverage_gaps.append((None, msg))
         anomalies.append({
             "category": "report-sanity",
             "severity": "warning",
+            "round": None,
             "subject": rel_costs,
             "source": rel_costs,
             "message": msg,
@@ -1169,7 +1427,8 @@ def audit_costs(run_dir: Path, root_fd: int, facts: dict | None,
 
     # Merge relaunched attempt owners (e.g. T1-prev -> T1) into logical tasks.
     raw_owner_keys = {k for k in owners.keys() if k != "orchestrator"} | {k for k in by_owner.keys() if k != "orchestrator"}
-    resolve_owner = build_task_owner_resolver(facts, raw_owner_keys)
+    resolve_owner = build_task_owner_resolver(facts, raw_owner_keys | round_ctx["known_tasks"])
+    lookup_task_round = round_ctx["lookup_task_round"]
 
     merged_owners: dict[str, dict] = {}
     for oid, odata in owners.items():
@@ -1209,10 +1468,11 @@ def audit_costs(run_dir: Path, root_fd: int, facts: dict | None,
     if not complete:
         reason_str = ", ".join(inc_reasons)
         gap = f"{rel_costs} incomplete denominator ({reason_str}); run-wide cost-share checks skipped"
-        coverage_gaps.append(gap)
+        coverage_gaps.append((None, gap))
         anomalies.append({
             "category": "report-sanity",
             "severity": "info",
+            "round": None,
             "subject": rel_costs,
             "source": rel_costs,
             "message": gap,
@@ -1229,6 +1489,7 @@ def audit_costs(run_dir: Path, root_fd: int, facts: dict | None,
                 anomalies.append({
                     "category": "cost-or-task-outlier",
                     "severity": "warning",
+                    "round": None,
                     "subject": "run review cost share",
                     "source": rel_costs,
                     "message": (
@@ -1252,6 +1513,7 @@ def audit_costs(run_dir: Path, root_fd: int, facts: dict | None,
                     anomalies.append({
                         "category": "cost-or-task-outlier",
                         "severity": "warning",
+                        "round": lookup_task_round(tid),
                         "subject": f"task {tid} cost",
                         "source": rel_costs,
                         "message": (
@@ -1288,17 +1550,26 @@ def audit_costs(run_dir: Path, root_fd: int, facts: dict | None,
             f"{x['task']} (review {fmt_usd(x['reviewer_usd'])} > task {fmt_usd(x['task_usd'])})"
             for x in exceeded
         )
+        exceeded_rounds = sorted({
+            r for x in exceeded
+            if (r := lookup_task_round(x["task"])) is not None
+        })
+        anom_round = exceeded_rounds[0] if len(exceeded_rounds) == 1 else None
+        det = {
+            "reason": "review_exceeds_task_cost",
+            "source": rel_costs,
+            "tasks": exceeded,
+        }
+        if exceeded_rounds:
+            det["task_rounds"] = exceeded_rounds
         anomalies.append({
             "category": "cost-or-task-outlier",
             "severity": "warning",
+            "round": anom_round,
             "subject": "review cost > task cost",
             "source": rel_costs,
             "message": f"review cost exceeded task cost on {len(exceeded)} tasks: {pairs_str}",
-            "details": {
-                "reason": "review_exceeds_task_cost",
-                "source": rel_costs,
-                "tasks": exceeded,
-            },
+            "details": det,
         })
 
 
@@ -1307,34 +1578,42 @@ def audit_costs(run_dir: Path, root_fd: int, facts: dict | None,
 def audit_timing_and_report(
     root_fd: int,
     facts: dict | None,
+    raw_sleeps: list[tuple[datetime, datetime, str]],
+    has_times_log: bool,
+    log_err: str | None,
+    to_epoch,
+    resolve_epoch,
+    round_ctx: dict,
     anomalies: list[dict],
-    coverage_gaps: list[str],
-) -> set[str]:
-    """Audit wall-clock task outliers, finish-phase tails, and report/summary.txt sanity.
-    Returns set of task IDs declared in facts.json (empty if facts.json absent/invalid)."""
-    raw_sleeps, tz_marks, has_times_log, log_err = parse_times_log(root_fd)
+    coverage_gaps: list[tuple[int | None, str]],
+) -> None:
+    """Audit wall-clock task outliers, finish-phase tails, and report/summary.txt sanity."""
     if log_err:
-        coverage_gaps.append(log_err)
+        coverage_gaps.append((None, log_err))
     elif not has_times_log:
-        coverage_gaps.append("times.log missing")
+        coverage_gaps.append((None, "times.log missing"))
 
     summary_raw, summary_status = safe_read_rel_status(("report", "summary.txt"), root_fd)
     if summary_status == "missing":
-        coverage_gaps.append("report/summary.txt missing")
+        coverage_gaps.append((None, "report/summary.txt missing"))
     elif summary_raw is None:
         msg = "report/summary.txt unreadable or symlinked"
-        coverage_gaps.append(msg)
+        coverage_gaps.append((None, msg))
         anomalies.append({
             "category": "report-sanity",
             "severity": "warning",
+            "round": None,
             "subject": "report/summary.txt",
             "source": "report/summary.txt",
             "message": msg,
             "details": {"reason": "summary_unreadable", "source": "report/summary.txt"},
         })
 
-    facts_task_ids: set[str] = set()
-    to_epoch, resolve_epoch = build_facts_time_parser(tz_marks)
+    facts_task_ids: set[str] = round_ctx["facts_task_ids"]
+    rounds: list[dict] = round_ctx["rounds"]
+    resolve_task = round_ctx["resolve_task"]
+    round_for_launch = round_ctx["round_for_launch"]
+    lookup_task_round = round_ctx["lookup_task_round"]
 
     all_pause_sleep_spans: list[tuple[int, int, str]] = []
     whole_run_blocks: list[tuple[int, int]] = []
@@ -1348,17 +1627,12 @@ def audit_timing_and_report(
 
     run_start: int | None = None
     run_end: int | None = None
-    rounds: list[dict] = []
 
     if facts is not None:
         tasks_raw = facts.get("tasks") if isinstance(facts.get("tasks"), list) else []
         run_obj = facts.get("run") if isinstance(facts.get("run"), dict) else {}
         run_start = to_epoch(run_obj.get("start"))
         run_end = to_epoch(run_obj.get("end"))
-
-        for t in tasks_raw:
-            if isinstance(t, dict) and non_empty_text(t.get("id")):
-                facts_task_ids.add(t["id"].strip())
 
         for p in (facts.get("pauses") or []) if isinstance(facts.get("pauses"), list) else []:
             if not isinstance(p, dict):
@@ -1386,22 +1660,6 @@ def audit_timing_and_report(
 
         merged_whole = merge_intervals(whole_run_blocks)
 
-        raw_rounds = facts.get("rounds") if isinstance(facts.get("rounds"), list) else []
-        for idx, rd in enumerate(raw_rounds, 1):
-            if not isinstance(rd, dict):
-                continue
-            rn = int(rd["n"]) if is_pos_int(rd.get("n")) else idx
-            rs = to_epoch(rd.get("start"))
-            re_ = to_epoch(rd.get("end"))
-            rounds.append({"n": rn, "title": str(rd.get("title") or ""), "start": rs, "end": re_})
-
-        def round_for_launch(launch_ep: int | None) -> int | None:
-            if not rounds:
-                return None
-            started = [rd["n"] for rd in rounds if rd["start"] is not None and launch_ep is not None and launch_ep >= rd["start"] - 900]
-            return max(started) if started else rounds[0]["n"]
-
-        resolve_task = build_task_owner_resolver(facts, facts_task_ids)
         merged_timed: dict[tuple[int | None, str], dict] = {}
         for t in tasks_raw:
             if not isinstance(t, dict) or not non_empty_text(t.get("id")):
@@ -1414,30 +1672,41 @@ def audit_timing_and_report(
                 continue
             raw_tid = t["id"].strip()
             tid = resolve_task(raw_tid)
-            r_num = int(t["round"]) if is_pos_int(t.get("round")) else round_for_launch(s_ep)
+            r_num = lookup_task_round(raw_tid)
+            if r_num is None and rounds:
+                r_num = round_for_launch(s_ep)
             t_blocked = merge_intervals(whole_run_blocks + task_blocks.get(raw_tid, []))
-            active_sec = max(0, (e_ep - s_ep) - overlap_seconds(s_ep, e_ep, t_blocked))
+            active_segs = subtract_intervals(s_ep, e_ep, t_blocked)
+            raw_segs = [(s_ep, e_ep)] if e_ep > s_ep else []
             key = (r_num, tid)
             if key not in merged_timed:
                 merged_timed[key] = {
                     "id": tid,
                     "start": s_ep,
                     "end": e_ep,
-                    "raw_min": (e_ep - s_ep) / 60.0,
-                    "active_min": active_sec / 60.0,
+                    "raw_intervals": list(raw_segs),
+                    "active_intervals": list(active_segs),
                     "round": r_num,
                 }
             else:
                 slot = merged_timed[key]
                 slot["start"] = min(slot["start"], s_ep)
                 slot["end"] = max(slot["end"], e_ep)
-                slot["raw_min"] += (e_ep - s_ep) / 60.0
-                slot["active_min"] += active_sec / 60.0
-        timed_tasks = list(merged_timed.values())
+                slot["raw_intervals"].extend(raw_segs)
+                slot["active_intervals"].extend(active_segs)
+
+        timed_tasks: list[dict] = []
+        for slot in merged_timed.values():
+            raw_merged = merge_intervals(slot["raw_intervals"])
+            active_merged = merge_intervals(slot["active_intervals"])
+            slot["raw_min"] = sum(b - a for a, b in raw_merged) / 60.0
+            slot["active_min"] = sum(b - a for a, b in active_merged) / 60.0
+            timed_tasks.append(slot)
 
         # --- 3d. Wall-clock single-task outlier (> 40% of round/run active span when >= 3 tasks) ----
         def check_wall_outliers(scope_label: str, scope_tasks: list[dict],
-                                scope_start: int | None, scope_end: int | None) -> None:
+                                scope_start: int | None, scope_end: int | None,
+                                scope_round: int | None) -> None:
             if len(scope_tasks) < 3:
                 return
             s0 = scope_start if scope_start is not None else min(t["start"] for t in scope_tasks)
@@ -1461,9 +1730,11 @@ def audit_timing_and_report(
                 if span_share > SINGLE_TASK_SHARE_THRESHOLD and (
                     work_share > SINGLE_TASK_SHARE_THRESHOLD or (med_other > 0 and dur >= 2.0 * med_other)
                 ):
+                    anom_round = scope_round if scope_round is not None else lookup_task_round(t["id"])
                     anomalies.append({
                         "category": "cost-or-task-outlier",
                         "severity": "warning",
+                        "round": anom_round,
                         "subject": f"task {t['id']} wall clock ({scope_label})",
                         "source": "facts.json",
                         "message": (
@@ -1487,12 +1758,19 @@ def audit_timing_and_report(
         if rounds:
             for rd in rounds:
                 r_tasks = [t for t in timed_tasks if t["round"] == rd["n"]]
-                check_wall_outliers(f"round {rd['n']}", r_tasks, rd["start"], rd["end"])
+                check_wall_outliers(f"round {rd['n']}", r_tasks, rd["start"], rd["end"], rd["n"])
         else:
-            check_wall_outliers("run", timed_tasks, run_start, run_end)
+            check_wall_outliers(
+                "run",
+                timed_tasks,
+                run_start,
+                run_end,
+                1 if round_ctx["implicit_single_round"] else None,
+            )
 
         # --- 4a. finish-phase-tail (> 5.0m between last task end and round/run end) -----------------
-        def check_finish_tail(scope_label: str, scope_tasks: list[dict], scope_end: int | None) -> None:
+        def check_finish_tail(scope_label: str, scope_tasks: list[dict], scope_end: int | None,
+                              scope_round: int | None) -> None:
             if scope_end is None or not scope_tasks:
                 return
             ended_in_scope = [t for t in scope_tasks if t["end"] <= scope_end]
@@ -1506,6 +1784,7 @@ def audit_timing_and_report(
                 anomalies.append({
                     "category": "finish-phase-tail",
                     "severity": "warning",
+                    "round": scope_round,
                     "subject": f"{scope_label} finish phase",
                     "source": "facts.json",
                     "message": (
@@ -1524,9 +1803,14 @@ def audit_timing_and_report(
         if rounds:
             for rd in rounds:
                 r_tasks = [t for t in timed_tasks if t["round"] == rd["n"]]
-                check_finish_tail(f"round {rd['n']}", r_tasks, rd["end"])
+                check_finish_tail(f"round {rd['n']}", r_tasks, rd["end"], rd["n"])
         else:
-            check_finish_tail("run", timed_tasks, run_end)
+            check_finish_tail(
+                "run",
+                timed_tasks,
+                run_end,
+                1 if round_ctx["implicit_single_round"] else None,
+            )
 
     # --- 4b. report-sanity: longest wait in report/summary.txt ----------------------------------
     if summary_raw is not None:
@@ -1580,6 +1864,7 @@ def audit_timing_and_report(
                 anomalies.append({
                     "category": "report-sanity",
                     "severity": "warning",
+                    "round": None,
                     "subject": "report/summary.txt longest wait",
                     "source": "report/summary.txt",
                     "message": f"longest wait {wait_text} ({wait_mins}m) {'; '.join(reasons)}",
@@ -1593,26 +1878,35 @@ def audit_timing_and_report(
                     },
                 })
 
-    return facts_task_ids
-
 
 # --- top-level orchestration & output ------------------------------------------------------------
 
-def audit_run(run_dir: Path, root_fd: int) -> dict:
-    anomalies: list[dict] = []
-    coverage_gaps: list[str] = []
+def anomaly_matches_round(a: dict, target_round: int) -> bool:
+    ar = a.get("round")
+    if ar is not None:
+        return ar == target_round
+    scoped = (a.get("details") or {}).get("task_rounds")
+    if isinstance(scoped, list) and scoped:
+        return target_round in scoped
+    return True
 
-    # 1. Read facts.json (optional, graceful on missing/malformed).
+
+def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = None) -> dict:
+    anomalies: list[dict] = []
+    raw_coverage_gaps: list[tuple[int | None, str]] = []
+
+    # 1. Read facts.json (optional, graceful on missing/malformed) and times.log timezone marks.
     facts: dict | None = None
     facts_data, facts_status, facts_detail = read_json_rel(("facts.json",), root_fd)
     if facts_status == "missing":
-        coverage_gaps.append("facts.json missing")
+        raw_coverage_gaps.append((None, "facts.json missing"))
     elif facts_status != "ok" or not isinstance(facts_data, dict):
         msg = f"facts.json unreadable/malformed: {facts_detail or 'root is not a JSON object'}"
-        coverage_gaps.append(msg)
+        raw_coverage_gaps.append((None, msg))
         anomalies.append({
             "category": "report-sanity",
             "severity": "warning",
+            "round": None,
             "subject": "facts.json",
             "source": "facts.json",
             "message": msg,
@@ -1621,29 +1915,54 @@ def audit_run(run_dir: Path, root_fd: int) -> dict:
     else:
         facts = facts_data
 
-    # 2. Discover and audit all local & remote review*/review.json files (fd-anchored, no symlinks).
+    raw_sleeps, tz_marks, has_times_log, log_err = parse_times_log(root_fd)
+    to_epoch, resolve_epoch = build_facts_time_parser(tz_marks)
+
+    # 2. Discover review folders first so round mapping knows all discovered task names too.
     review_entries, traversal_issues = discover_review_folders(root_fd)
+    discovered_tasks: set[str] = {entry["task"] for entry in review_entries}
+    round_ctx = build_round_context(facts, to_epoch, extra_task_ids=discovered_tasks)
+    lookup_task_round = round_ctx["lookup_task_round"]
+    lookup_rel_round = round_ctx["lookup_rel_round"]
+    available_rounds: list[int] = round_ctx["available_rounds"]
+
+    target_round: int | None = None
+    if requested_round is not None:
+        if facts is None:
+            raise AuditUsageError("--round requires a valid facts.json")
+        if requested_round == "latest":
+            if not available_rounds:
+                raise AuditUsageError("no rounds found in facts.json")
+            target_round = available_rounds[-1]
+        else:
+            assert isinstance(requested_round, int)
+            if requested_round not in available_rounds:
+                avail = ", ".join(str(r) for r in available_rounds) or "none"
+                raise AuditUsageError(f"round {requested_round} not found in facts.json (available rounds: {avail})")
+            target_round = requested_round
+
     for issue in traversal_issues:
         rel = issue["rel"]
         msg = f"{rel}: {issue['reason']}"
-        coverage_gaps.append(msg)
+        issue_round = lookup_rel_round(rel)
+        raw_coverage_gaps.append((issue_round, msg))
         anomalies.append({
             "category": "report-sanity",
             "severity": "warning",
+            "round": issue_round,
             "subject": rel,
             "source": rel,
             "message": msg,
             "details": {"reason": "discovery_coverage_gap", "source": rel, "detail": issue["reason"]},
         })
 
-    valid_gates = 0
+    valid_gate_rounds: list[int | None] = []
     reviewed_tasks: set[str] = set()
-    discovered_tasks: set[str] = set()
     rework_by_task: dict[tuple[str | None, str, str], list[str]] = {}
 
     for entry in review_entries:
-        discovered_tasks.add(entry["task"])
         rel_json = entry["json_rel"]
+        entry_round = lookup_task_round(entry["task"])
         if REWORK_FOLDER.match(entry["gate_folder"]):
             rework_by_task.setdefault(
                 (entry["computer"], entry["task"], entry["task_dir_rel"]), []
@@ -1652,10 +1971,11 @@ def audit_run(run_dir: Path, root_fd: int) -> dict:
         rec, status, detail = read_json_rel(entry["json_rel_parts"], root_fd)
         if status == "missing":
             msg = f"{rel_json} missing"
-            coverage_gaps.append(msg)
+            raw_coverage_gaps.append((entry_round, msg))
             anomalies.append({
                 "category": "report-sanity",
                 "severity": "warning",
+                "round": entry_round,
                 "subject": rel_json,
                 "source": rel_json,
                 "message": msg,
@@ -1664,10 +1984,11 @@ def audit_run(run_dir: Path, root_fd: int) -> dict:
             continue
         if status != "ok":
             msg = f"{rel_json} {status}: {detail}"
-            coverage_gaps.append(msg)
+            raw_coverage_gaps.append((entry_round, msg))
             anomalies.append({
                 "category": "report-sanity",
                 "severity": "warning",
+                "round": entry_round,
                 "subject": rel_json,
                 "source": rel_json,
                 "message": msg,
@@ -1677,14 +1998,15 @@ def audit_run(run_dir: Path, root_fd: int) -> dict:
 
         err = validate_review_record(rec)
         if err == "in progress":
-            coverage_gaps.append(f"{rel_json} still in progress")
+            raw_coverage_gaps.append((entry_round, f"{rel_json} still in progress"))
             continue
         if err is not None:
             msg = f"{rel_json} invalid schema: {err}"
-            coverage_gaps.append(msg)
+            raw_coverage_gaps.append((entry_round, msg))
             anomalies.append({
                 "category": "report-sanity",
                 "severity": "warning",
+                "round": entry_round,
                 "subject": rel_json,
                 "source": rel_json,
                 "message": msg,
@@ -1692,9 +2014,9 @@ def audit_run(run_dir: Path, root_fd: int) -> dict:
             })
             continue
 
-        valid_gates += 1
+        valid_gate_rounds.append(entry_round)
         reviewed_tasks.add(entry["task"])
-        analyze_gate(entry, rec, anomalies, coverage_gaps)  # type: ignore[arg-type]
+        analyze_gate(entry, rec, anomalies, raw_coverage_gaps, run_round=entry_round)  # type: ignore[arg-type]
 
     # Flag post-gate rework folders (review-fixup*, review-split*) per task.
     for (computer, task, rel_src), folders in sorted(
@@ -1704,6 +2026,7 @@ def audit_run(run_dir: Path, root_fd: int) -> dict:
         anomalies.append({
             "category": "gate-churn",
             "severity": "warning",
+            "round": lookup_task_round(task),
             "subject": subject,
             "source": rel_src,
             "message": f"post-gate rework folder(s) present: {', '.join(sorted(folders))}",
@@ -1717,10 +2040,13 @@ def audit_run(run_dir: Path, root_fd: int) -> dict:
         })
 
     # 3. Audit costs.json.
-    audit_costs(run_dir, root_fd, facts, anomalies, coverage_gaps)
+    audit_costs(run_dir, root_fd, facts, round_ctx, anomalies, raw_coverage_gaps)
 
     # 4. Audit facts.json wall-clock outliers, finish-phase tails, and report/summary.txt sanity.
-    facts_task_ids = audit_timing_and_report(root_fd, facts, anomalies, coverage_gaps)
+    audit_timing_and_report(
+        root_fd, facts, raw_sleeps, has_times_log, log_err,
+        to_epoch, resolve_epoch, round_ctx, anomalies, raw_coverage_gaps,
+    )
 
     # Flag merged tasks in facts.json that have no review.json anywhere (local or remote).
     if facts is not None and isinstance(facts.get("tasks"), list):
@@ -1730,38 +2056,53 @@ def audit_run(run_dir: Path, root_fd: int) -> dict:
             tid = t["id"].strip()
             if t.get("status", "merged") == "merged" and tid not in reviewed_tasks:
                 msg = f"merged task {tid} has no valid review.json (local or under computers/)"
-                coverage_gaps.append(msg)
+                t_round = lookup_task_round(tid)
+                raw_coverage_gaps.append((t_round, msg))
                 anomalies.append({
                     "category": "report-sanity",
                     "severity": "warning",
+                    "round": t_round,
                     "subject": f"task {tid}",
                     "source": "facts.json",
                     "message": msg,
                     "details": {"reason": "missing_task_review_json", "task": tid, "source": "facts.json"},
                 })
 
-    all_tasks = facts_task_ids | discovered_tasks
+    all_tasks = round_ctx["facts_task_ids"] | discovered_tasks
+    if target_round is not None:
+        anomalies = [a for a in anomalies if anomaly_matches_round(a, target_round)]
+        coverage_gaps = [msg for r, msg in raw_coverage_gaps if r is None or r == target_round]
+        valid_gates = sum(1 for r in valid_gate_rounds if r == target_round)
+        scoped_tasks = {t for t in all_tasks if lookup_task_round(t) == target_round}
+    else:
+        coverage_gaps = [msg for _, msg in raw_coverage_gaps]
+        valid_gates = len(valid_gate_rounds)
+        scoped_tasks = all_tasks
 
     # Sort anomalies deterministically by category order, then subject, then message.
     rank = {cat: idx for idx, cat in enumerate(CATEGORY_ORDER)}
     anomalies.sort(key=lambda a: (rank.get(a["category"], 99), a["subject"], a["message"]))
 
-    return {
+    result: dict = {
         "run_dir": str(run_dir),
         "summary": {
             "anomalies": len(anomalies),
             "gates": valid_gates,
-            "tasks": len(all_tasks),
+            "tasks": len(scoped_tasks),
             "coverage_gaps": len(coverage_gaps),
         },
         "anomalies": anomalies,
         "coverage_gaps": coverage_gaps,
     }
+    if target_round is not None:
+        result["round"] = target_round
+    if round_ctx["is_multi_round"]:
+        result["rounds"] = available_rounds
+        result["latest_round"] = available_rounds[-1]
+    return result
 
 
-def format_human(report: dict) -> str:
-    lines: list[str] = []
-    anomalies = report["anomalies"]
+def _render_categories(anomalies: list[dict], lines: list[str], show_round_prefix: bool = False) -> None:
     by_cat: dict[str, list[dict]] = {}
     for a in anomalies:
         by_cat.setdefault(a["category"], []).append(a)
@@ -1772,24 +2113,77 @@ def format_human(report: dict) -> str:
             continue
         lines.append(f"[{cat}] ({len(items)})")
         for a in items:
-            lines.append(f"  - ({a['severity']}) {a['subject']}: {a['message']} [{a['source']}]")
+            r_prefix = f"[R{a['round']}] " if show_round_prefix and a.get("round") is not None else ""
+            lines.append(f"  - ({a['severity']}) {r_prefix}{a['subject']}: {a['message']} [{a['source']}]")
             details = a.get("details") or {}
-            if cat == "gate-churn" and details.get("blockers_by_round"):
-                for entry in details["blockers_by_round"]:
-                    r = entry["round"]
-                    kind = entry["kind"]
-                    blockers = entry["blockers"]
-                    r_hdr = f"Round {r}" if kind == "numbered" else f"Look round {r}"
-                    if not blockers:
-                        lines.append(f"      {r_hdr} (0 blockers): none")
-                    else:
-                        b_word = "blocker" if len(blockers) == 1 else "blockers"
-                        titles = "; ".join(
-                            f"#{b['id']} {b['title']}" + (f" ({'/'.join(b['looks'])})" if b.get("looks") else "")
-                            for b in blockers
-                        )
-                        lines.append(f"      {r_hdr} ({len(blockers)} {b_word}): {titles}")
+            if cat == "gate-churn":
+                for rb in details.get("recurring_blockers") or []:
+                    titles_str = " -> ".join(f"R{t['round']}: {t['title']}" for t in rb["titles"])
+                    lines.append(f"      Recurring blocker {format_recurrence_label(rb)}: {titles_str}")
+                if details.get("blockers_by_round"):
+                    for entry in details["blockers_by_round"]:
+                        r = entry["round"]
+                        kind = entry["kind"]
+                        blockers = entry["blockers"]
+                        r_hdr = f"Round {r}" if kind == "numbered" else f"Look round {r}"
+                        if not blockers:
+                            lines.append(f"      {r_hdr} (0 blockers): none")
+                        else:
+                            b_word = "blocker" if len(blockers) == 1 else "blockers"
+                            titles = "; ".join(
+                                f"#{b['id']} {b['title']}" + (f" ({'/'.join(b['looks'])})" if b.get("looks") else "")
+                                for b in blockers
+                            )
+                            lines.append(f"      {r_hdr} ({len(blockers)} {b_word}): {titles}")
         lines.append("")
+
+
+def format_human(report: dict) -> str:
+    lines: list[str] = []
+    anomalies = report["anomalies"]
+    selected_round = report.get("round")
+    multi_rounds = report.get("rounds")
+    is_multi_unfiltered = (
+        selected_round is None
+        and isinstance(multi_rounds, list)
+        and len(multi_rounds) > 1
+    )
+
+    if is_multi_unfiltered and anomalies:
+        latest_round = report["latest_round"]
+        earlier_rounds = [r for r in multi_rounds if r != latest_round]
+        latest_items: list[dict] = []
+        earlier_items: list[dict] = []
+        run_wide_items: list[dict] = []
+        for a in anomalies:
+            ar = a.get("round")
+            if ar == latest_round:
+                latest_items.append(a)
+            elif ar is not None:
+                earlier_items.append(a)
+            else:
+                scoped = (a.get("details") or {}).get("task_rounds")
+                if isinstance(scoped, list) and scoped and latest_round not in scoped:
+                    earlier_items.append(a)
+                else:
+                    run_wide_items.append(a)
+
+        lines.append(f"Latest round (Round {latest_round}):")
+        if latest_items:
+            _render_categories(latest_items, lines)
+        else:
+            lines.append("  none")
+            lines.append("")
+
+        if run_wide_items:
+            lines.append("Run-wide:")
+            _render_categories(run_wide_items, lines)
+
+        if earlier_items:
+            lines.append(f"Earlier rounds ({format_earlier_label(earlier_rounds)}):")
+            _render_categories(earlier_items, lines, show_round_prefix=(len(earlier_rounds) > 1))
+    else:
+        _render_categories(anomalies, lines)
 
     s = report["summary"]
     gaps = report["coverage_gaps"]
@@ -1797,8 +2191,9 @@ def format_human(report: dict) -> str:
     g_word = "gate" if s["gates"] == 1 else "gates"
     t_word = "task" if s["tasks"] == 1 else "tasks"
     gap_str = ", ".join(gaps) if gaps else "none"
+    round_prefix = f"Round {selected_round}: " if selected_round is not None else ""
     lines.append(
-        f"Summary: {s['anomalies']} {a_word} flagged across {s['gates']} {g_word} "
+        f"Summary: {round_prefix}{s['anomalies']} {a_word} flagged across {s['gates']} {g_word} "
         f"({s['tasks']} {t_word}); coverage gaps: {gap_str}"
     )
     return "\n".join(lines) + "\n"
@@ -1810,8 +2205,20 @@ def main(argv: list[str]) -> int:
         description="Read-only post-run efficiency and sanity audit for a completed orchestrator run.",
     )
     parser.add_argument("run_dir", help="Path to the completed run directory")
+    parser.add_argument(
+        "--round",
+        dest="round_spec",
+        default=None,
+        help="Scope audit output to a single round number (>= 1) or 'latest'",
+    )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     args = parser.parse_args(argv)
+
+    try:
+        requested_round = parse_round_arg(args.round_spec)
+    except AuditUsageError as err:
+        print(f"audit-run: {err}", file=sys.stderr)
+        return 2
 
     run_dir = Path(args.run_dir)
     try:
@@ -1824,7 +2231,10 @@ def main(argv: list[str]) -> int:
         return 2
 
     try:
-        report = audit_run(run_dir, root_fd)
+        report = audit_run(run_dir, root_fd, requested_round=requested_round)
+    except AuditUsageError as err:
+        print(f"audit-run: {err}", file=sys.stderr)
+        return 2
     finally:
         os.close(root_fd)
 
