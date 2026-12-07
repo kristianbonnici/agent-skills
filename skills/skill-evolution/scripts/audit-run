@@ -59,8 +59,8 @@ MAX_REMOTE_DEPTH = 6
 CAP_SINCE = (8, 16, 0)
 
 REVIEW_FOLDER = re.compile(r"^review(-[A-Za-z0-9][A-Za-z0-9._-]*)?$")
-REWORK_FOLDER = re.compile(r"^review-(?:fixup|split)(?:$|[0-9._-])", re.I)
-PREV_OWNER_RE = re.compile(r"^(?P<base>.+)-prev(?:[0-9._-][A-Za-z0-9._-]*)?$", re.I)
+REWORK_FOLDER = re.compile(r"^review-(?:fixup|split)", re.I)
+MAX_PREV_CHAIN = 8
 POS_INT_KEY = re.compile(r"\A[1-9][0-9]{0,5}\Z")
 VERSION_RE = re.compile(r"^\s*v?(\d{1,4})\.(\d{1,4})(?:\.(\d{1,4}))?", re.I)
 EFFORT_RE = re.compile(r",\s*(low|medium|high|extra[- ]high|xhigh|max)\b", re.I)
@@ -735,31 +735,35 @@ def analyze_gate(
                 if unique_blockers_by_canon.get(canon, 0) > 0:
                     continue
                 rev_mins, rev_is_exact = reviewer_round_minutes(rev, r)
-                if rev_mins is not None and not rev_is_exact:
-                    if (
-                        (max_paid_bound is not None and rev_mins > max_paid_bound + TAIL_THRESHOLD_MIN)
+                if rev_mins is None or not rev_is_exact:
+                    bound_val = rev_mins if rev_mins is not None else r_mins
+                    if bound_val is not None and (
+                        (max_paid_bound is not None and bound_val > max_paid_bound + TAIL_THRESHOLD_MIN)
                         or (
                             multi_round_paid
-                            and (single_round_paid_max is None or rev_mins > single_round_paid_max + TAIL_THRESHOLD_MIN)
+                            and (single_round_paid_max is None or bound_val > single_round_paid_max + TAIL_THRESHOLD_MIN)
                         )
                     ):
-                        gap_key = ("zero-yield-free-multi", r, rev["name"])
+                        gap_key = ("zero-yield-free-unbounded", r, rev["name"])
                         if gap_key not in attribution_gaps_seen:
                             attribution_gaps_seen.add(gap_key)
-                            coverage_gaps.append((
-                                run_round,
-                                f"{subject} (round {r}): optional/free reviewer {rev['name']} spans multiple rounds "
-                                f"(gate-wide {fmt_min(rev_mins)}, 0 unique blockers); per-round minutes not recorded "
-                                f"so round {r} tail cannot be attributed",
-                            ))
+                            if rev_mins is None:
+                                gap_msg = (
+                                    f"{subject} (round {r}): optional/free reviewer {rev['name']} has no recorded "
+                                    f"minutes (0 unique blockers); round {r} tail ({fmt_min(bound_val)}) cannot be attributed to it"
+                                )
+                            else:
+                                gap_msg = (
+                                    f"{subject} (round {r}): optional/free reviewer {rev['name']} spans multiple rounds "
+                                    f"(gate-wide {fmt_min(rev_mins)}, 0 unique blockers); per-round minutes not recorded "
+                                    f"so round {r} tail cannot be attributed"
+                                )
+                            coverage_gaps.append((run_round, gap_msg))
                     continue
 
                 added_tail = None
-                if max_paid_bound is not None:
-                    if rev_mins is not None and rev_mins > max_paid_bound + TAIL_THRESHOLD_MIN:
-                        added_tail = rev_mins - max_paid_bound
-                    elif rev_mins is None and r_mins is not None and r_mins > max_paid_bound + TAIL_THRESHOLD_MIN:
-                        added_tail = r_mins - max_paid_bound
+                if max_paid_bound is not None and rev_mins > max_paid_bound + TAIL_THRESHOLD_MIN:
+                    added_tail = rev_mins - max_paid_bound
                 if added_tail is not None:
                     anomalies.append({
                         "category": "zero-yield-slot",
@@ -1211,6 +1215,36 @@ def check_costs_completeness(costs: dict) -> tuple[bool, list[str]]:
     return (len(reasons) == 0), reasons
 
 
+def _is_valid_prev_suffix(s: str, start: int, end: int) -> bool:
+    """Check if s[start:end] is '', '<digits>', or '<delim><alnum+>' in linear time."""
+    if start == end:
+        return True
+    first = s[start]
+    if first.isascii() and first.isdigit():
+        return all(c.isascii() and c.isdigit() for c in s[start:end])
+    if first in "._-" and start + 1 < end:
+        return all(c.isascii() and c.isalnum() for c in s[start + 1:end])
+    return False
+
+
+def resolve_prev_base(name: str, known_tasks: set[str], known_lengths: set[int]) -> str | None:
+    """Linear-time lookup of a known base task by stripping valid '-prev*' attempt suffixes."""
+    low = name.lower()
+    end = len(name)
+    steps = 0
+    while end > 0 and steps < MAX_PREV_CHAIN:
+        pos = low.rfind("-prev", 0, end)
+        if pos <= 0 or not _is_valid_prev_suffix(name, pos + 5, end):
+            return None
+        if pos in known_lengths:
+            base = name[:pos]
+            if base in known_tasks:
+                return base
+        end = pos
+        steps += 1
+    return None
+
+
 def build_task_owner_resolver(facts: dict | None, raw_owners: set[str]):
     """Resolve relaunched attempt owners (facts.tasks[].replaces and <task>-prev suffixes)
     to their logical task ID so relaunches don't inflate task counts or split a task's spend."""
@@ -1225,6 +1259,7 @@ def build_task_owner_resolver(facts: dict | None, raw_owners: set[str]):
             rep = t.get("replaces")
             if non_empty_text(rep):
                 replaced_by[rep.strip()] = tid
+    known_lengths = {len(k) for k in known_tasks}
 
     def resolve(owner: str) -> str:
         cur = owner
@@ -1232,9 +1267,7 @@ def build_task_owner_resolver(facts: dict | None, raw_owners: set[str]):
         while True:
             nxt = replaced_by.get(cur)
             if nxt is None:
-                m = PREV_OWNER_RE.match(cur)
-                if m and m.group("base") in known_tasks:
-                    nxt = m.group("base")
+                nxt = resolve_prev_base(cur, known_tasks, known_lengths)
             if nxt is None or nxt in seen:
                 return cur
             seen.add(nxt)
@@ -1244,7 +1277,7 @@ def build_task_owner_resolver(facts: dict | None, raw_owners: set[str]):
 
 
 def build_round_context(facts: dict | None, to_epoch, extra_task_ids: set[str] | None = None) -> dict:
-    """Build round metadata and logical-task-to-round mapping from facts.json."""
+    """Build round metadata and attempt-round vs logical-task mapping from facts.json."""
     rounds: list[dict] = []
     facts_task_ids: set[str] = set()
     tasks_raw: list = []
@@ -1268,16 +1301,34 @@ def build_round_context(facts: dict | None, to_epoch, extra_task_ids: set[str] |
     resolve_task = build_task_owner_resolver(facts, known_tasks)
 
     def round_for_launch(launch_ep: int | None) -> int | None:
-        if not rounds:
+        if not rounds or launch_ep is None:
             return None
-        started = [
+        # Prefer the round whose recorded [start, end) window contains launch_ep.
+        containing = [
             rd["n"]
             for rd in rounds
-            if rd["start"] is not None and launch_ep is not None and launch_ep >= rd["start"] - 900
+            if rd["start"] is not None
+            and launch_ep >= rd["start"]
+            and (rd["end"] is None or launch_ep < rd["end"])
         ]
-        return max(started) if started else rounds[0]["n"]
+        if containing:
+            return max(containing)
+        at_end = [
+            rd["n"]
+            for rd in rounds
+            if rd["start"] is not None and rd["end"] is not None and launch_ep == rd["end"]
+        ]
+        if at_end:
+            return max(at_end)
+        # Outside recorded round windows: allow 15-minute early-launch margin before a round's start.
+        early = [
+            rd["n"]
+            for rd in rounds
+            if rd["start"] is not None and launch_ep >= rd["start"] - 900
+        ]
+        return max(early) if early else rounds[0]["n"]
 
-    raw_task_round: dict[str, int] = {}
+    attempt_round: dict[str, int] = {}
     logical_task_round: dict[str, int] = {}
 
     for t in tasks_raw:
@@ -1286,32 +1337,29 @@ def build_round_context(facts: dict | None, to_epoch, extra_task_ids: set[str] |
         raw_tid = t["id"].strip()
         canon = resolve_task(raw_tid)
         if is_pos_int(t.get("round")):
-            rn = int(t["round"])
-            raw_task_round[raw_tid] = rn
+            rn: int | None = int(t["round"])
+        elif rounds:
+            rn = round_for_launch(to_epoch(t.get("launched")))
+        else:
+            rn = None
+        if rn is not None:
+            attempt_round[raw_tid] = rn
             if raw_tid == canon:
                 logical_task_round[canon] = rn
 
+    fallback_logical: dict[str, int] = {}
     for t in tasks_raw:
         if not isinstance(t, dict) or not non_empty_text(t.get("id")):
             continue
         raw_tid = t["id"].strip()
         canon = resolve_task(raw_tid)
-        if canon not in logical_task_round:
-            if raw_tid in raw_task_round:
-                logical_task_round[canon] = raw_task_round[raw_tid]
-            elif rounds:
-                inferred = round_for_launch(to_epoch(t.get("launched")))
-                if inferred is not None:
-                    raw_task_round.setdefault(raw_tid, inferred)
-                    logical_task_round.setdefault(canon, inferred)
-
-    for raw_tid in list(facts_task_ids):
-        canon = resolve_task(raw_tid)
-        if canon in logical_task_round:
-            raw_task_round.setdefault(raw_tid, logical_task_round[canon])
+        if canon not in logical_task_round and raw_tid in attempt_round:
+            prev = fallback_logical.get(canon)
+            fallback_logical[canon] = max(prev, attempt_round[raw_tid]) if prev is not None else attempt_round[raw_tid]
+    logical_task_round.update(fallback_logical)
 
     explicit_rounds = sorted(
-        {rd["n"] for rd in rounds} | set(raw_task_round.values()) | set(logical_task_round.values())
+        {rd["n"] for rd in rounds} | set(attempt_round.values()) | set(logical_task_round.values())
     )
     implicit_single_round = (facts is not None and not explicit_rounds)
     available_rounds = explicit_rounds if explicit_rounds else ([1] if implicit_single_round else [])
@@ -1321,11 +1369,11 @@ def build_round_context(facts: dict | None, to_epoch, extra_task_ids: set[str] |
         if not non_empty_text(tid):
             return None
         raw = tid.strip()
+        if raw in attempt_round:
+            return attempt_round[raw]
         canon = resolve_task(raw)
         if canon in logical_task_round:
             return logical_task_round[canon]
-        if raw in raw_task_round:
-            return raw_task_round[raw]
         if implicit_single_round:
             return 1
         return None
@@ -1435,7 +1483,10 @@ def audit_costs(run_dir: Path, root_fd: int, facts: dict | None, round_ctx: dict
         if oid == "orchestrator" or not isinstance(odata, dict):
             continue
         canon_tid = resolve_owner(oid)
-        slot = merged_owners.setdefault(canon_tid, {"total": 0.0, "has_total": False, "roles": {}, "incomplete": []})
+        slot = merged_owners.setdefault(canon_tid, {"total": 0.0, "has_total": False, "roles": {}, "incomplete": [], "rounds": set()})
+        oid_round = lookup_task_round(oid)
+        if oid_round is not None:
+            slot["rounds"].add(oid_round)
         if is_number(odata.get("total")):
             slot["total"] += float(odata["total"])
             slot["has_total"] = True
@@ -1461,7 +1512,10 @@ def audit_costs(run_dir: Path, root_fd: int, facts: dict | None, round_ctx: dict
             if oid == "orchestrator" or not is_number(val):
                 continue
             canon_tid = resolve_owner(oid)
-            slot = merged_owners.setdefault(canon_tid, {"total": 0.0, "has_total": False, "roles": {}, "incomplete": []})
+            slot = merged_owners.setdefault(canon_tid, {"total": 0.0, "has_total": False, "roles": {}, "incomplete": [], "rounds": set()})
+            oid_round = lookup_task_round(oid)
+            if oid_round is not None:
+                slot["rounds"].add(oid_round)
             slot["total"] += float(val)
             slot["has_total"] = True
 
@@ -1510,25 +1564,32 @@ def audit_costs(run_dir: Path, root_fd: int, facts: dict | None, round_ctx: dict
             for tid, t_usd in sorted(task_totals.items()):
                 share = t_usd / total_usd
                 if share > SINGLE_TASK_SHARE_THRESHOLD:
+                    tid_rounds = sorted(merged_owners[tid]["rounds"])
+                    anom_round = tid_rounds[0] if len(tid_rounds) == 1 else (
+                        None if tid_rounds else lookup_task_round(tid)
+                    )
+                    det = {
+                        "reason": "single_task_cost_outlier",
+                        "source": rel_costs,
+                        "task": tid,
+                        "task_usd": round(t_usd, 2),
+                        "total_usd": round(total_usd, 2),
+                        "share_pct": round(share * 100, 1),
+                        "task_count": len(task_totals),
+                    }
+                    if len(tid_rounds) > 1:
+                        det["task_rounds"] = tid_rounds
                     anomalies.append({
                         "category": "cost-or-task-outlier",
                         "severity": "warning",
-                        "round": lookup_task_round(tid),
+                        "round": anom_round,
                         "subject": f"task {tid} cost",
                         "source": rel_costs,
                         "message": (
                             f"task {tid} took {fmt_usd(t_usd)} of {fmt_usd(total_usd)} "
                             f"({share * 100:.1f}% > 40% across {len(task_totals)} tasks)"
                         ),
-                        "details": {
-                            "reason": "single_task_cost_outlier",
-                            "source": rel_costs,
-                            "task": tid,
-                            "task_usd": round(t_usd, 2),
-                            "total_usd": round(total_usd, 2),
-                            "share_pct": round(share * 100, 1),
-                            "task_count": len(task_totals),
-                        },
+                        "details": det,
                     })
 
     # Task-level review > task cost pairs (merged attempts; falls back to complete pairs when incomplete).
@@ -1552,7 +1613,7 @@ def audit_costs(run_dir: Path, root_fd: int, facts: dict | None, round_ctx: dict
         )
         exceeded_rounds = sorted({
             r for x in exceeded
-            if (r := lookup_task_round(x["task"])) is not None
+            for r in (merged_owners[x["task"]]["rounds"] or ({lookup_task_round(x["task"])} - {None}))
         })
         anom_round = exceeded_rounds[0] if len(exceeded_rounds) == 1 else None
         det = {
@@ -1682,6 +1743,7 @@ def audit_timing_and_report(
             if key not in merged_timed:
                 merged_timed[key] = {
                     "id": tid,
+                    "attempts": [raw_tid],
                     "start": s_ep,
                     "end": e_ep,
                     "raw_intervals": list(raw_segs),
@@ -1690,6 +1752,7 @@ def audit_timing_and_report(
                 }
             else:
                 slot = merged_timed[key]
+                slot["attempts"].append(raw_tid)
                 slot["start"] = min(slot["start"], s_ep)
                 slot["end"] = max(slot["end"], e_ep)
                 slot["raw_intervals"].extend(raw_segs)
@@ -1697,6 +1760,8 @@ def audit_timing_and_report(
 
         timed_tasks: list[dict] = []
         for slot in merged_timed.values():
+            if slot["id"] not in slot["attempts"]:
+                slot["id"] = slot["attempts"][-1]
             raw_merged = merge_intervals(slot["raw_intervals"])
             active_merged = merge_intervals(slot["active_intervals"])
             slot["raw_min"] = sum(b - a for a, b in raw_merged) / 60.0
@@ -2096,6 +2161,8 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
     }
     if target_round is not None:
         result["round"] = target_round
+        result["round_anomalies"] = sum(1 for a in anomalies if a.get("round") == target_round)
+        result["run_wide_anomalies"] = sum(1 for a in anomalies if a.get("round") is None)
     if round_ctx["is_multi_round"]:
         result["rounds"] = available_rounds
         result["latest_round"] = available_rounds[-1]
@@ -2182,6 +2249,20 @@ def format_human(report: dict) -> str:
         if earlier_items:
             lines.append(f"Earlier rounds ({format_earlier_label(earlier_rounds)}):")
             _render_categories(earlier_items, lines, show_round_prefix=(len(earlier_rounds) > 1))
+    elif selected_round is not None:
+        round_items = [a for a in anomalies if a.get("round") == selected_round]
+        run_wide_items = [a for a in anomalies if a.get("round") is None]
+        if run_wide_items:
+            lines.append(f"Round {selected_round}:")
+            if round_items:
+                _render_categories(round_items, lines)
+            else:
+                lines.append("  none")
+                lines.append("")
+            lines.append("Run-wide:")
+            _render_categories(run_wide_items, lines)
+        else:
+            _render_categories(round_items, lines)
     else:
         _render_categories(anomalies, lines)
 
@@ -2191,11 +2272,20 @@ def format_human(report: dict) -> str:
     g_word = "gate" if s["gates"] == 1 else "gates"
     t_word = "task" if s["tasks"] == 1 else "tasks"
     gap_str = ", ".join(gaps) if gaps else "none"
-    round_prefix = f"Round {selected_round}: " if selected_round is not None else ""
-    lines.append(
-        f"Summary: {round_prefix}{s['anomalies']} {a_word} flagged across {s['gates']} {g_word} "
-        f"({s['tasks']} {t_word}); coverage gaps: {gap_str}"
-    )
+    if selected_round is not None:
+        r_cnt = report["round_anomalies"]
+        w_cnt = report["run_wide_anomalies"]
+        r_word = "anomaly" if r_cnt == 1 else "anomalies"
+        rw_note = f" ({w_cnt} run-wide)" if w_cnt else ""
+        lines.append(
+            f"Summary: Round {selected_round}: {r_cnt} current-round {r_word}{rw_note} flagged across "
+            f"{s['gates']} {g_word} ({s['tasks']} {t_word}); coverage gaps: {gap_str}"
+        )
+    else:
+        lines.append(
+            f"Summary: {s['anomalies']} {a_word} flagged across {s['gates']} {g_word} "
+            f"({s['tasks']} {t_word}); coverage gaps: {gap_str}"
+        )
     return "\n".join(lines) + "\n"
 
 
