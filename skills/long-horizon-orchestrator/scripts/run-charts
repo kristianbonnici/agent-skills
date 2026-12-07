@@ -511,7 +511,7 @@ def read_lines(path: Path) -> list[dict]:
     for line in text.splitlines():
         try:
             record = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(record, dict) and isinstance(record.get("t"), str):
             out.append(record)
@@ -1899,7 +1899,7 @@ _MONTH_NAMES = (
 
 
 def _match_facts_date(raw_date, candidates) -> list:
-    """Return candidate dates matching facts['date'] (ISO YYYY-MM-DD or English month+day)."""
+    """Return candidate dates matching facts['date'] (ISO YYYY-MM-DD, English month+day, or day ranges like '6-7 Dec')."""
     if not isinstance(raw_date, str) or not raw_date.strip():
         return []
     text = raw_date.strip()
@@ -1907,15 +1907,29 @@ def _match_facts_date(raw_date, candidates) -> list:
     if iso_matches:
         return iso_matches
     years = {int(y) for y in re.findall(r"(?<!\d)((?:19|20)\d{2})(?!\d)", text)}
-    out = []
+    matched = set()
+    for month_idx, names in enumerate(_MONTH_NAMES, 1):
+        mon_pat = "|".join(names)
+        # Numeric day ranges such as "6-7 Dec", "6–7 Dec", "Dec 6-7", or "December 6–8".
+        for m in re.finditer(
+            rf"(?<!\d)(\d{{1,2}})\s*[–—-]\s*(\d{{1,2}})\s*\b(?:{mon_pat})\b"
+            rf"|\b(?:{mon_pat})\b\.?\s*(\d{{1,2}})\s*[–—-]\s*(\d{{1,2}})(?!\d)",
+            text,
+            re.I,
+        ):
+            a_s, b_s = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+            lo, hi = sorted((int(a_s), int(b_s)))
+            for d in candidates:
+                if d.month == month_idx and lo <= d.day <= hi and (not years or d.year in years):
+                    matched.add(d)
     for d in candidates:
-        if years and d.year not in years:
+        if d in matched or (years and d.year not in years):
             continue
         mon_pat = "|".join(_MONTH_NAMES[d.month - 1])
         day_pat = rf"(?<!\d)0?{d.day}(?!\d)"
         if re.search(rf"\b(?:{mon_pat})\b\.?\s*{day_pat}|{day_pat}\s*\b(?:{mon_pat})\b", text, re.I):
-            out.append(d)
-    return out
+            matched.add(d)
+    return sorted(matched)
 
 
 def _usage_modal_day(facts: dict, run_dir: Path, candidates):
@@ -1941,7 +1955,7 @@ def _usage_modal_day(facts: dict, run_dir: Path, candidates):
         for line in raw.splitlines():
             try:
                 rec = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(rec, dict) or not isinstance(rec.get("t"), str):
                 continue
@@ -2101,76 +2115,24 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
                     merged_r.append([rs, re_, {r_num}])
             return ([(ws, we, rnums) for ws, we, rnums in merged_r] if len(merged_r) > 1 else []), open_e
 
-        def resolve_multi_round_day(synth_spans: list[tuple[int, int, set[int]]]) -> tuple[object, list[tuple[int, int]]]:
-            """Resolve undated HH:MM multi-round facts against dated run evidence.
-            Returns (single_day, []) when one calendar day explains the run, or (None, per_round_windows)
-            when distinct rounds have task events on different dates in times.log, else (None, [])."""
-            if len(all_log_days) == 1:
-                return next(iter(all_log_days)), []
+        def resolve_round_dates(synth_spans: list[tuple[int, int, set[int]]]) -> tuple[object, list[object] | None]:
+            """Resolve undated HH:MM multi-round facts against explicit run evidence and in-round
+            task events. Returns (single_day, None) when one calendar day owns every round, or
+            (None, [day_or_None_per_round]) when rounds resolve individually (leaving unresolved
+            rounds to facts.asleep), or (None, None) when dates conflict or cannot be established."""
             if not all_log_days:
-                return None, []
+                return None, None
+            if len(all_log_days) == 1:
+                return next(iter(all_log_days)), None
 
-            spans_by_day: dict = {}
+            def round_window_on(ws_s: int, we_s: int, d) -> tuple[int, int]:
+                dt_s = datetime.fromtimestamp(ws_s, tz=timezone.utc)
+                dt_e = datetime.fromtimestamp(we_s, tz=timezone.utc)
+                return (
+                    resolve_epoch(datetime(d.year, d.month, d.day, dt_s.hour, dt_s.minute)),
+                    resolve_epoch(datetime(d.year, d.month, d.day, dt_e.hour, dt_e.minute)),
+                )
 
-            def day_spans(d):
-                if d not in spans_by_day:
-                    spans_by_day[d] = compute_round_spans(make_to_epoch(d))[0]
-                return spans_by_day[d]
-
-            def ev_in_round(ev_dt: datetime) -> bool:
-                ep = int(ev_dt.timestamp()) if ev_dt.tzinfo is not None else resolve_epoch(ev_dt)
-                return any(ws <= ep <= we + 59 for ws, we, _ in day_spans(ev_dt.date()))
-
-            # 1. Local times.log task events: prefer one day matching facts.tasks inside active rounds.
-            known_task_ids = {str(t["id"]) for t in facts["tasks"] if t.get("id")}
-            for ev_set in (
-                {ev_dt.date() for tid, ev_dt in local_events if tid in known_task_ids and ev_in_round(ev_dt)},
-                {ev_dt.date() for tid, ev_dt in local_events if tid in known_task_ids},
-                {ev_dt.date() for _, ev_dt in local_events if ev_in_round(ev_dt)},
-                event_days,
-            ):
-                if len(ev_set) == 1:
-                    return next(iter(ev_set)), []
-
-            # 2. If task events span multiple calendar days across distinct rounds, map each round
-            #    onto its own tasks' date before falling back to single-day heuristics (so an
-            #    inter-round sleep on Day 1 cannot falsely anchor Round 2 from Day 2 onto Day 1).
-            per_round_wins = resolve_per_round_sleep_windows(synth_spans)
-            if per_round_wins:
-                return None, per_round_wins
-
-            # 3. facts["date"] matching a unique log date.
-            date_matches = _match_facts_date(facts.get("date"), all_log_days)
-            if len(date_matches) == 1:
-                return date_matches[0], []
-
-            # 4. facts["asleep"] matching a unique date in raw_log_sleeps.
-            asleep_hm = {(z.get("start"), z.get("end")) for z in facts.get("asleep") or [] if z.get("start") and z.get("end")}
-            if asleep_hm:
-                asleep_days = {a.date() for a, b, _ in raw_log_sleeps if (a.strftime("%H:%M"), b.strftime("%H:%M")) in asleep_hm}
-                if len(asleep_days) == 1:
-                    return next(iter(asleep_days)), []
-
-            # 5. Usage samples modal date within all_log_days.
-            usage_day = _usage_modal_day(facts, run_dir, all_log_days)
-            if usage_day is not None:
-                return usage_day, []
-
-            # 6. Unique candidate day whose active round windows overlap at least one logged sleep.
-            overlap_days = []
-            for d in sorted(all_log_days):
-                c_spans = day_spans(d)
-                if any((min(sb, we) - max(sa, ws)) // 60 > 0 for sa, sb, _ in log_sleep_spans for ws, we, _ in c_spans):
-                    overlap_days.append(d)
-            if len(overlap_days) == 1:
-                return overlap_days[0], []
-            return None, []
-
-        def resolve_per_round_sleep_windows(synth_spans: list[tuple[int, int, set[int]]]) -> list[tuple[int, int]]:
-            """When an undated HH:MM multi-round facts file spans multiple calendar days in times.log,
-            map each round span onto the unique date of its tasks' local times.log events."""
-            if not local_events:
-                return []
             task_round_map: dict[str, int] = {}
             for t in facts["tasks"]:
                 tid = str(t.get("id") or "")
@@ -2184,41 +2146,120 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
                         hits = [rnums for ws, we, rnums in synth_spans if ws <= lep <= we]
                         if len(hits) == 1 and len(hits[0]) == 1:
                             task_round_map[tid] = next(iter(hits[0]))
-            resolved: list[tuple[int, int, object]] = []
+
+            # Collect in-round task-event dates per round: an event establishes a round's date only
+            # when its timestamp actually falls inside that round's clock window on ev_dt.date()
+            # (so an out-of-window late merge on the next day never moves a round to the wrong day).
+            any_known_task_event = any(tid in task_round_map for tid, _ in local_events)
+            event_round_days: list[set] = []
             for ws_s, we_s, rnums in synth_spans:
-                dt_s = datetime.fromtimestamp(ws_s, tz=timezone.utc)
-                dt_e = datetime.fromtimestamp(we_s, tz=timezone.utc)
-                r_events = [ev_dt for tid, ev_dt in local_events if task_round_map.get(tid) in rnums]
-                if not r_events:
-                    continue
-                in_win = set()
-                for ev_dt in r_events:
+                days_for_round = set()
+                for tid, ev_dt in local_events:
+                    if any_known_task_event and task_round_map.get(tid) not in rnums:
+                        continue
                     d = ev_dt.date()
-                    w_start = resolve_epoch(datetime(d.year, d.month, d.day, dt_s.hour, dt_s.minute))
-                    w_end = resolve_epoch(datetime(d.year, d.month, d.day, dt_e.hour, dt_e.minute))
+                    w_start, w_end = round_window_on(ws_s, we_s, d)
                     ep = int(ev_dt.timestamp()) if ev_dt.tzinfo is not None else resolve_epoch(ev_dt)
                     if w_start <= ep <= w_end + 59:
-                        in_win.add(d)
-                day_set = in_win if in_win else {ev_dt.date() for ev_dt in r_events}
-                if len(day_set) != 1:
-                    return []
-                d = next(iter(day_set))
-                w_start = resolve_epoch(datetime(d.year, d.month, d.day, dt_s.hour, dt_s.minute))
-                w_end = resolve_epoch(datetime(d.year, d.month, d.day, dt_e.hour, dt_e.minute))
-                if w_end > w_start:
-                    resolved.append((w_start, w_end, d))
-            if len({d for _, _, d in resolved}) < 2:
-                return []
-            if any(resolved[i][2] > resolved[i + 1][2] for i in range(len(resolved) - 1)):
-                return []
-            return [(ws, we) for ws, we, _ in resolved]
+                        days_for_round.add(d)
+                event_round_days.append(days_for_round)
+
+            # 1. Explicit run-level facts.date takes precedence over loose heuristics, but conflicts
+            #    against in-round task events fail closed (unresolved) rather than picking a wrong day.
+            date_matches = _match_facts_date(facts.get("date"), all_log_days)
+            explicit_single_day = date_matches[0] if len(date_matches) == 1 else None
+            explicit_is_multi = len(date_matches) > 1
+            if explicit_single_day is not None:
+                if any(ds - {explicit_single_day} for ds in event_round_days):
+                    return None, None
+                return explicit_single_day, None
+
+            def unique_sleep_day_for_round(ws_s: int, we_s: int):
+                hits = []
+                for d in sorted(all_log_days):
+                    w_start, w_end = round_window_on(ws_s, we_s, d)
+                    if w_end > w_start and any((min(sb, w_end) - max(sa, w_start)) // 60 > 0 for sa, sb, _ in log_sleep_spans):
+                        hits.append(d)
+                return hits[0] if len(hits) == 1 else None
+
+            # 2. Per-round resolution from in-round task events.
+            if any(event_round_days):
+                rd_days: list[object] = [
+                    next(iter(ds)) if len(ds) == 1 else None
+                    for ds in event_round_days
+                ]
+                resolved_ev_days = {d for d in rd_days if d is not None}
+                # Fill unresolved rounds that have a unique logged sleep day; if all event-resolved
+                # rounds agree on one day and an unresolved round has no overlapping sleeps on any
+                # other day, share that single run day.
+                for idx, (ws_s, we_s, _) in enumerate(synth_spans):
+                    if rd_days[idx] is not None or len(event_round_days[idx]) > 1:
+                        continue
+                    sleep_day = unique_sleep_day_for_round(ws_s, we_s)
+                    if sleep_day is not None:
+                        rd_days[idx] = sleep_day
+                    elif len(resolved_ev_days) == 1 and not explicit_is_multi:
+                        any_other = any(
+                            d != next(iter(resolved_ev_days))
+                            and any(
+                                (min(sb, round_window_on(ws_s, we_s, d)[1]) - max(sa, round_window_on(ws_s, we_s, d)[0])) // 60 > 0
+                                for sa, sb, _ in log_sleep_spans
+                            )
+                            for d in all_log_days
+                        )
+                        if not any_other:
+                            rd_days[idx] = next(iter(resolved_ev_days))
+                resolved_all = {d for d in rd_days if d is not None}
+                if not resolved_all:
+                    return None, None
+                if len(resolved_all) == 1 and all(d is not None for d in rd_days):
+                    return next(iter(resolved_all)), None
+                return None, rd_days
+
+            # 3. No in-round task events: check run-level explicit evidence (facts.asleep, usage).
+            if not explicit_is_multi:
+                asleep_hm = {(z.get("start"), z.get("end")) for z in facts.get("asleep") or [] if z.get("start") and z.get("end")}
+                if asleep_hm:
+                    asleep_days = {a.date() for a, b, _ in raw_log_sleeps if (a.strftime("%H:%M"), b.strftime("%H:%M")) in asleep_hm}
+                    if len(asleep_days) == 1:
+                        return next(iter(asleep_days)), None
+
+                usage_day = _usage_modal_day(facts, run_dir, all_log_days)
+                if usage_day is not None:
+                    return usage_day, None
+
+            # 4. Last fallback when no events or run-level date exist: per-round unique overlapping sleep day.
+            sleep_rd_days = [unique_sleep_day_for_round(ws_s, we_s) for ws_s, we_s, _ in synth_spans]
+            resolved_sleep = {d for d in sleep_rd_days if d is not None}
+            if len(resolved_sleep) == 1 and not explicit_is_multi:
+                d_only = next(iter(resolved_sleep))
+                # Verify no unresolved round has ambiguous multi-day sleeps colliding with d_only.
+                ambig = False
+                for idx, (ws_s, we_s, _) in enumerate(synth_spans):
+                    if sleep_rd_days[idx] is not None:
+                        continue
+                    hits = [
+                        d for d in all_log_days
+                        if any(
+                            (min(sb, round_window_on(ws_s, we_s, d)[1]) - max(sa, round_window_on(ws_s, we_s, d)[0])) // 60 > 0
+                            for sa, sb, _ in log_sleep_spans
+                        )
+                    ]
+                    if len(hits) > 1:
+                        ambig = True
+                        break
+                if not ambig:
+                    return d_only, None
+            if resolved_sleep:
+                return None, sleep_rd_days
+            return None, None
 
         undated_day = legacy_undated_day
         to_epoch = make_to_epoch(undated_day)
         round_spans, open_end = compute_round_spans(to_epoch)
-        per_round_sleep_windows: list[tuple[int, int]] = []
+        per_round_days: list[object] | None = None
         if round_spans and not clock.dated and undated_day is None:
-            multi_round_day, per_round_sleep_windows = resolve_multi_round_day(round_spans)
+            multi_round_day, per_round_days = resolve_round_dates(round_spans)
             if multi_round_day is not None:
                 cand_to_epoch = make_to_epoch(multi_round_day)
                 cand_spans, cand_open_end = compute_round_spans(cand_to_epoch)
@@ -2227,9 +2268,23 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
                     to_epoch = cand_to_epoch
                     round_spans = cand_spans
                     open_end = cand_open_end
+                    per_round_days = None
 
-        # Clip real-year times.log sleeps against active round windows whenever dates align (dated facts,
-        # resolved undated_day, or per-round dated task-event windows); otherwise fall back to facts.asleep.
+        # Clip real-year times.log sleeps against resolved active round windows. When rounds resolve
+        # per-round (some may stay None), clip log sleeps only against resolved rounds and let
+        # unresolved rounds fall back cleanly to facts.asleep without false cross-day HH:MM dedup.
+        per_round_sleep_windows: list[tuple[int, int]] = []
+        if round_spans and per_round_days is not None:
+            for (ws_s, we_s, _), rd_day in zip(round_spans, per_round_days):
+                if rd_day is None:
+                    continue
+                dt_s = datetime.fromtimestamp(ws_s, tz=timezone.utc)
+                dt_e = datetime.fromtimestamp(we_s, tz=timezone.utc)
+                w_start = resolve_epoch(datetime(rd_day.year, rd_day.month, rd_day.day, dt_s.hour, dt_s.minute))
+                w_end = resolve_epoch(datetime(rd_day.year, rd_day.month, rd_day.day, dt_e.hour, dt_e.minute))
+                if w_end > w_start:
+                    per_round_sleep_windows.append((w_start, w_end))
+
         can_clip_log_sleeps = not round_spans or clock.dated or undated_day is not None or bool(per_round_sleep_windows)
         if can_clip_log_sleeps:
             sleep_windows = per_round_sleep_windows if (round_spans and per_round_sleep_windows) else None
@@ -2243,6 +2298,31 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
 
         for z in facts.get("asleep") or []:
             raw_s, raw_e = z.get("start"), z.get("end")
+            reason_z = str(z.get("reason") or "").strip()
+            if round_spans and per_round_days is not None:
+                # Project facts.asleep onto each resolved round's own date (date-aware dedup against
+                # times_log_sleep_epochs) and clip directly against any unresolved round window.
+                for (ws_s, we_s, _), rd_day in zip(round_spans, per_round_days):
+                    if rd_day is not None:
+                        rd_to_ep = make_to_epoch(rd_day)
+                        sa_r = rd_to_ep(raw_s)
+                        sb_r = rd_to_ep(raw_e) if raw_e else rd_to_ep(
+                            datetime.fromtimestamp(we_s, tz=timezone.utc).strftime("%H:%M")
+                        )
+                        if sa_r is not None and sb_r is not None and sb_r > sa_r:
+                            if (sa_r // 60, sb_r // 60) in times_log_sleep_epochs:
+                                continue
+                            dt_s = datetime.fromtimestamp(ws_s, tz=timezone.utc)
+                            dt_e = datetime.fromtimestamp(we_s, tz=timezone.utc)
+                            w_start = resolve_epoch(datetime(rd_day.year, rd_day.month, rd_day.day, dt_s.hour, dt_s.minute))
+                            w_end = resolve_epoch(datetime(rd_day.year, rd_day.month, rd_day.day, dt_e.hour, dt_e.minute))
+                            add_span(sa_r, sb_r, 1, "sleep", reason_z, windows=[(w_start, w_end)])
+                    else:
+                        sa_u = to_epoch(raw_s)
+                        sb_u = to_epoch(raw_e) if raw_e else open_end
+                        if sa_u is not None and sb_u is not None and sb_u > sa_u:
+                            add_span(sa_u, sb_u, 1, "sleep", reason_z, windows=[(ws_s, we_s)])
+                continue
             if can_clip_log_sleeps and raw_s and raw_e:
                 if clock.dated:
                     if (raw_s, raw_e) in times_log_sleeps_dated:
@@ -2255,7 +2335,7 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
             if sa is not None and sb is not None and sb > sa:
                 if can_clip_log_sleeps and (sa // 60, sb // 60) in times_log_sleep_epochs:
                     continue
-                add_span(sa, sb, 1, "sleep", str(z.get("reason") or "").strip())
+                add_span(sa, sb, 1, "sleep", reason_z)
 
         intervals: list[tuple[int, int, int | None]] = []
         for turn in run.get("turns") or []:
@@ -2871,7 +2951,7 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     try:
         facts = json.loads(Path(args.facts).read_text())
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:
         raise SystemExit(f"run-charts: can't read {args.facts}: {error}")
     check_facts(facts)
     base = Path(args.facts).resolve().parent

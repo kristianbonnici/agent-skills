@@ -36,6 +36,7 @@ SYSTEM_DIALOG = "/System/Library/Frameworks/Security.framework/Versions/A/MachSe
 work = os.path.realpath(tempfile.mkdtemp(prefix="run-watch-test."))
 started_lock = threading.Lock()
 all_started = []
+inner_probes = []  # list of dicts: {"proc": Popen, "tmp": str, "desc_pids": set[int], "desc_pgids": set[int]}
 cancelled = threading.Event()
 
 
@@ -112,10 +113,12 @@ def run_cmd(cmd, *, cwd=None, env=None, timeout=120, check=False, **kw):
             **kw,
         )
         all_started.append(p)
+    completed = False
     try:
         out, err = p.communicate(timeout=timeout)
+        completed = True
     finally:
-        _cleanup_watch(p)
+        _cleanup_watch(p, force_kill_group=not completed or cancelled.is_set())
     if cancelled.is_set():
         raise InterruptedError("cancelled")
     if check and p.returncode != 0:
@@ -143,8 +146,8 @@ def _start_watch(run_dir, env, *extra):
     return p
 
 
-def _cleanup_watch(p):
-    if p.poll() is None:
+def _cleanup_watch(p, force_kill_group=False):
+    if force_kill_group or p.poll() is None:
         try:
             os.killpg(p.pid, signal.SIGKILL)
         except (ProcessLookupError, OSError):
@@ -775,7 +778,7 @@ def sc_no_watch_and_often():
         slow_env = base_env(sub, RUN_WATCH_PMSET=slow_pmset)
         timed_out = False
         try:
-            run_watch(to_run, slow_env, timeout=1.0)
+            run_watch(to_run, slow_env, timeout=2.0)
         except subprocess.TimeoutExpired:
             timed_out = True
         assert timed_out, "expected run_watch() to raise TimeoutExpired on hung helper"
@@ -796,6 +799,33 @@ def sc_no_watch_and_often():
         ps_to = run_cmd(["/bin/ps", "-axo", "pid=,args="], timeout=5).stdout
         stray_to = [l.strip() for l in ps_to.splitlines() if to_run in l]
         assert not stray_to, f"timed-out run_watch() process survived cleanup: {stray_to}"
+
+        # Exited-leader timeout cleanup: leader spawns a helper inheriting stdout and exits 0 immediately;
+        # communicate() times out while leader is already dead, and _cleanup_watch must still kill the group.
+        exited_helper_pid_file = os.path.join(sub, "exited-leader-helper.pid")
+        exited_timed_out = False
+        try:
+            run_cmd(
+                ["/bin/sh", "-c", f"(sleep 30) & echo $! > {exited_helper_pid_file}; exit 0"],
+                timeout=0.5,
+            )
+        except subprocess.TimeoutExpired:
+            exited_timed_out = True
+        assert exited_timed_out, "expected TimeoutExpired when helper keeps stdout open after leader exits"
+        assert os.path.exists(exited_helper_pid_file) and open(exited_helper_pid_file).read().strip(), (
+            "expected helper pid file to be written before leader exited"
+        )
+        exited_helper_pid = int(open(exited_helper_pid_file).read().strip())
+        helper_dead = False
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(exited_helper_pid, 0)
+            except ProcessLookupError:
+                helper_dead = True
+                break
+            sleep_cancellable(0.05)
+        assert helper_dead, f"helper {exited_helper_pid} survived timed-out group after leader exited"
     finally:
         stop_procs(tracked)
 
@@ -1234,12 +1264,14 @@ def sc_owner_settings_forget_ack():
         plistlib.dump({"readingSpeed": 1.2, "windowSection": "highlight", "notch": {"x": 2}, "apiToken": "b",
                        "long": "y" * 60, "same": True, "added": "k3Jd8sLq0Zp2Xv7Rt5Yw9"}, f)
     both = []
+    both_done = False
     try:
         both = [_start_watch(o_run, o_env) for _ in range(2)]
         ran = [p.communicate(timeout=120) for p in both]
+        both_done = True
     finally:
         for p in both:
-            _cleanup_watch(p)
+            _cleanup_watch(p, force_kill_group=not both_done or cancelled.is_set())
     assert all(p.returncode == 0 for p in both) and not any("Traceback" in err for _, err in ran), ran
     said = [l for out_s, _ in ran for l in out_s.splitlines() if l.startswith("settings com.example.app: readingSpeed")]
     assert said == ["settings com.example.app: readingSpeed 1.4→1.2"], said
@@ -1853,38 +1885,186 @@ def sc_cleanup_reflog_and_update():
     assert "TYPO" not in json.load(open(upd_wpath))["tasks"]
 
 
-def _descendant_pids(root_pid):
-    out = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,pgid="], capture_output=True, text=True, timeout=5).stdout
+def _descendant_tree(seed_pids, seed_pgids=()):
+    """Collect owned descendant PIDs and PGIDs reachable from seed_pids / seed_pgids via ps."""
+    my_pid, my_pgid = os.getpid(), os.getpgrp()
+    try:
+        out = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,pgid="], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set(), set()
     children = {}
+    pgid_of = {}
+    members_of = {}
     for line in out.splitlines():
         parts = line.split()
         if len(parts) != 3:
             continue
         try:
-            pid, ppid, _ = int(parts[0]), int(parts[1]), int(parts[2])
+            pid, ppid, pgid = int(parts[0]), int(parts[1]), int(parts[2])
         except ValueError:
             continue
+        if pid <= 1 or pid == my_pid:
+            continue
+        pgid_of[pid] = pgid
         children.setdefault(ppid, []).append(pid)
-    seen = set()
-    queue = [root_pid]
+        members_of.setdefault(pgid, []).append(pid)
+    visited_pids = set()
+    visited_pgids = set()
+    queue = []
+    for p in seed_pids:
+        if p > 1 and p != my_pid and p not in visited_pids:
+            visited_pids.add(p)
+            queue.append(p)
+    for pg in seed_pgids:
+        if pg > 1 and pg != my_pgid and pg not in visited_pgids:
+            visited_pgids.add(pg)
+            for m in members_of.get(pg, ()):
+                if m not in visited_pids:
+                    visited_pids.add(m)
+                    queue.append(m)
     while queue:
         cur = queue.pop()
+        pg = pgid_of.get(cur)
+        if pg and pg > 1 and pg != my_pgid and pg not in visited_pgids:
+            visited_pgids.add(pg)
+            for m in members_of.get(pg, ()):
+                if m not in visited_pids:
+                    visited_pids.add(m)
+                    queue.append(m)
         for child in children.get(cur, ()):
-            if child not in seen:
-                seen.add(child)
+            if child not in visited_pids:
+                visited_pids.add(child)
                 queue.append(child)
-    return seen
+    visited_pids.discard(my_pid)
+    visited_pgids.discard(my_pgid)
+    return visited_pids, visited_pgids
+
+
+def _descendant_pids(root_pid):
+    pids, _ = _descendant_tree([root_pid])
+    pids.discard(root_pid)
+    return pids
+
+
+def _pid_alive(pid):
+    if pid <= 1 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
+
+
+def _pgid_alive(pgid):
+    if pgid <= 1 or pgid == os.getpid() or pgid == os.getpgrp():
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return False
+
+
+def _stop_inner_probe(entry, grace_seconds=2.5):
+    """Gracefully stop a nested run-watch-test supervisor (SIGTERM first, preserving descendant
+    ownership across separate sessions before escalating to SIGKILL)."""
+    proc = entry["proc"]
+    desc_pids = entry["desc_pids"]
+    desc_pgids = entry["desc_pgids"]
+    cur_pids, cur_pgids = _descendant_tree([proc.pid], [proc.pid])
+    desc_pids |= cur_pids
+    desc_pgids |= cur_pgids
+    desc_pids.discard(proc.pid)
+    desc_pgids.discard(proc.pid)
+
+    if proc.poll() is None:
+        try:
+            proc.send_signal(signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + grace_seconds
+    while time.monotonic() < deadline:
+        more_pids, more_pgids = _descendant_tree(desc_pids | {proc.pid}, desc_pgids | {proc.pid})
+        desc_pids |= more_pids
+        desc_pgids |= more_pgids
+        desc_pids.discard(proc.pid)
+        desc_pgids.discard(proc.pid)
+        leader_done = proc.poll() is not None
+        desc_gone = not any(_pgid_alive(pg) for pg in desc_pgids) and not any(_pid_alive(p) for p in desc_pids)
+        if leader_done and desc_gone:
+            break
+        time.sleep(0.03)
+
+    more_pids, more_pgids = _descendant_tree(desc_pids | {proc.pid}, desc_pgids | {proc.pid})
+    desc_pids |= more_pids
+    desc_pgids |= more_pgids
+    desc_pids.discard(proc.pid)
+    desc_pgids.discard(proc.pid)
+    for pg in desc_pgids | {proc.pid}:
+        if _pgid_alive(pg):
+            try:
+                os.killpg(pg, signal.SIGKILL)
+            except OSError:
+                pass
+    for p in desc_pids:
+        if _pid_alive(p):
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    with started_lock:
+        try:
+            inner_probes.remove(entry)
+        except ValueError:
+            pass
+
+
+def _stop_all_inner_probes():
+    with started_lock:
+        probes = list(inner_probes)
+    for entry in probes:
+        _stop_inner_probe(entry)
+
+
+def _assert_pids_dead(pids, label, timeout=3.0):
+    wait_dead = time.monotonic() + timeout
+    while time.monotonic() < wait_dead:
+        alive = [pid for pid in pids if _pid_alive(pid)]
+        if not alive:
+            return
+        sleep_cancellable(0.05)
+    raise AssertionError(f"descendant(s) survived {label}: {alive}")
 
 
 def sc_cancel_cleanup():
-    """Verify tests/run-watch-test's own SIGTERM/SIGINT cleanup: exit 143/130, zero surviving children, temp dir removed."""
+    """Verify tests/run-watch-test's own SIGTERM/SIGINT cleanup (exit 143/130, zero surviving
+    children, temp dir removed) and nested cancellation during the probe itself."""
     self_path = os.path.abspath(__file__)
-    for sig_name, sig_num in (("sigterm", signal.SIGTERM), ("sigint", signal.SIGINT)):
+    ready_file = os.environ.get("RUN_WATCH_TEST_PROBE_READY", "").strip()
+    sigs = (("sigterm", signal.SIGTERM),) if ready_file else (("sigterm", signal.SIGTERM), ("sigint", signal.SIGINT))
+    for sig_name, sig_num in sigs:
         if cancelled.is_set():
             return
         probe_tmp = os.path.join(work, f"cancel-{sig_name}-tmp")
         os.makedirs(probe_tmp)
         env = dict(os.environ, TMPDIR=probe_tmp, RUN_WATCH_TEST_INNER="1")
+        env.pop("RUN_WATCH_TEST_PROBE_ONLY", None)
+        env.pop("RUN_WATCH_TEST_PROBE_READY", None)
         with started_lock:
             if cancelled.is_set():
                 raise InterruptedError("cancelled")
@@ -1896,10 +2076,10 @@ def sc_cancel_cleanup():
                 env=env,
                 start_new_session=True,
             )
-            all_started.append(proc)
+            entry = {"proc": proc, "tmp": probe_tmp, "desc_pids": set(), "desc_pgids": set()}
+            inner_probes.append(entry)
         try:
             child_work = None
-            observed_desc = set()
             deadline = time.monotonic() + 10.0
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
@@ -1908,34 +2088,30 @@ def sc_cancel_cleanup():
                 entries = [e for e in os.listdir(probe_tmp) if e.startswith("run-watch-test.")]
                 if entries:
                     child_work = os.path.realpath(os.path.join(probe_tmp, entries[0]))
-                desc = _descendant_pids(proc.pid)
-                observed_desc |= desc
-                if child_work and len(desc) >= 2:
+                dpids, dpgids = _descendant_tree([proc.pid], [proc.pid])
+                dpids.discard(proc.pid)
+                dpgids.discard(proc.pid)
+                entry["desc_pids"] |= dpids
+                entry["desc_pgids"] |= dpgids
+                if child_work and len(dpids) >= 2:
                     break
                 sleep_cancellable(0.03)
-            assert child_work and len(observed_desc) >= 2, (sig_name, child_work, observed_desc)
-            # Capture one final descendant snapshot right before sending the signal.
-            observed_desc |= _descendant_pids(proc.pid)
+            assert child_work and len(entry["desc_pids"]) >= 2, (sig_name, child_work, entry["desc_pids"])
+            dpids, dpgids = _descendant_tree([proc.pid], [proc.pid])
+            dpids.discard(proc.pid)
+            dpgids.discard(proc.pid)
+            entry["desc_pids"] |= dpids
+            entry["desc_pgids"] |= dpgids
+            if ready_file:
+                with open(ready_file + ".tmp", "w") as f:
+                    json.dump({"child_work": child_work, "inner_pid": proc.pid, "desc_pids": sorted(entry["desc_pids"])}, f)
+                os.replace(ready_file + ".tmp", ready_file)
+                sleep_cancellable(30.0)
+                return
             proc.send_signal(sig_num)
             out, err = proc.communicate(timeout=15)
             assert proc.returncode == 128 + sig_num, (sig_name, proc.returncode, out, err)
-            # Verify every spawned descendant is dead and no process still references child_work.
-            wait_dead = time.monotonic() + 3.0
-            while time.monotonic() < wait_dead:
-                alive = []
-                for pid in observed_desc:
-                    try:
-                        os.kill(pid, 0)
-                        alive.append(pid)
-                    except ProcessLookupError:
-                        pass
-                    except PermissionError:
-                        pass
-                if not alive:
-                    break
-                sleep_cancellable(0.05)
-            else:
-                raise AssertionError(f"descendant(s) survived {sig_name}: {alive}")
+            _assert_pids_dead(entry["desc_pids"], sig_name)
             ps_args = subprocess.run(["/bin/ps", "-axo", "pid=,args="], capture_output=True, text=True, timeout=5).stdout
             stray = [l.strip() for l in ps_args.splitlines() if child_work in l]
             assert not stray, f"stray process(es) referencing {child_work} survived {sig_name}: {stray}"
@@ -1943,7 +2119,60 @@ def sc_cancel_cleanup():
                 f"run-watch-test temp dir survived {sig_name}: {os.listdir(probe_tmp)}"
             )
         finally:
-            _cleanup_watch(proc)
+            _stop_inner_probe(entry)
+
+    # Nested cancellation regression: signal an outer run-watch-test while its own cancel probe has live
+    # separate-session fixtures, verifying exit 143, zero orphaned fixtures, and temp-dir cleanup.
+    if not ready_file and not cancelled.is_set():
+        nested_tmp = os.path.join(work, "cancel-nested-tmp")
+        os.makedirs(nested_tmp)
+        nested_ready = os.path.join(work, "cancel-nested-ready.json")
+        env = dict(
+            os.environ,
+            TMPDIR=nested_tmp,
+            RUN_WATCH_TEST_PROBE_ONLY="1",
+            RUN_WATCH_TEST_PROBE_READY=nested_ready,
+        )
+        env.pop("RUN_WATCH_TEST_INNER", None)
+        with started_lock:
+            if cancelled.is_set():
+                raise InterruptedError("cancelled")
+            outer = subprocess.Popen(
+                [sys.executable, "-I", self_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                start_new_session=True,
+            )
+            outer_entry = {"proc": outer, "tmp": nested_tmp, "desc_pids": set(), "desc_pgids": set()}
+            inner_probes.append(outer_entry)
+        try:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and not os.path.exists(nested_ready):
+                if outer.poll() is not None:
+                    out, err = outer.communicate(timeout=5)
+                    raise AssertionError(f"nested cancel probe exited early ({outer.returncode}): {err} {out}")
+                sleep_cancellable(0.03)
+            assert os.path.exists(nested_ready), "timed out waiting for nested cancel probe readiness"
+            info = json.load(open(nested_ready))
+            dpids, dpgids = _descendant_tree([outer.pid], [outer.pid])
+            dpids.discard(outer.pid)
+            dpgids.discard(outer.pid)
+            outer_entry["desc_pids"] |= dpids | set(info["desc_pids"]) | {info["inner_pid"]}
+            outer_entry["desc_pgids"] |= dpgids
+            outer.send_signal(signal.SIGTERM)
+            out, err = outer.communicate(timeout=15)
+            assert outer.returncode == 128 + signal.SIGTERM, (outer.returncode, out, err)
+            _assert_pids_dead(outer_entry["desc_pids"], "nested outer SIGTERM")
+            ps_args = subprocess.run(["/bin/ps", "-axo", "pid=,args="], capture_output=True, text=True, timeout=5).stdout
+            stray = [l.strip() for l in ps_args.splitlines() if info["child_work"] in l or nested_tmp in l]
+            assert not stray, f"nested fixture(s) survived outer SIGTERM: {stray}"
+            assert not os.path.exists(info["child_work"]) and os.listdir(nested_tmp) == [], (
+                f"nested temp dir survived outer SIGTERM: {os.listdir(nested_tmp)}"
+            )
+        finally:
+            _stop_inner_probe(outer_entry)
 
 
 def main():
@@ -1983,7 +2212,11 @@ def main():
     pool = None
     futures = {}
     is_inner = os.environ.get("RUN_WATCH_TEST_INNER") == "1"
+    probe_only = os.environ.get("RUN_WATCH_TEST_PROBE_ONLY") == "1"
     try:
+        if probe_only:
+            sc_cancel_cleanup()
+            return
         if not is_inner:
             # Run VM check alone first so its temporary qemu-system-aarch64 process never overlaps with other scenarios.
             sc_vm_pmset()
@@ -2012,6 +2245,7 @@ def main():
             sc_cancel_cleanup()
     finally:
         cancelled.set()
+        _stop_all_inner_probes()
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
         # Kill all tracked child process groups first so blocked worker communicate() calls return immediately,
@@ -2029,7 +2263,13 @@ def main():
         with started_lock:
             leftover = list(all_started)
         stop_procs(leftover)
-        for pid in _descendant_pids(os.getpid()):
+        rem_pids, rem_pgids = _descendant_tree([os.getpid()])
+        for pg in rem_pgids:
+            try:
+                os.killpg(pg, signal.SIGKILL)
+            except OSError:
+                pass
+        for pid in rem_pids:
             try:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
