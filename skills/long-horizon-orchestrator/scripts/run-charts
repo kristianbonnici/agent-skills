@@ -1861,17 +1861,52 @@ def _wall_to_epoch_resolver(tz_marks: list[datetime]):
     return resolve_from_marks
 
 
+def _quiet_gap_candidates(intervals: list[tuple[int, int]]) -> list[tuple[int, int, str, str]]:
+    """Find >= QUIET_GAP_MIN quiet gaps merged across <= QUIET_ISLAND_MIN active islands."""
+    if len(intervals) < 2:
+        return []
+    ordered = sorted(intervals)
+    merged: list[list[int]] = []
+    for a, b in ordered:
+        if merged and a <= merged[-1][1] + 60:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    raw_gaps: list[list[int]] = []
+    for i in range(len(merged) - 1):
+        gap_mins = (merged[i + 1][0] - merged[i][1]) // 60
+        if gap_mins >= QUIET_GAP_MIN:
+            raw_gaps.append([merged[i][1], merged[i + 1][0]])
+    merged_gaps: list[list[int]] = []
+    for ga, gb in raw_gaps:
+        if merged_gaps and (ga - merged_gaps[-1][1]) <= QUIET_ISLAND_MIN * 60:
+            merged_gaps[-1][1] = gb
+        else:
+            merged_gaps.append([ga, gb])
+    out: list[tuple[int, int, str, str]] = []
+    for ga, gb in merged_gaps:
+        gap_mins = (gb - ga) // 60
+        if gap_mins >= QUIET_GAP_MIN:
+            out.append((gap_mins, 0, "quiet gap", ""))
+    return out
+
+
 def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | None, str, bool]:
     """Return (longest_minutes, kind, detail, has_times_log) from times.log and facts.json on one
     offset-aware timeline. Checks explicit quota pauses (facts.pauses), local Mac sleep spans
-    (times.log local slept and facts.asleep, deduplicated), and run-wide quiet gaps >= 45m merged
-    across <= 15m active islands to match run-map.html's QUIET."""
+    (times.log local slept and facts.asleep, deduplicated), and quiet gaps >= 45m merged across
+    <= 15m active islands to match run-map.html's QUIET. When facts.rounds defines multiple active
+    round windows, all spans and quiet gaps are restricted to within each round window (excluding
+    inter-round gaps and measuring any first-activity launch wait from that round's own start)."""
     candidates: list[tuple[int, int, str, str]] = []   # (minutes, priority, kind, detail)
     times_log_sleeps_dated: set[tuple[str, str]] = set()
     times_log_sleeps_hm: set[tuple[str, str]] = set()
     times_log_sleep_epochs: set[tuple[int, int]] = set()
     raw_log_sleeps: list[tuple[datetime, datetime, str]] = []
+    log_sleep_spans: list[tuple[int, int, str]] = []
     tz_marks: list[datetime] = []
+    event_days: set = set()
+    naive_sleep_days: set = set()
     has_times_log = False
     raw_log = safe_read_text(run_dir / "times.log", run_dir)
     if raw_log is not None:
@@ -1885,8 +1920,11 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
                     a = parse_iso_dt(m.group("start"))
                     if a is not None:
                         has_times_log = True
-                        if not m.group("computer") and a.tzinfo is not None:
-                            tz_marks.append(a)
+                        if not m.group("computer"):
+                            if a.tzinfo is not None:
+                                tz_marks.append(a)
+                            else:
+                                naive_sleep_days.add(a.date())
                     continue
                 a, b = parse_iso_dt(m.group("start")), parse_iso_dt(m.group("end"))
                 if a is not None and b is not None and (a.tzinfo is None) == (b.tzinfo is None):
@@ -1896,6 +1934,8 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
                         continue
                     if a.tzinfo is not None:
                         tz_marks.extend((a, b))
+                    else:
+                        naive_sleep_days.update((a.date(), b.date()))
                     if b > a:
                         raw_log_sleeps.append((a, b, (m.group("reason") or "").strip()))
                 continue
@@ -1904,8 +1944,10 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
                 ev_dt = parse_iso_dt(m_ev.group("at"))
                 if ev_dt is not None:
                     has_times_log = True
-                    if not m_ev.group("computer") and ev_dt.tzinfo is not None:
-                        tz_marks.append(ev_dt)
+                    if not m_ev.group("computer"):
+                        event_days.add(ev_dt.date())
+                        if ev_dt.tzinfo is not None:
+                            tz_marks.append(ev_dt)
 
     resolve_epoch = _wall_to_epoch_resolver(tz_marks)
 
@@ -1916,22 +1958,42 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
         times_log_sleeps_hm.add((a.strftime("%H:%M"), b.strftime("%H:%M")))
         if sb > sa:
             times_log_sleep_epochs.add((sa // 60, sb // 60))
-            mins = (sb - sa) // 60
-            if mins > 0:
-                candidates.append((mins, 1, "sleep", reason))
+            log_sleep_spans.append((sa, sb, reason))
 
+    round_spans: list[tuple[int, int]] = []
     run = facts.get("run") or {}
     turn_times = [v for item in [run, *facts["tasks"]] for turn in item.get("turns") or [] for v in turn]
     values = times_of(facts) + turn_times
     has_facts_timing = bool(values)
+
+    def add_span(sa: int, sb: int, priority: int, kind: str, detail: str) -> None:
+        if sb <= sa:
+            return
+        if not round_spans:
+            mins = (sb - sa) // 60
+            if mins > 0:
+                candidates.append((mins, priority, kind, detail))
+            return
+        for ws, we in round_spans:
+            ca, cb = max(sa, ws), min(sb, we)
+            if cb > ca:
+                mins = (cb - ca) // 60
+                if mins > 0:
+                    candidates.append((mins, priority, kind, detail))
+
     if has_facts_timing:
         clock = Clock(values)
-        # For undated HH:MM facts, use times.log's single local date if all marks share one day, else fixed UTC day.
+        # For undated HH:MM facts, anchor to times.log's single local date (preferring tz_marks,
+        # then commit/merged/report event dates, then naive sleep dates), else synthetic 2000-01-01 UTC.
         undated_day = None
         if not clock.dated:
             mark_days = {m.date() for m in tz_marks}
             if len(mark_days) == 1:
                 undated_day = next(iter(mark_days))
+            elif len(event_days) == 1:
+                undated_day = next(iter(event_days))
+            elif len(naive_sleep_days) == 1:
+                undated_day = next(iter(naive_sleep_days))
 
         def to_epoch(value: str | None) -> int | None:
             if not value:
@@ -1943,29 +2005,55 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
                 return resolve_epoch(datetime(undated_day.year, undated_day.month, undated_day.day, int(h), int(mn)))
             return int(datetime(2000, 1, 1, int(h), int(mn), tzinfo=timezone.utc).timestamp())
 
+        known = values + [t[k] for t in facts["tasks"] for k in ("launched", "ended") if t.get(k)]
+        open_end = to_epoch(run.get("end")) if run.get("end") else max((e for v in known if (e := to_epoch(v)) is not None), default=None)
+
+        raw_rounds: list[tuple[int, int | None]] = []
+        for rd in facts.get("rounds") or []:
+            rs = to_epoch(rd.get("start"))
+            if rs is not None:
+                raw_rounds.append((rs, to_epoch(rd.get("end"))))
+        raw_rounds.sort(key=lambda r: r[0])
+        merged_rounds: list[list[int]] = []
+        for idx, (rs, re_) in enumerate(raw_rounds):
+            if re_ is None:
+                next_rs = raw_rounds[idx + 1][0] if idx + 1 < len(raw_rounds) else None
+                end_cand = open_end if open_end is not None else rs
+                if next_rs is not None and next_rs >= rs:
+                    end_cand = min(end_cand, next_rs)
+                re_ = max(rs, end_cand)
+            elif re_ < rs:
+                re_ = rs
+            if merged_rounds and rs < merged_rounds[-1][1]:
+                merged_rounds[-1][1] = max(merged_rounds[-1][1], re_)
+            else:
+                merged_rounds.append([rs, re_])
+        round_spans = [(ws, we) for ws, we in merged_rounds] if len(merged_rounds) > 1 else []
+
+        # Only clip real-year times.log sleeps against round_spans when both share the same date epoch;
+        # if undated HH:MM facts have no unique day in times.log, let facts.asleep represent within-round sleeps.
+        can_clip_log_sleeps = not round_spans or clock.dated or undated_day is not None
+        if can_clip_log_sleeps:
+            for sa, sb, reason in log_sleep_spans:
+                add_span(sa, sb, 1, "sleep", reason)
+
         for p in facts.get("pauses") or []:
             sa, sb = to_epoch(p["start"]), to_epoch(p["end"])
             if sa is not None and sb is not None and sb > sa:
-                mins = (sb - sa) // 60
-                if mins > 0:
-                    candidates.append((mins, 2, "quota pause", str(p.get("reason") or "").strip()))
+                add_span(sa, sb, 2, "quota pause", str(p.get("reason") or "").strip())
 
-        known = values + [t[k] for t in facts["tasks"] for k in ("launched", "ended") if t.get(k)]
-        open_end = to_epoch(run.get("end")) if run.get("end") else max((e for v in known if (e := to_epoch(v)) is not None), default=None)
         for z in facts.get("asleep") or []:
             raw_s, raw_e = z.get("start"), z.get("end")
-            if raw_s and raw_e:
+            if can_clip_log_sleeps and raw_s and raw_e:
                 seen = times_log_sleeps_dated if clock.dated else times_log_sleeps_hm
                 if (raw_s, raw_e) in seen:
                     continue
             sa = to_epoch(raw_s)
             sb = to_epoch(raw_e) if raw_e else open_end
             if sa is not None and sb is not None and sb > sa:
-                if (sa // 60, sb // 60) in times_log_sleep_epochs:
+                if can_clip_log_sleeps and (sa // 60, sb // 60) in times_log_sleep_epochs:
                     continue
-                mins = (sb - sa) // 60
-                if mins > 0:
-                    candidates.append((mins, 1, "sleep", str(z.get("reason") or "").strip()))
+                add_span(sa, sb, 1, "sleep", str(z.get("reason") or "").strip())
 
         intervals: list[tuple[int, int]] = []
         for turn in run.get("turns") or []:
@@ -1983,28 +2071,18 @@ def longest_wait_metrics(facts: dict, run_dir: Path) -> tuple[int | None, str | 
                 a, b = to_epoch(t["launched"]), to_epoch(t["ended"])
                 if a is not None and b is not None:
                     intervals.append((a, max(a, b)))
-        intervals.sort()
-        merged: list[list[int]] = []
-        for a, b in intervals:
-            if merged and a <= merged[-1][1] + 60:
-                merged[-1][1] = max(merged[-1][1], b)
-            else:
-                merged.append([a, b])
-        raw_gaps: list[list[int]] = []
-        for i in range(len(merged) - 1):
-            gap_mins = (merged[i + 1][0] - merged[i][1]) // 60
-            if gap_mins >= QUIET_GAP_MIN:
-                raw_gaps.append([merged[i][1], merged[i + 1][0]])
-        merged_gaps: list[list[int]] = []
-        for ga, gb in raw_gaps:
-            if merged_gaps and (ga - merged_gaps[-1][1]) <= QUIET_ISLAND_MIN * 60:
-                merged_gaps[-1][1] = gb
-            else:
-                merged_gaps.append([ga, gb])
-        for ga, gb in merged_gaps:
-            gap_mins = (gb - ga) // 60
-            if gap_mins >= QUIET_GAP_MIN:
-                candidates.append((gap_mins, 0, "quiet gap", ""))
+        if not round_spans:
+            candidates.extend(_quiet_gap_candidates(intervals))
+        else:
+            for idx, (ws, we) in enumerate(round_spans):
+                r_intervals = [(max(a, ws), min(b, we)) for a, b in intervals if b >= ws and a <= we]
+                if r_intervals:
+                    if idx > 0:
+                        r_intervals.append((ws, ws))
+                    candidates.extend(_quiet_gap_candidates(r_intervals))
+    else:
+        for sa, sb, reason in log_sleep_spans:
+            add_span(sa, sb, 1, "sleep", reason)
 
     if not has_times_log and not has_facts_timing:
         return None, None, "", has_times_log

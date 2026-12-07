@@ -7645,6 +7645,142 @@ for mode, use_sib in (("sibling", True), ("fallback", False)):
     assert got["avg_rounds"] == round(exp_rounds / len(valid_records), 1), (mode, got, exp_rounds)
     assert got["extra_rounds"] == exp_extra, (mode, got, exp_extra)
     assert got["skipped_invalid"] == len(invalid_records), (mode, got)
+
+# 7. Multi-round longest_wait_metrics (L-H97B): exclude inter-round gaps/sleeps between rounds,
+#    measure cross-round dependent task launch wait from its own round's start, keep within-round waits.
+mr_dir = Path(root) / "multi-round"
+mr_dir.mkdir()
+# 14h 53m inter-round gap (R1 ends 03:14, R2 starts 18:07), plus an inter-round Mac sleep in times.log
+(mr_dir / "times.log").write_text(
+    "commit R1-T1 2026-12-06T00:30:00+02:00 1111111111 r1\n"
+    "slept 2026-12-06T03:30:00+02:00 2026-12-06T17:30:00+02:00 (Software Sleep)\n"
+    "commit R2-T1 2026-12-06T18:30:00+02:00 2222222222 r2\n"
+)
+mr_facts = {
+    "title": "Multi-round wait",
+    "orchestrator": "Claude Code (T3) · Opus 5.5 (High)",
+    "integration": {"branch": "main", "head": "2222222"},
+    "run": {"start": "2026-12-05 23:30", "end": "2026-12-06 19:30", "level": "high"},
+    "rounds": [
+        {"n": 1, "title": "Round 1", "start": "2026-12-05 23:30", "end": "2026-12-06 03:14"},
+        {"n": 2, "title": "Round 2", "start": "2026-12-06 18:07", "end": "2026-12-06 19:30"},
+    ],
+    "asleep": [{"start": "2026-12-06 03:30", "end": "2026-12-06 17:30", "reason": "Software Sleep"}],
+    "tasks": [
+        {"id": "R1-T1", "name": "First", "level": "high", "status": "merged", "first_wave": True,
+         "round": 1, "launched": "2026-12-05 23:35", "ended": "2026-12-06 03:14", "worked_minutes": 180},
+        {"id": "R2-T1", "name": "Second", "level": "high", "status": "merged", "needs": ["R1-T1"],
+         "round": 2, "launched": "2026-12-06 18:07", "ended": "2026-12-06 19:25", "worked_minutes": 70},
+    ],
+}
+(mr_dir / "facts.json").write_text(json.dumps(mr_facts))
+res = subprocess.run([run_charts_path, str(mr_dir / "facts.json"), str(mr_dir / "out")], capture_output=True, text=True)
+assert res.returncode == 0, res.stderr
+mr_summary = (mr_dir / "out" / "summary.txt").read_text()
+assert "longest wait 0m" in mr_summary and "14h" not in mr_summary, mr_summary
+
+# Cross-round dependent launched 53m after Round 2's own start -> 53m (not 15h 46m from R1-T1 end)
+mr_late = json.loads(json.dumps(mr_facts))
+mr_late["tasks"][1]["launched"] = "2026-12-06 19:00"
+mr_late["tasks"][1]["ended"] = "2026-12-06 19:25"
+mr_late["tasks"][1]["worked_minutes"] = 25
+assert rc["longest_wait_metrics"](mr_late, mr_dir)[:2] == (53, "quiet gap"), rc["longest_wait_metrics"](mr_late, mr_dir)
+
+# Within-round 50m quiet gap in Round 2 -> 50m (inter-round 14h 53m still excluded)
+mr_within = json.loads(json.dumps(mr_facts))
+mr_within["tasks"][1]["turns"] = [["2026-12-06 18:07", "2026-12-06 18:25"], ["2026-12-06 19:15", "2026-12-06 19:30"]]
+assert rc["longest_wait_metrics"](mr_within, mr_dir)[:2] == (50, "quiet gap"), rc["longest_wait_metrics"](mr_within, mr_dir)
+
+# Sleep spanning Round 1's end (02:50 -> 04:00) is clipped to Round 1's end (03:14) -> 24m, not 1h 10m
+mr_clip = json.loads(json.dumps(mr_facts))
+mr_clip["asleep"].append({"start": "2026-12-06 02:50", "end": "2026-12-06 04:00", "reason": "Lid"})
+assert rc["longest_wait_metrics"](mr_clip, mr_dir)[:2] == (24, "sleep"), rc["longest_wait_metrics"](mr_clip, mr_dir)
+
+# Without rounds, the exact same 14h 53m gap still reports as a quiet gap (single-round behavior preserved)
+mr_single = json.loads(json.dumps(mr_facts))
+del mr_single["rounds"]
+del mr_single["asleep"]
+assert rc["longest_wait_metrics"](mr_single, empty_dir)[:2] == (14 * 60 + 53, "quiet gap"), rc["longest_wait_metrics"](mr_single, empty_dir)
+
+# Touching back-to-back rounds (R1 ends 11:00, R2 starts 11:00) do NOT merge into a 120m gap
+mr_touch = {
+    "title": "Touching rounds",
+    "run": {"start": "2026-12-06 09:00", "end": "2026-12-06 13:00"},
+    "rounds": [
+        {"n": 1, "start": "2026-12-06 09:00", "end": "2026-12-06 11:00"},
+        {"n": 2, "start": "2026-12-06 11:00", "end": "2026-12-06 13:00"},
+    ],
+    "tasks": [
+        {"id": "A", "name": "A", "level": "high", "status": "merged", "round": 1,
+         "launched": "2026-12-06 09:00", "ended": "2026-12-06 10:00", "worked_minutes": 60},
+        {"id": "B", "name": "B", "level": "high", "status": "merged", "round": 2,
+         "launched": "2026-12-06 12:00", "ended": "2026-12-06 13:00", "worked_minutes": 60},
+    ],
+}
+assert rc["longest_wait_metrics"](mr_touch, empty_dir)[:2] == (60, "quiet gap"), rc["longest_wait_metrics"](mr_touch, empty_dir)
+
+# Single-round facts with "rounds": [R1] matches omitted-rounds (prep time != wait, and boundary-crossing
+# sleeps/pauses are NOT clipped when there is only one active round window)
+mr_one = {
+    "title": "One round no turns",
+    "run": {"start": "2026-12-05 23:30", "end": "2026-12-06 02:00"},
+    "rounds": [{"n": 1, "start": "2026-12-05 23:30", "end": "2026-12-06 02:00"}],
+    "tasks": [{"id": "A", "name": "A", "level": "high", "status": "merged", "round": 1,
+               "launched": "2026-12-06 00:20", "ended": "2026-12-06 01:50", "worked_minutes": 90}],
+}
+mr_one_no_rounds = dict(mr_one)
+del mr_one_no_rounds["rounds"]
+assert rc["longest_wait_metrics"](mr_one, empty_dir)[:2] == rc["longest_wait_metrics"](mr_one_no_rounds, empty_dir)[:2] == (0, None)
+
+mr_one_cross_dir = Path(root) / "mr-one-crossing"
+mr_one_cross_dir.mkdir()
+(mr_one_cross_dir / "times.log").write_text(
+    "slept 2026-12-06T09:40:00+02:00 2026-12-06T10:20:00+02:00 (Software Sleep)\n"
+)
+mr_one_cross = {
+    "title": "One round boundary-crossing sleep",
+    "run": {"start": "2026-12-06 09:00", "end": "2026-12-06 10:00"},
+    "rounds": [{"n": 1, "start": "2026-12-06 09:00", "end": "2026-12-06 10:00"}],
+    "tasks": [{"id": "A", "name": "A", "level": "high", "status": "merged", "round": 1,
+               "launched": "2026-12-06 09:05", "ended": "2026-12-06 09:55", "worked_minutes": 50}],
+}
+mr_one_cross_no_rounds = dict(mr_one_cross)
+del mr_one_cross_no_rounds["rounds"]
+assert rc["longest_wait_metrics"](mr_one_cross, mr_one_cross_dir)[:2] == (40, "sleep"), rc["longest_wait_metrics"](mr_one_cross, mr_one_cross_dir)
+assert rc["longest_wait_metrics"](mr_one_cross, mr_one_cross_dir)[:2] == rc["longest_wait_metrics"](mr_one_cross_no_rounds, mr_one_cross_dir)[:2]
+mr_one_pause = dict(mr_one_cross, pauses=[{"start": "2026-12-06 09:40", "end": "2026-12-06 10:25", "reason": "quota"}])
+mr_one_pause_no_rounds = dict(mr_one_pause)
+del mr_one_pause_no_rounds["rounds"]
+assert rc["longest_wait_metrics"](mr_one_pause, empty_dir)[:2] == (45, "quota pause"), rc["longest_wait_metrics"](mr_one_pause, empty_dir)
+assert rc["longest_wait_metrics"](mr_one_pause, empty_dir)[:2] == rc["longest_wait_metrics"](mr_one_pause_no_rounds, empty_dir)[:2]
+
+# Undated HH:MM multi-round with multi-day times.log or naive times.log keeps 45m within-round sleep
+mr_undated = {
+    "title": "Undated multi-round",
+    "run": {"start": "09:00", "end": "16:00"},
+    "rounds": [
+        {"n": 1, "start": "09:00", "end": "11:00"},
+        {"n": 2, "start": "14:00", "end": "16:00"},
+    ],
+    "asleep": [{"start": "09:30", "end": "10:15", "reason": "Software Sleep"}],
+    "tasks": [
+        {"id": "A", "name": "A", "level": "high", "status": "merged", "round": 1, "launched": "09:05", "ended": "10:55"},
+        {"id": "B", "name": "B", "level": "high", "status": "merged", "round": 2, "launched": "14:05", "ended": "15:55"},
+    ],
+}
+mr_u_multi = Path(root) / "mr-undated-multiday"
+mr_u_multi.mkdir()
+(mr_u_multi / "times.log").write_text(
+    "slept 2026-12-06T09:30:00+02:00 2026-12-06T10:15:00+02:00 (Software Sleep)\n"
+    "slept 2026-12-07T02:00:00+02:00 2026-12-07T04:00:00+02:00 (Overnight)\n"
+)
+assert rc["longest_wait_metrics"](mr_undated, mr_u_multi)[:2] == (45, "sleep"), rc["longest_wait_metrics"](mr_undated, mr_u_multi)
+mr_u_naive = Path(root) / "mr-undated-naive"
+mr_u_naive.mkdir()
+(mr_u_naive / "times.log").write_text(
+    "slept 2026-12-06T09:30:00 2026-12-06T10:15:00 (Software Sleep)\n"
+)
+assert rc["longest_wait_metrics"](mr_undated, mr_u_naive)[:2] == (45, "sleep"), rc["longest_wait_metrics"](mr_undated, mr_u_naive)
 EOF
 
 # Incomplete costs.json on clean dir: review share is n/a; ONLY inc-comp marks gates (partial)
