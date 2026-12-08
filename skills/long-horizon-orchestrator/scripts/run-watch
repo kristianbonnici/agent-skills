@@ -6,7 +6,9 @@ what to do with each line.
 Usage: run-watch <run directory> [--watch <file>|-] [--as <computer>]
        run-watch <run directory> --forget-session <task>   (a task moved to a new thread: forget its log, under the lock)
        run-watch <run directory> --ack-once <id[,id...]>   (acknowledge delivered local one-time lines, under the lock)
-       run-watch <run directory> --update-watch <JSON|->   (merge a JSON patch into watch.json atomically, under run-watch.lock; null deletes a key; new tasks require 'worktree' or 'thread')
+       run-watch <run directory> --update-watch <JSON|->   (merge a JSON patch into watch.json atomically, under run-watch.lock; null deletes a key; new tasks require 'worktree' or 'thread';
+                   each task it touches: "ready" needs a "ready_reason" from READY_REASONS, any other status drops it;
+                   a non-null "finishing" first adds the times.log lines not yet told and prints them)
 
 It reads <run directory>/watch.json (or --watch), which the orchestrator writes in Prepare and
 adds each task to at launch:
@@ -239,6 +241,11 @@ CODEX_SHELL = {"shell", "shell_command", "exec_command", "exec", "local_shell", 
                "unified_exec"}
 AGENT_CLIS = {"codex", "claude", "opencode", "gemini", "agy", "copilot", "cursor-agent", "ccs"}
 REPORT = "[long-horizon-orchestrator]"
+# Why a "ready" task isn't merged (references/ledger.md lists the same, in this order; the test holds them equal).
+# --update-watch keeps "ready_reason" on a "ready" task, one of these, and on no other; heartbeat reads them from here.
+MERGE_WINDOW_WAIT = "waiting for merge window"
+READY_REASONS = ("leave on branch", "narrow miss", "review didn't converge", "no reviewer available",
+                 "live UI check pending", "waiting on pending prerequisite", MERGE_WINDOW_WAIT, "checkout dirty")
 DIALOG = "SecurityAgent"
 # Only the system's own SecurityAgent is a real password dialog: a test's stand-in elsewhere is not.
 DIALOG_PATH = "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent"
@@ -1337,6 +1344,207 @@ def merge_watch_patch(base: dict, patch: dict) -> dict:
     return out
 
 
+def canonical_ready_reason(value) -> str | None:
+    """The READY_REASONS entry a ready_reason names (case, spacing and a typographic apostrophe aside), else None."""
+    if not isinstance(value, str):
+        return None
+    said = " ".join(value.replace("\u2019", "'").split()).casefold()
+    return next((r for r in READY_REASONS if r.casefold() == said), None)
+
+
+def settle_ready_reasons(patch: dict, updated: dict) -> str | None:
+    """L-RUAU: every task the patch touches, as merged: a "ready" one keeps a canonical "ready_reason" (written
+    canonically); any other loses a stale one. A refusal's message, or None. Tasks the patch leaves alone stay
+    as they are, so an older run's entries never block an unrelated update."""
+    touched = patch.get("tasks")
+    tasks = updated.get("tasks")
+    if not isinstance(touched, dict) or not isinstance(tasks, dict):
+        return None
+    allowed = ", ".join(f'"{r}"' for r in READY_REASONS)
+    for tid, tv in touched.items():
+        entry = tasks.get(tid)
+        if not isinstance(tv, dict) or not isinstance(entry, dict):
+            continue   # removed by the patch
+        if entry.get("status", "running") == "ready":
+            reason = canonical_ready_reason(entry.get("ready_reason"))
+            if reason is None:
+                given = entry.get("ready_reason")
+                return (f"run-watch: --update-watch refuses task '{tid}': status \"ready\" needs \"ready_reason\" "
+                        f"{'set' if given is None else 'to be one of the allowed values, not ' + json.dumps(given)}; "
+                        f"allowed: {allowed}")
+            entry["ready_reason"] = reason
+        elif tv.get("ready_reason") is not None:
+            return (f"run-watch: --update-watch refuses task '{tid}': \"ready_reason\" belongs only to status \"ready\", "
+                    f"and its status is {json.dumps(entry.get('status', 'running'))}; drop it from the patch (it is cleared "
+                    "for you when a task leaves \"ready\")")
+        else:
+            entry.pop("ready_reason", None)
+    return None
+
+
+def run_started(watch: dict, run_dir: str) -> float:
+    """When the run began: watch.json's "started", else usage/run-start, else the run directory's birth."""
+    started = parse_time(watch.get("started"))
+    if started is None:
+        try:
+            started = parse_time(open(os.path.join(run_dir, "usage", "run-start")).read().strip())
+        except OSError:
+            pass
+    if started is None:
+        st = os.stat(run_dir)
+        started = getattr(st, "st_birthtime", st.st_mtime)
+    return started
+
+
+def where_tasks_run(watch: dict, all_tasks: dict) -> tuple[str | None, dict]:
+    """This computer's name (casefolded) when a task or "machines" names a computer, else None; and the tasks
+    on another computer (T3's linked environments), whose worktree and logs are over there."""
+    if not (any(v.get("computer") for v in all_tasks.values()) or watch.get("machines")):
+        return None, {}
+    here = str(watch.get("computer") or this_computer()).casefold()
+    return here, {k: v for k, v in all_tasks.items() if v.get("computer") and str(v["computer"]).casefold() != here}
+
+
+def harness_kind(task: dict) -> str | None:
+    """Whose session log a task leaves: "claude", "codex", "antigravity" (a conversation DB), or None."""
+    harness = str(task.get("harness") or "").lower()
+    return ("claude" if "claude" in harness else
+            "codex" if "codex" in harness else
+            "antigravity" if ("antigravity" in harness
+                              or (not harness and str(task.get("session_log") or "").endswith(".db"))) else None)
+
+
+def locate_session_log(task: dict, kind: str | None, launched: float, procs: dict, cwd: dict,
+                       remembered: str | None) -> str | None:
+    """The task's session log (or conversation DB): its "session_log", else found as its harness keeps them
+    (with no processes given, from its "session", the remembered one, or the logs' own times)."""
+    if os.path.isfile(str(task.get("session_log") or "")):
+        return task["session_log"]
+    if kind == "claude":
+        return find_claude_log(task, launched, procs, cwd, remembered)
+    if kind == "codex":
+        return find_codex_log(task, launched, remembered)
+    if kind == "antigravity":
+        return find_antigravity_db(task, remembered)
+    return None
+
+
+def read_session(kind: str | None, log: str) -> tuple[dict, list, list, list]:
+    """A Claude Code or Codex log's open calls, report-backs, the logs read (a Claude log's subagents too) and
+    shell-call starts; nothing for a harness it has no parser for."""
+    if kind not in ("claude", "codex"):
+        return {}, [], [], []
+    calls, reports, starts = {}, [], []
+    logs = [log]
+    sub = os.path.join(os.path.splitext(log)[0], "subagents")
+    if kind == "claude" and os.path.isdir(sub) and "/subagents/" not in log:
+        logs += [os.path.join(sub, n) for n in os.listdir(sub) if n.endswith(".jsonl")]
+    for path in logs:
+        c, r, st = (claude_calls if kind == "claude" else codex_calls)(path)
+        calls.update(c)
+        reports += r
+        starts += st
+    return calls, reports, logs, starts
+
+
+def add_times(run_dir: str, watch: dict, tasks: dict, started: float, told: dict,
+              reports_by_task: dict) -> tuple[list[str], list[str], dict]:
+    """L-XLF5's one owner of the times: each local task's commits (its worktree's reflog), merges (the
+    integration branch's reflog: its own branch or a milestone of it) and report-backs not told before, added
+    to times.log and marked in `told` (changed in place). Returns the new lines, notes (times.log couldn't be
+    written: those lines stay untold, so the next pass adds them), and each task's latest git time."""
+    timed: list[tuple[str, str, str]] = []
+    merged_times: dict[str, float] = {}
+    branches = {k: v.get("branch") for k, v in (watch.get("tasks") or {}).items() if isinstance(v, dict)}
+
+    def other_branches(tid: str) -> set:
+        return {b for k, b in branches.items() if k != tid and b}
+
+    for tid, task in tasks.items():
+        seen = set(told.get(tid, []))
+        launched = parse_time(task.get("launched")) or started
+        out = []
+        if os.path.isdir(task["worktree"]):
+            log = run(["git", "-C", task["worktree"], "log", "-g", "--date=iso-strict", "--format=%H%x09%gd%x09%gs", "HEAD"])
+            for line in log.splitlines():
+                f = line.split("\t", 2)
+                if len(f) < 3:
+                    continue
+                t = parse_time(re.sub(r"^.*@\{(.*)\}$", r"\1", f[1]))
+                if not (t and t >= launched - 60):
+                    continue
+                if t > merged_times.get(tid, 0.0):
+                    merged_times[tid] = t
+                if f[2].startswith("commit") and "c" + f[0] not in seen:
+                    subject = f[2].split(":", 1)[1].strip() if ":" in f[2] else f[2]
+                    out.append((t, "c" + f[0], f"commit {tid} {iso(t)} {f[0][:10]} {short(subject, 70)}"))
+        repo, branch = watch.get("repo"), watch.get("integration_branch")
+        if repo and branch and task.get("branch") and os.path.isdir(repo):
+            log = run(["git", "-C", repo, "log", "-g", "--date=iso-strict", "--format=%H%x09%gd%x09%gs", "refs/heads/" + branch])
+            for line in log.splitlines():
+                f = line.split("\t", 2)
+                # its own branch or a milestone of it (<branch>-m2), never a sibling's such as <branch>-tests,
+                # nor another task's branch that only looks like a milestone
+                m = re.match(r"merge (\S+?)(?::|$)", f[2]) if len(f) >= 3 else None
+                merged = m.group(1) if m else ""
+                if not (merged == task["branch"] or (re.fullmatch(re.escape(task["branch"]) + r"-m\d+", merged)
+                                                     and merged not in other_branches(tid))):
+                    continue
+                t = parse_time(re.sub(r"^.*@\{(.*)\}$", r"\1", f[1]))
+                if t and t >= launched - 60:
+                    if t > merged_times.get(tid, 0.0):
+                        merged_times[tid] = t
+                    if "m" + f[0] not in seen:
+                        out.append((t, "m" + f[0], f"merged {tid} {iso(t)} {f[0][:10]} into {branch}"))
+        for cid, t, status in reports_by_task.get(tid, []):
+            if "r" + str(cid) not in seen:
+                out.append((t, "r" + str(cid), f"report {tid} {iso(t)} status={status}"))
+        for t, k, line in sorted(out):
+            timed.append((tid, k, line))
+            seen.add(k)
+        told[tid] = sorted(seen)
+    notes = []
+    if timed:   # kept too, so a wake that skims its output loses none (the ledger takes its times from here)
+        try:
+            with open(os.path.join(run_dir, TIMES_LOG), "a", encoding="utf-8") as fh:
+                fh.write("".join(line + "\n" for _, _, line in timed))
+        except OSError as e:
+            notes.append(f"note: couldn't add the times to {os.path.join(run_dir, TIMES_LOG)}: {e}; they are printed again next time")
+            for tid, k, _ in timed:   # not told, so the next wake prints and adds them again
+                told[tid] = [x for x in told[tid] if x != k]
+    return [line for _, _, line in timed], notes, merged_times
+
+
+def times_before_finishing(run_dir: str, watch: dict) -> tuple[list[str], list[str]]:
+    """L-XLF5: the times a run setting "finishing" would otherwise lose (a merge after the last wake), from
+    add_times alone: local tasks, sessions found without processes, no SSH and no machine checks. Called under
+    run-watch.lock; saves the state's "told" so a later pass doesn't add them twice. Raises on a state it
+    can't read or save; returns the new lines and add_times' notes."""
+    state_path = os.path.join(run_dir, "run-watch.state.json")
+    state = load_json(state_path)
+    if state is None and os.path.exists(state_path) or state is not None and not isinstance(state, dict):
+        raise OSError(f"{state_path} can't be read")
+    state = state or {}
+    all_tasks = {k: v for k, v in (watch.get("tasks") or {}).items() if isinstance(v, dict)} \
+        if isinstance(watch.get("tasks"), dict) else {}
+    _, elsewhere = where_tasks_run(watch, all_tasks)
+    tasks = {k: v for k, v in all_tasks.items() if v.get("worktree") and k not in elsewhere}
+    started = run_started(watch, run_dir)
+    sessions = state.get("sessions") if isinstance(state.get("sessions"), dict) else {}
+    reports_by_task = {}
+    for tid, task in tasks.items():
+        kind = harness_kind(task)
+        log = locate_session_log(task, kind, parse_time(task.get("launched")) or started, {}, {}, sessions.get(tid))
+        if log and os.access(log, os.R_OK):
+            reports_by_task[tid] = read_session(kind, log)[1]
+    told = state.get("told") if isinstance(state.get("told"), dict) else {}
+    lines, notes, _ = add_times(run_dir, watch, tasks, started, told, reports_by_task)
+    if lines:
+        state["told"] = told
+        save_state(state_path, state)
+    return lines, notes
+
+
 def on_computer(line: str, name: str) -> str:
     """Another computer's line, with " on <computer>" after its word, and after the task or process it
     names: "hang B on den-mac: …", "disk on den-mac: …"."""
@@ -1469,6 +1677,21 @@ def main(argv: list[str]) -> int:
                             print(f"run-watch: --update-watch refuses unknown task '{tid}' without 'worktree' or 'thread'", file=sys.stderr)
                             return 2
             updated = merge_watch_patch(cur or {}, patch)
+            refusal = settle_ready_reasons(patch, updated)
+            if refusal:
+                print(refusal, file=sys.stderr)
+                return 2
+            if patch.get("finishing"):   # the run's last times first (L-XLF5); never blocks the finish
+                try:
+                    new_lines, notes = times_before_finishing(run_abs, updated)
+                    for line in new_lines:
+                        print(line)
+                    for note in notes:
+                        print(f"run-watch: warning: {note}", file=sys.stderr)
+                except Exception as e:   # noqa: BLE001 — fail open: "finishing" is written whatever the scan met
+                    print(f"run-watch: warning: the times.log scan before \"finishing\" failed ({type(e).__name__}: {e}); "
+                          "\"finishing\" is written anyway: take the last merges' times from the integration branch's "
+                          "git reflog --date=iso", file=sys.stderr)
             try:
                 _atomic_write_text(wpath, json.dumps(updated, indent=2) + "\n")
             except OSError as e:
@@ -1533,26 +1756,15 @@ def main(argv: list[str]) -> int:
     # A task on another computer (T3's linked environments): its worktree and logs are over there, and a
     # folder of the same path here would be another one, so it is only named, as blind, unless that
     # computer is reached over SSH, where its own run-watch checks it.
-    elsewhere, remote = {}, {}
-    if any(v.get("computer") for v in all_tasks.values()) or watch.get("machines"):
-        here = str(watch.get("computer") or this_computer()).casefold()
-        elsewhere = {k: v for k, v in all_tasks.items() if v.get("computer") and str(v["computer"]).casefold() != here}
-        remote = ssh_machines(watch, here)
+    here, elsewhere = where_tasks_run(watch, all_tasks)
+    remote = ssh_machines(watch, here) if here is not None else {}
     remote_names = {str(n).casefold(): n for n in remote}
     remote_tasks = {n: {} for n in remote}
     for tid, task in elsewhere.items():
         if str(task["computer"]).casefold() in remote_names:
             remote_tasks[remote_names[str(task["computer"]).casefold()]][tid] = task
     tasks = {k: v for k, v in all_tasks.items() if v.get("worktree") and k not in elsewhere}
-    started = parse_time(watch.get("started"))
-    if started is None:
-        try:
-            started = parse_time(open(os.path.join(run_dir, "usage", "run-start")).read().strip())
-        except OSError:
-            pass
-    if started is None:
-        st = os.stat(run_dir)
-        started = getattr(st, "st_birthtime", st.st_mtime)
+    started = run_started(watch, run_dir)
 
     # Each other computer reached over SSH is checked by its own run-watch while this one checks here.
     jobs = {}
@@ -1622,20 +1834,8 @@ def main(argv: list[str]) -> int:
     task_watch_meta = {}
     for tid, task in tasks.items():
         launched = parse_time(task.get("launched")) or started
-        harness = str(task.get("harness") or "").lower()
-        kind = ("claude" if "claude" in harness else
-                "codex" if "codex" in harness else
-                "antigravity" if ("antigravity" in harness
-                                  or (not harness and str(task.get("session_log") or "").endswith(".db"))) else None)
-        log = task.get("session_log") if os.path.isfile(str(task.get("session_log") or "")) else None
-        if log:
-            pass
-        elif kind == "claude":
-            log = find_claude_log(task, launched, procs, cwd, sessions.get(tid))
-        elif kind == "codex":
-            log = find_codex_log(task, launched, sessions.get(tid))
-        elif kind == "antigravity":
-            log = find_antigravity_db(task, sessions.get(tid))
+        kind = harness_kind(task)
+        log = locate_session_log(task, kind, launched, procs, cwd, sessions.get(tid))
         running = task.get("status", "running") == "running"
         readable = bool(log) and kind is not None and os.access(log, os.R_OK)
         if log:
@@ -1654,17 +1854,8 @@ def main(argv: list[str]) -> int:
             lines.append(f"blind {tid} ({task.get('harness') or 'unknown harness'}): {why}; "
                          "it sees only the task's processes and files, so read its thread for stuck calls")
             blind_told.add(tid)
-        calls, reports, logs, starts = {}, [], [], []
-        if readable and kind in ("claude", "codex"):   # only a harness it knows, through its own parser
-            logs = [log]
-            sub = os.path.join(os.path.splitext(log)[0], "subagents")
-            if kind == "claude" and os.path.isdir(sub) and "/subagents/" not in log:
-                logs += [os.path.join(sub, n) for n in os.listdir(sub) if n.endswith(".jsonl")]
-            for path in logs:
-                c, r, st = (claude_calls if kind == "claude" else codex_calls)(path)
-                calls.update(c)
-                reports += r
-                starts += st
+        # only a harness it knows, through its own parser
+        calls, reports, logs, starts = read_session(kind, log) if readable else ({}, [], [], [])
         reports_by_task[tid] = reports
         if kind == "codex" and log:
             # T3 starts a `codex app-server` per thread; its commands are its descendants, whatever
@@ -2081,65 +2272,9 @@ def main(argv: list[str]) -> int:
 
     # Exact times for the ledger: commits, merges and report-backs not printed before.
     told = state.get("told", {})
-    timed: list[tuple[str, str, str]] = []
-    merged_times: dict[str, float] = {}
-    branches = {k: v.get("branch") for k, v in (watch.get("tasks") or {}).items() if isinstance(v, dict)}
-
-    def other_branches(tid: str) -> set:
-        return {b for k, b in branches.items() if k != tid and b}
-
-    for tid, task in tasks.items():
-        seen = set(told.get(tid, []))
-        launched = parse_time(task.get("launched")) or started
-        out = []
-        if os.path.isdir(task["worktree"]):
-            log = run(["git", "-C", task["worktree"], "log", "-g", "--date=iso-strict", "--format=%H%x09%gd%x09%gs", "HEAD"])
-            for line in log.splitlines():
-                f = line.split("\t", 2)
-                if len(f) < 3:
-                    continue
-                t = parse_time(re.sub(r"^.*@\{(.*)\}$", r"\1", f[1]))
-                if not (t and t >= launched - 60):
-                    continue
-                if t > merged_times.get(tid, 0.0):
-                    merged_times[tid] = t
-                if f[2].startswith("commit") and "c" + f[0] not in seen:
-                    subject = f[2].split(":", 1)[1].strip() if ":" in f[2] else f[2]
-                    out.append((t, "c" + f[0], f"commit {tid} {iso(t)} {f[0][:10]} {short(subject, 70)}"))
-        repo, branch = watch.get("repo"), watch.get("integration_branch")
-        if repo and branch and task.get("branch") and os.path.isdir(repo):
-            log = run(["git", "-C", repo, "log", "-g", "--date=iso-strict", "--format=%H%x09%gd%x09%gs", "refs/heads/" + branch])
-            for line in log.splitlines():
-                f = line.split("\t", 2)
-                # its own branch or a milestone of it (<branch>-m2), never a sibling's such as <branch>-tests,
-                # nor another task's branch that only looks like a milestone
-                m = re.match(r"merge (\S+?)(?::|$)", f[2]) if len(f) >= 3 else None
-                merged = m.group(1) if m else ""
-                if not (merged == task["branch"] or (re.fullmatch(re.escape(task["branch"]) + r"-m\d+", merged)
-                                                     and merged not in other_branches(tid))):
-                    continue
-                t = parse_time(re.sub(r"^.*@\{(.*)\}$", r"\1", f[1]))
-                if t and t >= launched - 60:
-                    if t > merged_times.get(tid, 0.0):
-                        merged_times[tid] = t
-                    if "m" + f[0] not in seen:
-                        out.append((t, "m" + f[0], f"merged {tid} {iso(t)} {f[0][:10]} into {branch}"))
-        for cid, t, status in reports_by_task.get(tid, []):
-            if "r" + str(cid) not in seen:
-                out.append((t, "r" + str(cid), f"report {tid} {iso(t)} status={status}"))
-        for t, k, line in sorted(out):
-            lines.append(line)
-            timed.append((tid, k, line))
-            seen.add(k)
-        told[tid] = sorted(seen)
-    if timed:   # kept too, so a wake that skims its output loses none (the ledger takes its times from here)
-        try:
-            with open(os.path.join(run_dir, TIMES_LOG), "a", encoding="utf-8") as fh:
-                fh.write("".join(line + "\n" for _, _, line in timed))
-        except OSError as e:
-            lines.append(f"note: couldn't add the times to {os.path.join(run_dir, TIMES_LOG)}: {e}; they are printed again next time")
-            for tid, k, _ in timed:   # not told, so the next wake prints and adds them again
-                told[tid] = [x for x in told[tid] if x != k]
+    timed_lines, times_notes, merged_times = add_times(run_dir, watch, tasks, started, told, reports_by_task)
+    lines.extend(timed_lines)
+    lines.extend(times_notes)
 
     # Uncleaned merged worktrees: remind once >= 30m after last turn/activity, then at most hourly until cleaned.
     try:

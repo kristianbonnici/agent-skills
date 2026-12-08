@@ -9,7 +9,8 @@ process another call started doesn't hide a hang, a call idle now that worked ea
 network connection gets a look rather than a kill, and calls started together get no kill. Also: quiet tasks, a blind harness (once), a task on another computer (blind once, read not at all), a hog that isn't the
 run's (once, and never the run's own busy process), the disk, swap, a password dialog, a stopped
 keep-awake and sampler, exact commit, merge and report-back times (once), a missing watch.json, a
-usage error, and that it writes nothing in the run folder but its state file. Independent scenarios
+usage error, that it writes nothing in the run folder but its state file, and --update-watch's ready_reason
+guard and its times scan before "finishing". Independent scenarios
 run in parallel in isolated temporary folders so the full suite finishes quickly with zero cross-talk."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -2047,6 +2048,179 @@ def sc_cleanup_reflog_and_update():
     assert "TYPO" not in json.load(open(upd_wpath))["tasks"]
 
 
+def load_run_watch():
+    """run-watch's own values, read as heartbeat reads them (compiled, never cached beside the script)."""
+    module = {"__name__": "lho_run_watch", "__file__": script}
+    with open(script, encoding="utf-8") as fh:
+        exec(compile(fh.read(), script, "exec"), module)
+    return module
+
+
+def update_watch(run_dir, env, patch):
+    return run_cmd([sys.executable, "-I", script, run_dir, "--update-watch", json.dumps(patch)], env=env, timeout=60)
+
+
+def sc_ready_reason():
+    """L-RUAU: --update-watch keeps a canonical ready_reason on each touched "ready" task and on no other;
+    untouched older entries never block an update; ledger.md's list is run-watch's READY_REASONS."""
+    rw = load_run_watch()
+    reasons = rw["READY_REASONS"]
+    ledger = open(os.path.join(here, "..", "skills", "long-horizon-orchestrator", "references", "ledger.md")).read()
+    m = re.search(r"a `ready` task notes why it isn't merged \(([^;]*);", ledger)
+    assert m, "ledger.md's list of ready reasons moved: keep it beside the ready status"
+    assert tuple(re.findall(r'"([^"]+)"', m.group(1))) == reasons, (m.group(1), reasons)
+    assert rw["MERGE_WINDOW_WAIT"] in reasons and len(set(reasons)) == 8, reasons
+    for said, canon in (("Waiting  For merge WINDOW ", "waiting for merge window"),
+                        ("review didn’t converge", "review didn't converge"),
+                        ("live ui check pending", "live UI check pending"),
+                        ("soon", None), ("", None), (None, None), (3, None), (["narrow miss"], None)):
+        assert rw["canonical_ready_reason"](said) == canon, (said, canon)
+
+    sub = os.path.join(work, "sc-ready-reason")
+    run_dir = os.path.join(sub, "run")
+    os.makedirs(run_dir)
+    env = base_env(sub)
+    wpath = os.path.join(run_dir, "watch.json")
+    with open(wpath, "w") as f:
+        json.dump({"tasks": {"LEG": {"worktree": "/wt/leg", "status": "ready"},   # an older run's entry, no reason
+                             "A": {"worktree": "/wt/a", "status": "running"}}}, f)
+
+    def task(tid):
+        return json.load(open(wpath))["tasks"].get(tid)
+
+    def refused(patch, *words):
+        before = open(wpath, "rb").read()
+        r = update_watch(run_dir, env, patch)
+        assert r.returncode == 2, (patch, r.returncode, r.stdout, r.stderr)
+        for w in words:
+            assert w in r.stderr, (patch, w, r.stderr)
+        assert open(wpath, "rb").read() == before, patch   # nothing written
+
+    def accepted(patch):
+        r = update_watch(run_dir, env, patch)
+        assert r.returncode == 0, (patch, r.stderr)
+        assert r.stdout == "" and r.stderr == "", (patch, r.stdout, r.stderr)
+
+    allowed = [f'"{x}"' for x in reasons]
+    refused({"tasks": {"A": {"status": "ready"}}}, "'A'", "needs \"ready_reason\" set", *allowed)
+    refused({"tasks": {"A": {"status": "ready", "ready_reason": "soon"}}}, "not \"soon\"", *allowed)
+    refused({"tasks": {"A": {"status": "ready", "ready_reason": 7}}}, "not 7")
+    refused({"tasks": {"A": {"status": "running", "ready_reason": "narrow miss"}}}, "only to status \"ready\"")
+    refused({"tasks": {"A": {"ready_reason": "narrow miss"}}}, "\"running\"")   # absent status is running
+    # an untouched older "ready" entry without a reason doesn't block another task's update; touching it does
+    accepted({"tasks": {"A": {"status": "ready", "ready_reason": " Waiting for  merge window"}}})
+    assert task("A") == {"worktree": "/wt/a", "status": "ready", "ready_reason": "waiting for merge window"}, task("A")
+    assert task("LEG") == {"worktree": "/wt/leg", "status": "ready"}, task("LEG")
+    accepted({"extra": 1})
+    refused({"tasks": {"LEG": {"notes": "x"}}}, "'LEG'", *allowed)
+    accepted({"tasks": {"LEG": {"ready_reason": "leave on branch"}}})
+    # leaving "ready" clears the reason, whatever it leaves for, and a changed reason is kept canonical
+    accepted({"tasks": {"A": {"status": "running"}}})
+    assert task("A") == {"worktree": "/wt/a", "status": "running"}, task("A")
+    accepted({"tasks": {"A": {"status": "ready", "ready_reason": "narrow miss"}}})
+    accepted({"tasks": {"A": {"ready_reason": "CHECKOUT DIRTY"}}})
+    assert task("A")["ready_reason"] == "checkout dirty", task("A")
+    accepted({"tasks": {"A": {"status": "merged", "ready_reason": None}}})
+    assert task("A") == {"worktree": "/wt/a", "status": "merged"}, task("A")
+    accepted({"tasks": {"LEG": {"status": "stopped"}}})
+    assert task("LEG") == {"worktree": "/wt/leg", "status": "stopped"}, task("LEG")
+    # a new task may start "ready"; one task's refusal refuses the whole patch; a removed task is fine
+    refused({"tasks": {"N": {"worktree": "/wt/n", "status": "running"}, "B": {"worktree": "/wt/b", "status": "ready"}}}, "'B'")
+    assert task("N") is None
+    accepted({"tasks": {"N": {"worktree": "/wt/n", "status": "ready", "ready_reason": "no reviewer available"}, "A": None}})
+    assert task("N")["ready_reason"] == "no reviewer available" and task("A") is None
+    # a stale reason on a task that isn't "ready" goes when the task is next touched
+    data = json.load(open(wpath))
+    data["tasks"]["S"] = {"worktree": "/wt/s", "status": "paused", "ready_reason": "narrow miss"}
+    json.dump(data, open(wpath, "w"))
+    accepted({"tasks": {"S": {"notes": "quota"}}})
+    assert task("S") == {"worktree": "/wt/s", "status": "paused", "notes": "quota"}, task("S")
+
+
+def sc_finishing_times():
+    """L-XLF5: setting a non-null "finishing" first adds the times the last wake missed (a late merge, a
+    report-back in a session log) to times.log, once, and prints them; clearing it scans nothing; a scan that
+    fails warns and "finishing" is still written."""
+    sub = os.path.join(work, "sc-finishing-times")
+    run_dir = os.path.join(sub, "run")
+    os.makedirs(run_dir)
+    repo = init_repo(os.path.join(sub, "repo"))
+    wt_a = os.path.join(sub, "wt-A")
+    git("worktree", "add", "-q", "-b", "task/a", wt_a, cwd=repo)
+    with open(os.path.join(wt_a, "f"), "w") as f:
+        f.write("2\n")
+    git("commit", "-q", "-am", "the change", cwd=wt_a)
+    wt_r = os.path.join(sub, "wt-R")
+    os.makedirs(wt_r)
+    t_launch = time.time() - 300
+    rlog = os.path.join(sub, "r.jsonl")
+    with open(rlog, "w") as f:
+        f.write(json.dumps(use("r1", "mcp__t3-code__t3_thread_send", t_launch + 60,
+                               message="[long-horizon-orchestrator] run=x task=R status=merged")) + "\n")
+    wpath = os.path.join(run_dir, "watch.json")
+    with open(wpath, "w") as f:
+        json.dump({"started": stamp(t_launch - 60), "repo": repo, "integration_branch": "main",
+                   "tasks": {"A": {"worktree": wt_a, "harness": "other", "branch": "task/a",
+                                   "launched": stamp(t_launch), "status": "running"},
+                             "R": {"worktree": wt_r, "harness": "claude-code", "launched": stamp(t_launch),
+                                   "status": "running"}}}, f)
+    env = base_env(sub)
+    first = run_watch(run_dir, env)
+    assert lines_for(first, "commit", "A") and not lines_for(first, "merged", "A"), first
+    assert not lines_for(first, "report", "R"), first   # its log isn't known yet
+    times = os.path.join(run_dir, "times.log")
+    assert open(times).read().count("commit A ") == 1
+
+    # after the last wake: A merges, R's log becomes known; the finish sets "finishing"
+    git("merge", "-q", "--ff-only", "task/a", cwd=repo)
+    r = update_watch(run_dir, env, {"finishing": stamp(time.time()),
+                                    "tasks": {"A": {"status": "merged"}, "R": {"session_log": rlog}}})
+    assert r.returncode == 0 and r.stderr == "", (r.returncode, r.stderr)
+    said = r.stdout.splitlines()
+    assert len(lines_for(said, "merged", "A")) == 1 and len(lines_for(said, "report", "R")) == 1, said
+    assert not lines_for(said, "commit", "A"), said   # told before: not again
+    kept = open(times).read()
+    assert kept.count("merged A ") == 1 and kept.count("report R ") == 1 and kept.count("commit A ") == 1, kept
+    assert json.load(open(wpath))["finishing"], "finishing not written"
+    # set again, and a normal pass after: nothing twice
+    r = update_watch(run_dir, env, {"finishing": stamp(time.time())})
+    assert r.returncode == 0 and r.stdout == "" and r.stderr == "", (r.stdout, r.stderr)
+    later = run_watch(run_dir, env)
+    assert not lines_for(later, "merged", "A") and not lines_for(later, "report", "R"), later
+    assert open(times).read() == kept
+
+    # clearing "finishing", or an ordinary update, scans nothing
+    git("commit", "-q", "--allow-empty", "-m", "late fix", cwd=wt_a)
+    for patch in ({"finishing": None}, {"tasks": {"A": {"notes": "x"}}}):
+        r = update_watch(run_dir, env, patch)
+        assert r.returncode == 0 and r.stdout == "" and r.stderr == "", (patch, r.stdout, r.stderr)
+        assert open(times).read() == kept, patch
+    assert "finishing" not in json.load(open(wpath))
+
+    # fail open: an unreadable state file, or a times.log it can't write, warns and still writes "finishing"
+    state_path = os.path.join(run_dir, "run-watch.state.json")
+    good_state = open(state_path).read()
+    with open(state_path, "w") as f:
+        f.write("{")
+    r = update_watch(run_dir, env, {"finishing": "2026-12-08T10:00:00Z"})
+    assert r.returncode == 0 and "warning: the times.log scan before \"finishing\" failed" in r.stderr, (r.returncode, r.stderr)
+    assert json.load(open(wpath))["finishing"] == "2026-12-08T10:00:00Z"
+    assert open(times).read() == kept
+    with open(state_path, "w") as f:
+        f.write(good_state)
+    os.rename(times, times + ".kept")
+    os.makedirs(times)
+    r = update_watch(run_dir, env, {"finishing": "2026-12-08T10:05:00Z"})
+    assert r.returncode == 0 and "warning: note: couldn't add the times" in r.stderr, (r.returncode, r.stderr)
+    assert json.load(open(wpath))["finishing"] == "2026-12-08T10:05:00Z"
+    os.rmdir(times)
+    os.rename(times + ".kept", times)
+    r = update_watch(run_dir, env, {"finishing": "2026-12-08T10:10:00Z"})   # not told, so added now
+    assert r.returncode == 0 and r.stderr == "", r.stderr
+    assert [l for l in r.stdout.splitlines() if l.startswith("commit A ") and "late fix" in l], r.stdout
+    assert open(times).read().count("late fix") == 1
+
+
 def _descendant_tree(seed_pids, seed_pgids=()):
     """Collect owned descendant PIDs and PGIDs reachable from seed_pids / seed_pgids via ps."""
     my_pid, my_pgid = os.getpid(), os.getpgrp()
@@ -2373,6 +2547,8 @@ def main():
         sc_cleanup_reflog_and_update,
         sc_disk_resize,
         sc_times_retry,
+        sc_ready_reason,
+        sc_finishing_times,
         sc_antigravity_ro,
         sc_watcher_and_finishing,
         sc_no_watch_and_often,
