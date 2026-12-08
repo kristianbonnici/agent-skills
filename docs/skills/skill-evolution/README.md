@@ -36,7 +36,9 @@ flowchart TD
   `report/costs.json`, `report/summary.txt`, `times.log`, `usage/providers.jsonl`, gate-artifact
   `review*/` folders locally and under `computers/`, and merged tasks' leftover `scratch/` folders),
   reuses `review-gate`'s `review-records` for version-aware non-blocker cap diagnostics, and flags
-  merged tasks missing a `merged` line in `times.log`, before human or agent judgment so concrete
+  merged tasks missing a `merged` line in `times.log` (or the one `watch.json` setting behind all of
+  them) and merged tasks with no review record (crediting a fix-up task's gate saved under the
+  replaced task it continues), before human or agent judgment so concrete
   efficiency and report-sanity regressions never go unnoticed.
 - **An applied change** lands here like any other: the skill's version raised, its changelog entry
   with the evidence in aggregate, and longer evidence in `docs/skills/<skill>/evidence.md`.

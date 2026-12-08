@@ -315,6 +315,29 @@ def safe_read_rel_status(rel_parts: tuple[str, ...], root_fd: int,
     return (text, "ok") if text is not None else (None, "unreadable")
 
 
+def stat_rel_mtime(rel_parts: tuple[str, ...], root_fd: int) -> float | None:
+    """Modification time of a file relative to root_fd, never following a symlink; None if unknown."""
+    if not rel_parts or any(p in ("", ".", "..") or "\x00" in p or "/" in p for p in rel_parts):
+        return None
+    dfd = root_fd
+    opened: list[int] = []
+    try:
+        for part in rel_parts[:-1]:
+            next_fd = os.open(part, DIR_NOFOLLOW_FLAGS, dir_fd=dfd)
+            opened.append(next_fd)
+            dfd = next_fd
+        st = os.stat(rel_parts[-1], dir_fd=dfd, follow_symlinks=False)
+    except (OSError, ValueError):
+        return None
+    finally:
+        for handle in opened:
+            try:
+                os.close(handle)
+            except OSError:
+                pass
+    return st.st_mtime if stat.S_ISREG(st.st_mode) else None
+
+
 def read_json_rel(rel_parts: tuple[str, ...], root_fd: int) -> tuple[object | None, str, str]:
     """Return (parsed_data, status, detail). status in {'ok', 'missing', 'unreadable', 'malformed'}."""
     raw, status = safe_read_rel_status(rel_parts, root_fd)
@@ -2620,6 +2643,123 @@ def collect_merged_tasks(watch: dict | None, facts: dict | None) -> tuple[set[st
     return merged_tasks, watch_tasks
 
 
+def facts_integration_branch(facts: dict | None) -> str | None:
+    """The integration branch facts.json names: "integration": {"branch"} (run-charts' schema) first,
+    then the older run.integration_branch / run.branch of runs written before it."""
+    if not isinstance(facts, dict):
+        return None
+    integ = facts.get("integration")
+    if isinstance(integ, dict) and non_empty_text(integ.get("branch")):
+        return integ["branch"].strip()
+    run_obj = facts.get("run") if isinstance(facts.get("run"), dict) else {}
+    for key in ("integration_branch", "branch"):
+        if non_empty_text(run_obj.get(key)):
+            return run_obj[key].strip()
+    return None
+
+
+def watch_lacks_integration_branch(watch: dict | None) -> bool:
+    """Whether watch.json names a repository but no integration_branch, so run-watch reads no merges."""
+    return (
+        isinstance(watch, dict)
+        and non_empty_text(watch.get("repo"))
+        and not non_empty_text(watch.get("integration_branch"))
+    )
+
+
+def credit_successor_reviews(
+    unreviewed: set[str],
+    rework_reviews: dict[str, list[tuple[float | None, object]]],
+    watch: dict | None,
+    facts: dict | None,
+    to_epoch,
+) -> dict[str, str]:
+    """Credit a merged task with no review record of its own when an earlier attempt it continues
+    holds a valid post-gate rework review (review-fixup*, review-split*) written after it launched.
+    A successor's predecessors are the tasks it names in "replaces" (followed back MAX_PREV_CHAIN
+    steps) and the tasks marked "replaced" on its own branch that launched no later than it; an
+    attempt's initial review/ folder never counts, since it reviewed the attempt that was replaced.
+    Returns {task: predecessor whose rework review credits it}."""
+    info: dict[str, dict] = {}
+
+    def slot(tid: str) -> dict:
+        return info.setdefault(tid, {"status": None, "branch": None, "replaces": set(), "launched": None})
+
+    watch_tasks = watch.get("tasks") if isinstance(watch, dict) and isinstance(watch.get("tasks"), dict) else {}
+    facts_seen: set[str] = set()
+    if isinstance(facts, dict) and isinstance(facts.get("tasks"), list):
+        for t in facts["tasks"]:
+            if not isinstance(t, dict) or not non_empty_text(t.get("id")):
+                continue
+            tid = t["id"].strip()
+            facts_seen.add(tid)
+            row = slot(tid)
+            row["status"] = t.get("status", "merged")
+            if non_empty_text(t.get("branch")):
+                row["branch"] = t["branch"].strip()
+            if non_empty_text(t.get("replaces")):
+                row["replaces"].add(t["replaces"].strip())
+            row["launched"] = to_epoch(t.get("launched"))
+    for raw_tid, winfo in watch_tasks.items():
+        if not non_empty_text(raw_tid) or not isinstance(winfo, dict):
+            continue
+        row = slot(raw_tid.strip())
+        if raw_tid.strip() not in facts_seen:
+            row["status"] = winfo.get("status")
+        if non_empty_text(winfo.get("branch")):
+            row["branch"] = winfo["branch"].strip()   # watch.json records the branch each task worked on
+        if non_empty_text(winfo.get("replaces")):
+            row["replaces"].add(winfo["replaces"].strip())
+        if row["launched"] is None:
+            row["launched"] = to_epoch(winfo.get("launched"))
+
+    def review_after(launch_ep: int | None, mtime: float | None, rec: object) -> bool:
+        if launch_ep is None:
+            return True
+        if mtime is not None:
+            return mtime >= launch_ep - 60
+        day = rec.get("date") if isinstance(rec, dict) else None
+        if isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day.strip()):
+            try:
+                rec_day = datetime.strptime(day.strip(), "%Y-%m-%d").date()
+            except ValueError:
+                return True
+            # record dates are local days: allow one day either side of the launch's UTC day
+            return rec_day >= datetime.fromtimestamp(launch_ep, timezone.utc).date() - timedelta(days=1)
+        return True
+
+    credited: dict[str, str] = {}
+    for tid in sorted(unreviewed):
+        row = info.get(tid)
+        if row is None:
+            continue
+        preds: list[str] = []
+        frontier = sorted(row["replaces"])
+        for _ in range(MAX_PREV_CHAIN):
+            nxt: list[str] = []
+            for p in frontier:
+                if p != tid and p not in preds:
+                    preds.append(p)
+                    nxt.extend(sorted(info.get(p, {}).get("replaces", ())))
+            if not nxt:
+                break
+            frontier = nxt
+        if row["branch"] is not None:
+            for p, prow in sorted(info.items()):
+                if (
+                    p != tid and p not in preds
+                    and prow["status"] == "replaced" and prow["branch"] == row["branch"]
+                    and not (row["launched"] is not None and prow["launched"] is not None
+                             and prow["launched"] > row["launched"])
+                ):
+                    preds.append(p)
+        for p in preds:
+            if any(review_after(row["launched"], mtime, rec) for mtime, rec in rework_reviews.get(p, [])):
+                credited[tid] = p
+                break
+    return credited
+
+
 def _has_collected_remote_computers(root_fd: int) -> bool:
     """Whether <run directory>/computers/ holds at least one non-hidden subdirectory."""
     try:
@@ -2657,11 +2797,9 @@ def _times_log_merge_run_skip_reason(root_fd: int, watch: dict | None, facts: di
                     return "multi-computer run (task computer in watch.json)"
 
     if isinstance(facts, dict):
-        run_obj = facts.get("run") if isinstance(facts.get("run"), dict) else {}
-        for key in ("branch", "integration_branch"):
-            val = run_obj.get(key)
-            if non_empty_text(val) and val.strip().startswith("lho/"):
-                return f"run-branch integration ({val.strip()})"
+        fbranch = facts_integration_branch(facts)
+        if fbranch is not None and fbranch.startswith("lho/"):
+            return f"run-branch integration ({fbranch})"
         usage_obj = facts.get("usage") if isinstance(facts.get("usage"), dict) else {}
         if isinstance(usage_obj.get("computers"), list) and len(usage_obj["computers"]) > 1:
             return "multi-computer run (facts.json usage.computers)"
@@ -2707,7 +2845,9 @@ def audit_times_log_merges(
 ) -> None:
     """Flag merged tasks that have no 'merged <task ID>' line in times.log (L-XLF5 backstop).
     Skips multi-computer / run-branch runs (where run-watch emits no 'merged' lines by design)
-    and tasks that worked in another repository ('elsewhere')."""
+    and tasks that worked in another repository ('elsewhere'). When watch.json names a repo but no
+    integration_branch, run-watch read no merges at all: that is reported once, as the cause, in
+    place of one warning per task."""
     if not has_times_log:
         return
     skip_reason = _times_log_merge_run_skip_reason(root_fd, watch, facts)
@@ -2728,6 +2868,7 @@ def audit_times_log_merges(
     lookup_task_round = round_ctx["lookup_task_round"]
     round_for_launch = round_ctx["round_for_launch"]
 
+    missing: list[tuple[str, int | None]] = []
     for tid in sorted(merged_tasks):
         if tid in merged_in_log:
             continue
@@ -2736,6 +2877,34 @@ def audit_times_log_merges(
         task_round = lookup_task_round(tid)
         if task_round is None and tid in watch_tasks and isinstance(watch_tasks[tid], dict):
             task_round = round_for_launch(to_epoch(watch_tasks[tid].get("launched")))
+        missing.append((tid, task_round))
+
+    if missing and watch_lacks_integration_branch(watch):
+        # One cause, one anomaly: without integration_branch run-watch reads no merges at all, so the
+        # per-task "late merge or watcher missed it" warnings would all be symptoms of it.
+        assert isinstance(watch, dict)
+        details: dict = {
+            "reason": "watch_missing_integration_branch",
+            "source": "watch.json",
+            "tasks": [tid for tid, _ in missing],
+        }
+        if all(r is not None for _, r in missing):   # --round keeps it in the rounds its tasks ran in
+            details["task_rounds"] = sorted({r for _, r in missing if r is not None})
+        message = "watch.json sets repo without integration_branch: run-watch read no merges"
+        if non_empty_text(watch.get("branch")):
+            message += ' (top-level "branch" is set; run-watch reads "integration_branch")'
+        anomalies.append({
+            "category": "report-sanity",
+            "severity": "high",
+            "round": None,
+            "subject": "watch.json",
+            "source": "watch.json",
+            "message": message,
+            "details": details,
+        })
+        return
+
+    for tid, task_round in missing:
         anomalies.append({
             "category": "report-sanity",
             "severity": "warning",
@@ -2999,6 +3168,7 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
     review_records = load_review_records()
     valid_gate_rounds: list[int | None] = []
     reviewed_tasks: set[str] = set()
+    rework_reviews: dict[str, list[tuple[float | None, object]]] = {}
     rework_by_task: dict[tuple[str | None, str, str], list[str]] = {}
 
     for entry in review_entries:
@@ -3057,6 +3227,10 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
 
         valid_gate_rounds.append(entry_round)
         reviewed_tasks.add(entry["task"])
+        if REWORK_FOLDER.match(entry["gate_folder"]):
+            rework_reviews.setdefault(entry["task"], []).append(
+                (stat_rel_mtime(entry["json_rel_parts"], root_fd), rec)
+            )
         analyze_gate(
             entry, rec, anomalies, raw_coverage_gaps, run_round=entry_round, review_records=review_records
         )  # type: ignore[arg-type]
@@ -3115,8 +3289,11 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
 
     # Flag merged tasks (using the shared classifier) that have no review.json anywhere (local or remote).
     merged_for_reviews, watch_for_reviews = collect_merged_tasks(watch, facts)
+    successor_credit = credit_successor_reviews(
+        merged_for_reviews - reviewed_tasks, rework_reviews, watch, facts, to_epoch,
+    )
     for tid in sorted(merged_for_reviews):
-        if tid in reviewed_tasks:
+        if tid in reviewed_tasks or tid in successor_credit:
             continue
         src = "facts.json" if tid in round_ctx["facts_task_ids"] else "watch.json"
         msg = f"merged task {tid} has no valid review.json (local or under computers/)"

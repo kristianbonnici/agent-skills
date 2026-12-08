@@ -2169,5 +2169,131 @@ for a in uni_data["anomalies"]:
 assert uni_by_reason.get("leftover_merged_scratch") == {"OmittedMerged"}, uni_by_reason
 assert uni_by_reason.get("missing_times_log_merge") == {"OmittedMerged"}, uni_by_reason
 assert uni_by_reason.get("missing_task_review_json") == {"OmittedMerged"}, uni_by_reason
+
+# Successor rework reviews: a fix-up task relaunched on a replaced task's branch writes its gate
+# under the replaced task's review-fixup*/review-split* folder. It is credited through the same
+# branch or a "replaces" chain, but never by the replaced attempt's own initial review/ (which
+# reviewed the replaced attempt), by a rework review written before it launched, or by another branch.
+def successor_run(name, *, rework=True, rework_mtime=None, watch_extra=None, facts_extra=None,
+                  pred_branch="lho/p1-feature", succ_branch="lho/p1-feature", rework_folder="review-fixup"):
+    run = work / name
+    write_json(run / "facts.json", {
+        "run": {"start": "2026-12-08 01:00", "end": "2026-12-08 04:00"},
+        "tasks": [
+            {"id": "P1", "name": "First attempt", "status": "replaced", "launched": "2026-12-08 01:02", "ended": "2026-12-08 02:00",
+             **(facts_extra or {}).get("P1", {})},
+            {"id": "P1-fixup", "name": "Fix-up", "status": "merged", "launched": "2026-12-08 02:20", "ended": "2026-12-08 03:30",
+             **(facts_extra or {}).get("P1-fixup", {})},
+            {"id": "P2", "name": "Own review", "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:50"},
+        ],
+    })
+    wtasks = {
+        "P1": {"status": "replaced", "launched": "2026-12-07T23:02:00Z"},
+        "P1-fixup": {"status": "merged", "launched": "2026-12-08T00:20:00Z"},
+        "P2": {"status": "merged", "branch": "lho/p2-other", "launched": "2026-12-07T23:02:00Z"},
+    }
+    if pred_branch:
+        wtasks["P1"]["branch"] = pred_branch
+    if succ_branch:
+        wtasks["P1-fixup"]["branch"] = succ_branch
+    for tid, extra in (watch_extra or {}).items():
+        wtasks[tid].update(extra)
+    write_json(run / "watch.json", {"started": "2026-12-08T01:00:00+02:00", "tasks": wtasks})
+    write_json(run / "P1" / "review" / "review.json", base_review(result="stopped"))
+    write_json(run / "P2" / "review" / "review.json", base_review())
+    if rework:
+        target = run / "P1" / rework_folder / "review.json"
+        write_json(target, base_review(result="passed"))
+        if rework_mtime is not None:
+            os.utime(target, (rework_mtime, rework_mtime))
+    return run
+
+def missing_reviews(run):
+    res = run_audit(run, "--json")
+    assert res.returncode == 0, res.stderr
+    return sorted(a["details"]["task"] for a in json.loads(res.stdout)["anomalies"]
+                  if a["details"].get("reason") == "missing_task_review_json")
+
+assert missing_reviews(successor_run("successor-same-branch")) == [], "same-branch fix-up review not credited"
+assert missing_reviews(successor_run("successor-split", rework_folder="review-split-2")) == []
+assert missing_reviews(successor_run("successor-initial-only", rework=False)) == ["P1-fixup"]
+# A rework review written before the successor launched (P1's own fix-up) credits nothing.
+old_mtime = 1796083200  # 2026-12-01T00:00:00Z
+assert missing_reviews(successor_run("successor-stale-rework", rework_mtime=old_mtime)) == ["P1-fixup"]
+# A replaced task on another branch is not a predecessor.
+assert missing_reviews(successor_run("successor-other-branch", pred_branch="lho/p9-elsewhere")) == ["P1-fixup"]
+# A successor launched before the replaced task is not its successor.
+assert missing_reviews(successor_run("successor-launched-first", watch_extra={"P1": {"launched": "2026-12-08T00:30:00Z"}},
+                                     facts_extra={"P1": {"launched": "2026-12-08 02:30"}})) == ["P1-fixup"]
+# No branches recorded: "replaces" alone links the chain (facts.json or watch.json), also through an earlier attempt.
+assert missing_reviews(successor_run("successor-replaces-facts", pred_branch=None, succ_branch=None,
+                                     facts_extra={"P1-fixup": {"replaces": "P1"}})) == []
+assert missing_reviews(successor_run("successor-replaces-watch", pred_branch=None, succ_branch=None,
+                                     watch_extra={"P1-fixup": {"replaces": "P1"}})) == []
+assert missing_reviews(successor_run("successor-no-link", pred_branch=None, succ_branch=None)) == ["P1-fixup"]
+chain = successor_run("successor-replaces-chain", rework=False, pred_branch=None, succ_branch=None,
+                      facts_extra={"P1-fixup": {"replaces": "P1-retry"}})
+facts_chain = json.loads((chain / "facts.json").read_text())
+facts_chain["tasks"].append({"id": "P1-retry", "name": "Retry", "status": "replaced", "replaces": "P1",
+                             "launched": "2026-12-08 02:05", "ended": "2026-12-08 02:15"})
+write_json(chain / "facts.json", facts_chain)
+write_json(chain / "P1" / "review-fixup" / "review.json", base_review(result="passed"))
+assert missing_reviews(chain) == [], "replaces chain through an earlier attempt not followed"
+
+# watch.json with repo but no integration_branch (here a mistaken top-level "branch"): run-watch read
+# no merges, so audit-run names that cause once instead of one "late merge" warning per task.
+nobranch_run = work / "watch-missing-integration-branch-run"
+write_json(nobranch_run / "facts.json", {
+    "run": {"start": "2026-12-08 01:00", "end": "2026-12-08 02:00"},
+    "tasks": [{"id": f"M{i}", "name": f"Merged {i}", "status": "merged", "launched": "2026-12-08 01:02",
+               "ended": "2026-12-08 01:50"} for i in (1, 2, 3)],
+})
+write_json(nobranch_run / "watch.json", {
+    "started": "2026-12-08T01:00:00+02:00", "repo": "/fake/main-repo", "branch": "main",
+    "tasks": {f"M{i}": {"status": "merged", "branch": f"lho/m{i}"} for i in (1, 2, 3)},
+})
+for i in (1, 2, 3):
+    write_json(nobranch_run / f"M{i}" / "review" / "review.json", base_review())
+write_text(nobranch_run / "times.log", "report M1 2026-12-08T01:50:00+02:00 status=merged\n")
+nb = json.loads(run_audit(nobranch_run, "--json").stdout)["anomalies"]
+nb_root = [a for a in nb if a["details"].get("reason") == "watch_missing_integration_branch"]
+assert len(nb_root) == 1 and nb_root[0]["severity"] == "high" and nb_root[0]["category"] == "report-sanity", nb
+assert nb_root[0]["message"].startswith("watch.json sets repo without integration_branch: run-watch read no merges"), nb_root
+assert '"branch"' in nb_root[0]["message"] and nb_root[0]["details"]["tasks"] == ["M1", "M2", "M3"], nb_root
+assert not any(a["details"].get("reason") == "missing_times_log_merge" for a in nb), nb
+# With integration_branch set, the per-task warnings come back and the root-cause anomaly does not.
+watch_fixed = json.loads((nobranch_run / "watch.json").read_text())
+watch_fixed["integration_branch"] = watch_fixed.pop("branch")
+write_json(nobranch_run / "watch.json", watch_fixed)
+nb_fixed = json.loads(run_audit(nobranch_run, "--json").stdout)["anomalies"]
+assert sorted(a["details"]["task"] for a in nb_fixed if a["details"].get("reason") == "missing_times_log_merge") == ["M1", "M2", "M3"]
+assert not any(a["details"].get("reason") == "watch_missing_integration_branch" for a in nb_fixed), nb_fixed
+
+# facts.json names the integration branch as "integration": {"branch"} (run-charts' schema); older
+# runs' run.branch still reads. A run branch (lho/...) skips the merge-line check either way.
+integ_run = work / "facts-integration-branch-run"
+def integ_facts(**top):
+    write_json(integ_run / "facts.json", {
+        "run": {"start": "2026-12-08 01:00", "end": "2026-12-08 01:25", **top.pop("run", {})},
+        "tasks": [{"id": "A", "name": "Alpha", "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:20"}],
+        **top,
+    })
+write_json(integ_run / "watch.json", {"started": "2026-12-08T01:00:00+02:00", "tasks": {"A": {"status": "merged"}}})
+write_json(integ_run / "A" / "review" / "review.json", base_review())
+write_text(integ_run / "times.log", "merged A 2026-12-08T01:20:00+02:00 aaa1111111 into main\n")
+integ_facts(integration={"branch": "main", "head": "abc1234"})
+integ_data = json.loads(run_audit(integ_run, "--json").stdout)
+assert integ_data["anomalies"] == [] and not any("times.log" in g for g in integ_data["coverage_gaps"]), integ_data
+write_text(integ_run / "times.log", "report A 2026-12-08T01:20:00+02:00 status=merged\n")
+for top in ({"integration": {"branch": "lho/sample-run"}}, {"run": {"branch": "lho/sample-run"}},
+            {"run": {"integration_branch": "lho/sample-run"}}):
+    integ_facts(**top)
+    got = json.loads(run_audit(integ_run, "--json").stdout)
+    assert got["anomalies"] == [], (top, got["anomalies"])
+    assert any("run-branch integration (lho/sample-run)" in g for g in got["coverage_gaps"]), (top, got["coverage_gaps"])
+# "integration" wins over an older run.branch.
+integ_facts(integration={"branch": "main"}, run={"branch": "lho/sample-run"})
+got = json.loads(run_audit(integ_run, "--json").stdout)
+assert [a["details"]["reason"] for a in got["anomalies"]] == ["missing_times_log_merge"], got["anomalies"]
 EOF
 echo "skill-evolution: ok"
