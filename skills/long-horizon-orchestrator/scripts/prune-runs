@@ -91,7 +91,11 @@ path> with owner-only dirs (0700) and file mode bounded by source_mode & 0700 (n
 clobber, no empty evidence/ dirs created before the source opens). Cited files >= 20 MB, cited
 subdirectories, symlink escapes, conflicting or broader-permission destinations, and scan errors
 fail closed (exit 1, scratch/ untouched) unless --force is passed. scratch/ is pinned by
-(st_dev, st_ino) across check, copy, and removal.
+(st_dev, st_ino) across check, copy, and removal. Every refusal line gives the size scratch/ keeps on
+disk ("<task>: scratch left alone (4.4 GB): ..."), and each cited item left in it its own size (a
+directory's counted without following a link); when only cited directories or files >= 20 MB keep it,
+the line says that --force removes scratch/ but keeps evidence/ (with the cited files preserved there),
+KEEP and the .git guards.
 It doesn't know whether the task merged: the orchestrator
 calls it only for a merged task whose processes have stopped. Use it only once the task and everything it started have stopped.
 
@@ -300,20 +304,28 @@ def disk_size(st):
 
 
 def tree_size(path):
-    """Size on disk of a file or folder, links counted as links and never followed."""
+    """Size on disk of a file or folder, links counted as links and never followed. Walks with a stack,
+    not recursion, so a folder too deep for a hard guard is still measured for its refusal line."""
     try:
         st = os.lstat(path)
     except OSError:
         return 0
-    if not stat.S_ISDIR(st.st_mode):
-        return disk_size(st)
     total = disk_size(st)
-    for top, dirs, files in os.walk(path, followlinks=False):
-        for name in dirs + files:
+    stack = [path] if stat.S_ISDIR(st.st_mode) else []
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
             try:
-                total += disk_size(os.lstat(os.path.join(top, name)))
+                est = entry.stat(follow_symlinks=False)
             except OSError:
-                pass
+                continue
+            total += disk_size(est)
+            if stat.S_ISDIR(est.st_mode):
+                stack.append(entry.path)
     return total
 
 
@@ -906,25 +918,47 @@ def safe_root(root):
     return real
 
 
-def _classify_cited_items(cited):
-    """Classify cited scratch entries {cited_rel: (kind, size, source_rel)} into
-    (movable, unmoved_cited, unmoved_lines) where movable holds (cited_rel, source_rel) pairs."""
+# Why a cited item stays in scratch/: only TOO_BIG ones (a directory, a file >= CITED_MOVE_LIMIT) leave a
+# refusal that --force may settle once the owner judges them disposable; the rest name a problem to look at.
+TOO_BIG = frozenset({"dir", "large"})
+
+
+def _cited_dir_size(scratch, rel):
+    """Size of a cited directory, measured at its real place inside scratch/ without following a link;
+    None when that place isn't a directory inside scratch/ (then no size is shown)."""
+    path = os.path.join(scratch, rel)
+    scratch_real = os.path.realpath(scratch)
+    try:
+        if not os.path.realpath(path).startswith(scratch_real + os.sep) or not stat.S_ISDIR(os.lstat(path).st_mode):
+            return None
+    except OSError:
+        return None
+    return tree_size(path)
+
+
+def _classify_cited_items(cited, scratch):
+    """Classify cited scratch entries {cited_rel: (kind, size, source_rel)} into (movable, unmoved_cited,
+    unmoved_lines): movable holds (cited_rel, source_rel) pairs, unmoved_cited (text, why) pairs for the
+    refusal line and unmoved_lines (cited_rel, reason, why) for the item's own line, why being "dir",
+    "large", "escape" or "other"."""
     movable, unmoved_cited, unmoved_lines = [], [], []
     for rel in sorted(cited):
         kind, size, source_rel = cited[rel]
         drel = safe_display(rel)
         if kind == "dir":
-            unmoved_lines.append((rel, "directory"))
-            unmoved_cited.append(f"scratch/{drel}/ (directory)")
+            dsize = _cited_dir_size(scratch, source_rel or rel)
+            reason = "directory" + (f", {human(dsize)}" if dsize is not None else "")
+            unmoved_lines.append((rel, reason, "dir"))
+            unmoved_cited.append((f"scratch/{drel}/ ({reason})", "dir"))
         elif kind == "escape":
-            unmoved_lines.append((rel, "symlink escapes scratch"))
-            unmoved_cited.append(f"scratch/{drel} (symlink escapes scratch)")
+            unmoved_lines.append((rel, "symlink escapes scratch", "escape"))
+            unmoved_cited.append((f"scratch/{drel} (symlink escapes scratch)", "escape"))
         elif kind != "file":
-            unmoved_lines.append((rel, "not a regular file"))
-            unmoved_cited.append(f"scratch/{drel} (not a regular file)")
+            unmoved_lines.append((rel, "not a regular file", "other"))
+            unmoved_cited.append((f"scratch/{drel} (not a regular file)", "other"))
         elif size >= CITED_MOVE_LIMIT:
-            unmoved_lines.append((rel, f"{human(size)} >= {human(CITED_MOVE_LIMIT)}"))
-            unmoved_cited.append(f"scratch/{drel} ({human(size)})")
+            unmoved_lines.append((rel, f"{human(size)} >= {human(CITED_MOVE_LIMIT)}", "large"))
+            unmoved_cited.append((f"scratch/{drel} ({human(size)})", "large"))
         else:
             movable.append((rel, source_rel or rel))
     return movable, unmoved_cited, unmoved_lines
@@ -965,7 +999,7 @@ def _inspect_task_scratch(root, run, task_dir, scratch, size=0):
     if plan["hard_problems"]:
         return plan
     cited, plan["scan_errors"] = find_cited_in_scratch(task_dir, run, scratch)
-    plan["movable"], plan["unmoved_cited"], plan["unmoved_lines"] = _classify_cited_items(cited)
+    plan["movable"], plan["unmoved_cited"], plan["unmoved_lines"] = _classify_cited_items(cited, scratch)
     return plan
 
 
@@ -990,18 +1024,29 @@ def _without_held_sources(items, refused):
             if not (owners and not item[2] and item[0].startswith(owners) and is_text_artifact(os.path.basename(item[0])))]
 
 
-def _format_cited_refusal(scan_errors, unmoved_cited):
+def _left_alone(label, size, why, dry=False):
+    """The one refusal line for a task's scratch/, with the size it keeps on disk."""
+    return f"{label}: {'would leave scratch alone' if dry else 'scratch left alone'} ({human(size)}): {why}"
+
+
+def _format_cited_refusal(scan_errors, unmoved_cited, preserved=0, dry=False):
+    """Why cited items keep scratch/, and what to do. unmoved_cited holds (text, why) pairs; preserved
+    counts the cited files kept in evidence/ (or, in a dry run, that would be)."""
     parts_msg = []
     if scan_errors:
         parts_msg.append("couldn't scan citation sources: " + "; ".join(scan_errors))
     if unmoved_cited:
-        parts_msg.append("cited items remain in scratch: " + "; ".join(unmoved_cited))
-    advice = (
-        "check unscanned sources for scratch/ references and move any genuine evidence to evidence/ "
-        "before passing --force"
-        if scan_errors else
-        "move evidence to evidence/ or pass --force if only reproducible items remain"
-    )
+        parts_msg.append("cited items remain in scratch: " + "; ".join(text for text, _ in unmoved_cited))
+    if scan_errors:
+        advice = ("check unscanned sources for scratch/ references and move any genuine evidence to evidence/ "
+                  "before passing --force")
+    elif all(why in TOO_BIG for _, why in unmoved_cited):
+        kept = ("evidence/" + (f" ({preserved} cited file(s) {'would be ' if dry else ''}preserved there)" if preserved else ""))
+        advice = (f"only cited directories or files >= {human(CITED_MOVE_LIMIT)} keep it: if they are disposable builds, "
+                  f"models or caches, re-run with --force, which removes scratch/ but keeps {kept}, KEEP and the .git "
+                  "guards; otherwise move what is evidence to evidence/ first")
+    else:
+        advice = "move evidence to evidence/ or pass --force if only reproducible items remain"
     return "; ".join(parts_msg) + f" ({advice})"
 
 
@@ -1062,12 +1107,13 @@ def prune_old(root, days, apply, force=False):
                 for sp in scratch_plans:
                     tlabel = safe_display(f"{name}/{sp['task_name']}")
                     if sp["hard_problems"]:
-                        print(f"{tlabel}: would leave scratch alone: " + "; ".join(sp["hard_problems"]))
+                        print(_left_alone(tlabel, sp["size"], "; ".join(sp["hard_problems"]), dry=True))
                         refused.append(sp)
                         continue
                     dry_unmoved = list(sp["unmoved_cited"])
-                    for rel, reason in sp["unmoved_lines"]:
-                        slash = "/" if reason == "directory" else ""
+                    dry_preserved = 0
+                    for rel, reason, why in sp["unmoved_lines"]:
+                        slash = "/" if why == "dir" else ""
                         print(f"{tlabel}: cited scratch/{safe_display(rel)}{slash} would be left in scratch ({reason})")
                     for rel, src_rel in sp["movable"]:
                         drel = safe_display(rel)
@@ -1075,15 +1121,17 @@ def prune_old(root, days, apply, force=False):
                             sp["task_dir"], sp["scratch"], rel, source_rel=src_rel, expected_scratch_id=sp["scratch_id"]
                         )
                         if ok:
+                            dry_preserved += 1
                             if status == "already preserved":
                                 print(f"{tlabel}: cited scratch/{drel} already preserved at {EVIDENCE}/{drel} ({human(msize)})")
                             else:
                                 print(f"{tlabel}: would preserve cited scratch/{drel} -> {EVIDENCE}/{drel} ({human(msize)})")
                         else:
                             print(f"{tlabel}: cited scratch/{drel} would be left in scratch ({status})")
-                            dry_unmoved.append(f"scratch/{drel} ({status})")
+                            dry_unmoved.append((f"scratch/{drel} ({status})", "failed"))
                     if sp["scan_errors"] or dry_unmoved:
-                        print(f"{tlabel}: would leave scratch alone: " + _format_cited_refusal(sp["scan_errors"], dry_unmoved))
+                        print(_left_alone(tlabel, sp["size"], _format_cited_refusal(
+                            sp["scan_errors"], dry_unmoved, dry_preserved, dry=True), dry=True))
                         refused.append(sp)
                         continue
                     planned_remove.append((sp["scratch"], sp["size"], True))
@@ -1117,23 +1165,24 @@ def prune_old(root, days, apply, force=False):
                 scratch = sp["scratch"]
                 scratch_id = sp["scratch_id"]
                 if sp["hard_problems"]:
-                    print(f"{tlabel}: scratch left alone: " + "; ".join(sp["hard_problems"]), file=sys.stderr)
+                    print(_left_alone(tlabel, sp["size"], "; ".join(sp["hard_problems"])), file=sys.stderr)
                     refused.append(sp)
                     continue
                 try:
                     cur_st = os.lstat(scratch)
                     if not stat.S_ISDIR(cur_st.st_mode) or (cur_st.st_dev, cur_st.st_ino) != scratch_id:
-                        print(f"{tlabel}: scratch left alone: scratch changed during check", file=sys.stderr)
+                        print(_left_alone(tlabel, sp["size"], "scratch changed during check"), file=sys.stderr)
                         refused.append(sp)
                         continue
                 except OSError as e:
-                    print(f"{tlabel}: scratch left alone: can't stat scratch ({e.strerror or e})", file=sys.stderr)
+                    print(_left_alone(tlabel, sp["size"], f"can't stat scratch ({e.strerror or e})"), file=sys.stderr)
                     refused.append(sp)
                     continue
                 scan_errors = list(sp["scan_errors"])
                 unmoved_cited = list(sp["unmoved_cited"])
-                for rel, reason in sp["unmoved_lines"]:
-                    slash = "/" if reason == "directory" else ""
+                task_preserved = 0
+                for rel, reason, why in sp["unmoved_lines"]:
+                    slash = "/" if why == "dir" else ""
                     print(f"{tlabel}: cited scratch/{safe_display(rel)}{slash} {action_label} ({reason})")
                 for rel, src_rel in sp["movable"]:
                     drel = safe_display(rel)
@@ -1141,6 +1190,7 @@ def prune_old(root, days, apply, force=False):
                         sp["task_dir"], scratch, rel, source_rel=src_rel, expected_scratch_id=scratch_id
                     )
                     if ok:
+                        task_preserved += 1
                         if status == "already preserved":
                             print(f"{tlabel}: cited scratch/{drel} already preserved at {EVIDENCE}/{drel} ({human(moved_size)})")
                         else:
@@ -1161,9 +1211,10 @@ def prune_old(root, days, apply, force=False):
                                 pass
                     else:
                         print(f"{tlabel}: cited scratch/{drel} {action_label} ({status})")
-                        unmoved_cited.append(f"scratch/{drel} ({status})")
+                        unmoved_cited.append((f"scratch/{drel} ({status})", "failed"))
                 if (scan_errors or unmoved_cited) and not force:
-                    print(f"{tlabel}: scratch left alone: " + _format_cited_refusal(scan_errors, unmoved_cited), file=sys.stderr)
+                    print(_left_alone(tlabel, sp["size"], _format_cited_refusal(scan_errors, unmoved_cited, task_preserved)),
+                          file=sys.stderr)
                     refused.append(sp)
                     continue
                 error = delete(root, scratch, expected_id=scratch_id)
@@ -2058,23 +2109,25 @@ def prune_scratch(root, task, force=False):
     if os.path.islink(scratch) or not os.path.isdir(scratch):
         print(f"{task_name}: no scratch folder, nothing to remove")
         return 0
-    sp = _inspect_task_scratch(root, run, real, scratch)
+    size = tree_size(scratch)
+    sp = _inspect_task_scratch(root, run, real, scratch, size)
     if sp["hard_problems"]:
-        print(f"{task_name}: scratch left alone: " + "; ".join(sp["hard_problems"]), file=sys.stderr)
+        print(_left_alone(task_name, size, "; ".join(sp["hard_problems"])), file=sys.stderr)
         return 1
     scratch_id = sp["scratch_id"]
     try:
         cur_st = os.lstat(scratch)
         if not stat.S_ISDIR(cur_st.st_mode) or (cur_st.st_dev, cur_st.st_ino) != scratch_id:
-            print(f"{task_name}: scratch left alone: scratch changed during check", file=sys.stderr)
+            print(_left_alone(task_name, size, "scratch changed during check"), file=sys.stderr)
             return 1
     except OSError as e:
-        print(f"{task_name}: scratch left alone: can't stat scratch ({e.strerror or e})", file=sys.stderr)
+        print(_left_alone(task_name, size, f"can't stat scratch ({e.strerror or e})"), file=sys.stderr)
         return 1
     unmoved_cited = list(sp["unmoved_cited"])
+    preserved = 0
     action_label = "deleted (--force)" if force else "left in scratch"
-    for rel, reason in sp["unmoved_lines"]:
-        slash = "/" if reason == "directory" else ""
+    for rel, reason, why in sp["unmoved_lines"]:
+        slash = "/" if why == "dir" else ""
         print(f"{task_name}: cited scratch/{safe_display(rel)}{slash} {action_label} ({reason})")
     for rel, src_rel in sp["movable"]:
         drel = safe_display(rel)
@@ -2082,17 +2135,18 @@ def prune_scratch(root, task, force=False):
             real, scratch, rel, source_rel=src_rel, expected_scratch_id=scratch_id
         )
         if ok:
+            preserved += 1
             if status == "already preserved":
                 print(f"{task_name}: cited scratch/{drel} already preserved at {EVIDENCE}/{drel} ({human(moved_size)})")
             else:
                 print(f"{task_name}: preserved cited scratch/{drel} -> {EVIDENCE}/{drel} ({human(moved_size)})")
         else:
             print(f"{task_name}: cited scratch/{drel} {action_label} ({status})")
-            unmoved_cited.append(f"scratch/{drel} ({status})")
+            unmoved_cited.append((f"scratch/{drel} ({status})", "failed"))
     if (sp["scan_errors"] or unmoved_cited) and not force:
-        print(f"{task_name}: scratch left alone: " + _format_cited_refusal(sp["scan_errors"], unmoved_cited), file=sys.stderr)
+        print(_left_alone(task_name, size, _format_cited_refusal(sp["scan_errors"], unmoved_cited, preserved)), file=sys.stderr)
         return 1
-    size = tree_size(scratch)
+    size = tree_size(scratch)   # again: preserving copied files out, nothing in
     error = delete(root, scratch, expected_id=scratch_id)
     if error:
         print(f"couldn't remove {error}", file=sys.stderr)
