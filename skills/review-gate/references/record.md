@@ -13,7 +13,7 @@ Never inside the repository under review: the reports quote its code, and the re
 
 ## The reports
 
-Save each reviewer's report when it arrives, whole and unedited, as `round-<n>-<reviewer>.md` (`round-1-terra.md`, `round-2-terra.md`). A supplemental pass covering an uncovered Deep focus in the same round (SKILL.md, section 2) is saved as `round-<n>-<reviewer>-supplemental.md` and listed beside its first report under the same reviewer's `reports` (never as a second reviewer entry). A second opinion, a look after a rebase, or a visual look is `look-<n>-<reviewer>.md`. Save its final report only, not its commands or the files it read. In T3 the folder also holds `wake.txt`, the ID of the gate's wake while it is set, and `threads.txt`, the thread IDs the gate launched (one per line, settled when the gate ends) ([launching.md](launching.md#in-t3)). Pictures of a visible UI change (SKILL.md, section 3) go in the folder's `captures/`, never in a folder beside it such as `review-pictures/`, so every folder beside `review/` is a gate's record. A reviewer that was limited and reported nothing has no file: it goes under `skipped`. A reviewer's reply about a blocker you tagged lower is `reply-<the finding's id>-<reviewer>.md`, and one about the same finding in a later round `reply-<id>-<reviewer>-round-<n>.md`: never write over a saved reply.
+Save each reviewer's report when it arrives, whole and unedited, as `round-<n>-<reviewer>.md` (`round-1-terra.md`, `round-2-terra.md`). A supplemental pass covering an uncovered Deep focus in the same round ([lineup.md](lineup.md)) is saved as `round-<n>-<reviewer>-supplemental.md` and listed beside its first report under the same reviewer's `reports` (never as a second reviewer entry). A second opinion, a look after a rebase, or a visual look is `look-<n>-<reviewer>.md`. Save its final report only, not its commands or the files it read. In T3 the folder also holds `wake.txt`, the ID of the gate's wake while it is set, and `threads.txt`, the thread IDs the gate launched (one per line, settled when the gate ends) ([launching.md](launching.md#in-t3)). Pictures of a visible UI change ([visual-checks.md](visual-checks.md)) go in the folder's `captures/`, never in a folder beside it such as `review-pictures/`, so every folder beside `review/` is a gate's record. A reviewer that was limited and reported nothing has no file: it goes under `skipped`. A reviewer's reply about a blocker you tagged lower is `reply-<the finding's id>-<reviewer>.md`, and one about the same finding in a later round `reply-<id>-<reviewer>-round-<n>.md`: never write over a saved reply.
 
 ## review.json
 
@@ -21,7 +21,7 @@ Add each finding as you settle it, and finish the file before you write the Revi
 
 ```json
 {
-  "gate": "8.23.0",
+  "gate": "8.24.0",
   "date": "2026-11-14",
   "repository": "notes-app",
   "base": "3f2a91c",
@@ -44,11 +44,11 @@ Add each finding as you settle it, and finish the file before you write the Revi
   ],
   "findings": [
     {"id": 1, "round": 1, "reviewer": "Codex GPT-6.1 Terra, high", "reviewer_tag": "blocker", "tag": "blocker",
-     "checked": "test", "commit": "9c4e2aa", "title": "A crafted link opens a note without asking"},
+     "checked": "test", "commit": "9c4e2aa", "title": "A crafted link opens a note without asking", "area": "src/links"},
     {"id": 1, "round": 1, "reviewer": "Claude Sonnet 5.5, high", "reviewer_tag": "follow-up", "tag": "blocker",
-     "checked": "test", "commit": "9c4e2aa", "title": "A crafted link opens a note without asking"},
+     "checked": "test", "commit": "9c4e2aa", "title": "A crafted link opens a note without asking", "area": "src/links"},
     {"id": 2, "round": 1, "reviewer": "Codex GPT-6.1 Terra, high", "reviewer_tag": "blocker", "tag": "follow-up",
-     "checked": "run", "title": "Two saves within a second keep the older text",
+     "checked": "run", "title": "Two saves within a second keep the older text", "area": "src/notes/save",
      "why": "Needs two windows saving the same note in the same second", "reply": "holds"},
     {"id": 3, "round": 1, "reviewer": "Gemini 4 Hydrogen, high", "reviewer_tag": "blocker", "tag": "rejected",
      "checked": "read", "title": "The import reads files outside the chosen folder",
@@ -85,6 +85,7 @@ Each finding:
 - `checked`: how you settled whether it is real. `test`: a test that fails on it, or passes where it said one would fail. `run`: you ran the case. `read`: you traced it through the code. `second opinion`: Deep's yes or no from another paid reviewer.
 - `commit`: the commit that fixed it. Leave it out while the finding is open or needs no change. A finding that came back "not fixed" carries, on its later entry, the commit that settled it then.
 - `title`: the finding in a few words.
+- `area`: optional, the repository-relative path or module prefix the defect lives in (`"src/links"`, `"skills/review-gate/scripts"`): the narrowest folder or module that holds it, the same on every entry of the finding, so `hotspots` (below) can count where defects keep turning up. Write it from the repository's root with `/` between parts: not empty, no leading `/` or `~`, no drive (`C:`), no `..`, `.` or empty part, no backslash, control character or spaces around it, at most 300 characters; a trailing `/` is dropped. A record whose `area` breaks these, or whose entries of one finding name two different areas, fails its check. Records without `area` stay valid.
 - `why`: one line, needed when you rejected the finding or gave it a lower tag than the reviewer did (a blocker as a follow-up, a follow-up as a nit or pre-existing).
 - `reply`: needed when the reviewer's tag was `blocker` and yours is lower or `rejected`: what the reviewer answered when you asked (SKILL.md, section 4): `agrees`, `holds` or `no answer`. Give it nowhere else. `reply_from`: the reviewer that answered, on every entry it didn't raise itself. A reviewer gives one answer about a finding in a round, so the entries it answered for carry the same `reply`.
 
@@ -122,4 +123,23 @@ Keep the "Record" line right under the table: it says where the record is, and i
 
 A gate in which no reviewer reported prints `no round` and a table without rows. A record that fails its check prints what it lacks instead: fix the record and run it again. If the script can't run (no `python3`), write the same lines by hand, the "Record" line too.
 
+`scripts/review-records hotspots [--json] [--min-count <n>] [--levels <tag>,...] <folder or review.json>...` ranks the areas findings name across finished records. It walks each folder given (a run directory, the whole state folder, one gate's folder) for `review.json` files without following links, and leaves out, naming each on stderr, a record still in progress, one it can't read, and one that fails its check. It counts each finding once per gate (blockers and follow-ups by default; `--levels` picks among `blocker`, `follow-up`, `nit` and `pre-existing`; rejected findings never count) by its repository and `area`, and prints the areas with at least `--min-count` findings (default 1), most first: blockers and follow-ups apart, how many gates, tasks and runs they came from, and up to three titles. Findings without an `area` aren't counted, so older records add nothing. `--json` prints `{"records", "levels", "min_count", "hotspots": [{"repository", "area", "findings", "blockers", "follow_ups", "nits", "pre_existing", "gates", "tasks", "runs", "samples"}], "skipped": [{"path", "why"}]}`. A planner reads it to name the areas that keep producing defects.
+
 `scripts/review-records totals` adds up every finished record on this computer (skipping valid `"result": "in progress"` records), for a study of the gate. When any `gate >= 8.16.0` `review.json` record exceeds the non-blocker cap, `totals` exits 0 and prints a `Non-blocker cap exceeded (review.json only): ...` line (omitted when 0 gates breached), and `totals --json` includes `"non_blocker_cap": {"gates", "extra_rounds", "fixed_follow_ups", "round1_over_limit"}`, where `round1_over_limit` sums, over the gates past the limit, the round-1 follow-up fixes beyond 3 (a gate that fixed 5 adds 2), as `extra_rounds` and `fixed_follow_ups` count only what breached.
+
+## The Review section
+
+The handoff's (or reply's) Review section starts with the lines `table` prints (SKILL.md, section 6), the verdict line finished by hand:
+
+- Name each model in plain words, with its reasoning level: `Codex GPT-6.2 Sol, medium`, `Gemini 4 Neon, xhigh`, `Gemini 4 Neon, high` (round 2+ re-reviews, rebase looks and standalone tag replies; the `review.json` section above has how to record and group both). Prefix Antigravity Claude reviewers with `Antigravity` (`Antigravity Claude Opus 5.5, high`) so subscription attribution stays visible, and mark OpenCode's with `(free)` or `(Go)`, so the two tiers stay apart. The table takes the names from `review.json`.
+- A zero is `–`, and a blocker count above zero is bold.
+- "Unique defects" counts the blockers and follow-ups no other reviewer raised.
+- The "Tagged lower" line counts the findings a reviewer called a blocker or follow-up that you tagged lower or rejected. It is left out when there are none.
+- The "Replies" line counts what the reviewers answered about the blockers among them (SKILL.md, section 4). It is left out when you asked none.
+- The skipped line names every model that was skipped or that a reviewer moved on from, separated by semicolons. It is left out when there are none.
+- The incident line names any excluded launch cancelled and recovered under `incidents`. It is left out when there are none.
+- The duration line prints each round's and look's wall-clock minutes from `round_minutes` (with `(<total>m total)` when two or more entries are recorded). It is left out when `round_minutes` is absent or empty.
+- The non-blocker cap line is printed by `table` (never failing validation) for an `8.16.0+` gate that breached SKILL.md section 5's cap: extra numbered rounds after 0 blockers, a follow-up fixed out of place, or (from 8.23.0) over three fixed in round 1; `totals` sums them. It is left out otherwise.
+- The record line says where the record is. Keep it: a later count takes a table without it for a gate that has no record.
+
+After the lines, list each blocker with its commit, each follow-up with its commit or, if open, the fix it needs, the open nits and pre-existing findings, and the rejected findings with their reasons. When reviewers inspected pictures, include a short `Pictures:` line quoting what each reviewer saw (or noting if no other-family reviewer could open them). Under its own heading, "A reviewer held", list each blocker you rejected or tagged lower whose reviewer held: what it says goes wrong and when, and your reason for your tag.

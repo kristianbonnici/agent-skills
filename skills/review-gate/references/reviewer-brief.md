@@ -39,6 +39,8 @@ Run only read-only commands (git diff, git log, git show, reading files). Don't 
 
 When you reject a finding a reviewer tagged a blocker, or give it a lower tag (SKILL.md, section 4), send this, alone or inside that reviewer's next brief. Give the finding whole, as it was reported, and your reason as you recorded it: don't argue further.
 
+It goes to the reviewer that raised the finding, except that a free reviewer's blocker, or Hydrogen's, Haiku's, or fresh Neon's on a Gemini-authored Deep change, goes to the round's cross reviewer instead (at Light, launched for this). Put the question in that reviewer's next round when it has one; otherwise launch it alone, with 10 minutes and no replacement (using `high` when Neon answers alone). When no cross reviewer can review (or it doesn't answer in 10 minutes), record `no answer`. Otherwise record the answer: `agrees`, `holds` or `no answer`, as below.
+
 ```text
 You are asked one question about a code change under review. Answer it only: don't review the change, don't edit, create or delete files or folders, don't commit, and run only commands that read (git diff, git log, git show, reading files). Don't run tests or scripts, and don't run any command that might ask for approval: nobody is there to give it. Don't ask anyone anything.
 
@@ -56,7 +58,7 @@ Ask once in a round for a finding and the reviewer that answers. When the questi
 
 ## The visual look
 
-When live UI captures are taken or retaken after round 1 (for example after queueing for the screen in an evening run, or after retaking an unrepresentative capture), send this, with the final capture of every state the current list marks as captured (those unchanged beside those taken or retaken), to the visual look's reviewer (SKILL.md, section 3: Sonnet, else Neon, else Sol, from a family other than the author's, else another paid reviewer, each only while section 2 lets it review in the round's state):
+When live UI captures are taken or retaken after round 1 (for example after queueing for the screen in an evening run, or after retaking an unrepresentative capture), send this, with the final capture of every state the current list marks as captured (those unchanged beside those taken or retaken), to the visual look's reviewer ([visual-checks.md](visual-checks.md#the-visual-look): Sonnet, else Neon, else Sol, from a family other than the author's, else another paid reviewer, each only while [lineup.md](lineup.md) lets it review in the round's state):
 
 ```text
 You are doing a visual look on a code change that already passed code review. Review only: don't edit, create or delete files or folders, don't commit, and run only read-only tools and commands (git diff, git log, git show, reading files). Don't run tests or scripts, and don't run any command that might ask for approval: nobody is there to give it. Don't ask anyone anything; answer with your report.

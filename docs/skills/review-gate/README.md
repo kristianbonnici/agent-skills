@@ -30,6 +30,8 @@ flowchart TD
 
 ## Who reviews
 
+`skills/review-gate/scripts/choose-reviewers` prints each round's lineup from the author's family, the level, the round and what has room (8.24.0): the reviewers with their T3 targets, focus and deadlines, each paid reviewer's fallbacks, the free order, the cross reviewer and the visual look's order. The table below and `references/lineup.md` say the same in words.
+
 | Level | Round 1 | Later rounds |
 |---|---|---|
 | Light | Gemini changes: Sonnet (`high`) while a Claude bucket has room, else one free reviewer, else Sol (`no reviewer available` if Codex is also short). Others: Gemini 4 Hydrogen while `gemini_models_five_hour` is under ~85%, else one free reviewer, else the cross reviewer (`Sonnet` for Codex, or `Neon` if Claude is short; `Sol` for Claude/free, or under Codex short: other Claude model for Claude, `Sonnet` for free, or `Neon` for either if Claude is also short). | `Sonnet` on Gemini Light (when it reviewed), or the cross reviewer, only after a logic fix |
@@ -126,6 +128,8 @@ records in this run or a record kept under `review-gate/`, and one without it is
 If the named record is gone, can't be read or is another task's, the handoff's table counts instead. A
 handoff table with no verdict line of its own (an updated table, one more look) adds to another gate and
 isn't counted as one.
+
+`scripts/review-records hotspots <folders or review.json files>` (8.24.0) ranks the `area`s findings name (an optional repository-relative path on each finding) across finished records: findings per area within a repository, blockers and follow-ups apart, and the gates, tasks and runs they came from, so a planner can name the parts of a codebase that keep producing defects.
 
 What a gate missed isn't recorded during a run. The record names the commits it reviewed, so a study can
 look in git for later fixes to the same code.

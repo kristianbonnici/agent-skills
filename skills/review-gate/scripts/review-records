@@ -7,6 +7,7 @@ Usage:
   review-records table [--forbid-instance <id>]... <record folder>
   review-records check-next <record folder>
   review-records totals [--since <YYYY-MM-DD>] [--json]
+  review-records hotspots [--json] [--min-count <n>] [--levels <tag>,...] [--] <folder or review.json>...
 
 table: reads <record folder>/review.json and prints the Review section's first lines: the start of
 the verdict line, the table, the "Tagged lower", "Replies", "Skipped", "Incident", "Duration" and
@@ -64,6 +65,16 @@ high (fresh look)" are one reviewer. A record it can't read is listed and left o
 --since keeps gates dated that day or later (a record's "date"; a handoff's last change). --json
 prints the same totals as JSON.
 
+hotspots: walks the given folders (and their subfolders) and review.json files for finished records,
+counts each finding once per gate by its "area" (the repository-relative path or module prefix a
+finding may name, see references/record.md) within its repository, and prints the areas ranked by
+how many findings they hold: blockers and follow-ups apart, the distinct gates, tasks and runs, and
+up to three of the findings' titles. --levels picks the tags it counts (blocker and follow-up by
+default; nit and pre-existing too; "followup" is read as follow-up), --min-count leaves out areas with
+fewer findings, and --json prints the same as JSON. A record still in progress, or one that can't be
+read or fails its check, is named on stderr and left out; findings without an area aren't counted, so
+records that name none print no hotspots.
+
 It only reads. Links are never followed.
 
 Exit 0: done (or check-next: OK to proceed); 1: check-next STOP (do not launch another numbered round); 64: a mistake in the command, or a record that fails its check.
@@ -75,6 +86,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 
 LEVELS = ("light", "standard", "deep")
 RESULTS = ("passed", "stopped", "no reviewer", "reported")
@@ -102,6 +114,11 @@ POS_INT_KEY = re.compile(r"\A[1-9][0-9]{0,5}\Z")
 MAX_BYTES = 10 * 1024 * 1024
 MAX_MINUTES = 10000
 MAX_ROUNDS = 5
+MAX_AREA = 300
+DRIVE = re.compile(r"^[A-Za-z]:")
+# The tags hotspots may count, by the names --levels takes; rejected findings aren't defects.
+HOTSPOT_LEVELS = {"blocker": "blocker", "follow-up": "follow-up", "followup": "follow-up", "nit": "nit",
+                  "pre-existing": "pre-existing", "preexisting": "pre-existing"}
 
 
 def is_int(value):
@@ -141,6 +158,37 @@ def fmt_minutes(value):
     if rounded == int(rounded):
         return f"{int(rounded)}m"
     return f"{rounded:.1f}m"
+
+
+def normalize_area(value):
+    """(the area as a repository-relative path without a trailing "/", None), or (None, why it isn't one).
+
+    The one check of a finding's "area", shared by the record's check and hotspots."""
+    if not isinstance(value, str):
+        return None, "isn't a string"
+    if not value.strip():
+        return None, "is empty"
+    if any(unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp") for c in value):
+        return None, "holds a control character"
+    if value != value.strip():
+        return None, "has spaces around it"
+    if len(value) > MAX_AREA:
+        return None, f"is over {MAX_AREA} characters"
+    if "\\" in value:
+        return None, "uses a backslash: write the path with /"
+    if value.startswith("/"):
+        return None, "is an absolute path: write it from the repository's root"
+    if value.startswith("~"):
+        return None, "starts with ~: write it from the repository's root"
+    if DRIVE.match(value):
+        return None, "starts with a drive: write it from the repository's root"
+    area = value.rstrip("/")
+    parts = area.split("/")
+    if ".." in parts:
+        return None, "climbs out with ..: write it from the repository's root"
+    if any(not part.strip() or part == "." for part in parts):
+        return None, "has an empty or \".\" part"
+    return area, None
 
 
 def text(value):
@@ -293,7 +341,7 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False):
     if not isinstance(findings, list):
         problems.append('"findings" isn\'t a list')
         findings = []
-    tag_of, seen, latest, answers = {}, set(), {}, {}
+    tag_of, area_of, seen, latest, answers = {}, {}, set(), {}, {}
     for place, finding in enumerate(findings, 1):
         where = f"finding {place}"
         if not isinstance(finding, dict):
@@ -323,6 +371,11 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False):
             problems.append(f'{where}: "checked" isn\'t one of {", ".join(CHECKED)}')
         if not text(finding.get("title")):
             problems.append(f'{where}: "title" is missing or empty')
+        area = None
+        if "area" in finding:
+            area, why = normalize_area(finding["area"])
+            if why:
+                problems.append(f'{where}: "area" {why}')
         commit = finding.get("commit")
         if commit is not None and not (isinstance(commit, str) and COMMIT.match(commit)):
             problems.append(f'{where}: "commit" isn\'t a commit\'s hash (7 to 40 hex digits)')
@@ -354,6 +407,8 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False):
         seen.add(key)
         if tag_of.setdefault(finding["id"], finding["tag"]) != finding["tag"]:
             problems.append(f"{where}: finding {finding['id']} has two different tags of yours")
+        if area is not None and area_of.setdefault(finding["id"], area) != area:
+            problems.append(f"{where}: finding {finding['id']} has two different areas")
         if finding["tag"] == "rejected" and commit is not None:
             problems.append(f"{where}: a rejected finding has a commit")
         if (finding["tag"] == "rejected" or lowered(finding)) and not text(finding.get("why")):
@@ -1256,6 +1311,156 @@ def totals(since, as_json):
     return 0
 
 
+def hotspot_sources(paths, skipped):
+    """Each review.json under the given folders, and each given file, once, never through a link."""
+    seen = set()
+    for given in paths:
+        if os.path.islink(given):
+            skipped.append({"path": given, "why": "is a link"})
+            continue
+        if os.path.isdir(given):
+            found = []
+            for folder, subfolders, files in os.walk(given):
+                subfolders.sort()
+                if "review.json" in files:
+                    found.append(os.path.join(folder, "review.json"))
+        elif os.path.lexists(given):
+            found = [given]
+        else:
+            skipped.append({"path": given, "why": "doesn't exist"})
+            continue
+        for path in found:
+            if os.path.islink(path):
+                skipped.append({"path": path, "why": "is a link"})
+                continue
+            real = os.path.realpath(path)
+            if real not in seen:
+                seen.add(real)
+                yield path
+
+
+def hotspot_places(path):
+    """The record's task and run folders: <run>/<task>/review*/review.json in a run, else the gate's folder."""
+    folder = os.path.dirname(os.path.realpath(path))
+    if RECORD_FOLDER.match(os.path.basename(folder)):
+        task = os.path.dirname(folder)
+        return task, os.path.dirname(task)
+    return folder, folder
+
+
+def hotspots(paths, levels, min_count, as_json):
+    """Rank the areas that findings name across finished records."""
+    skipped, places, records = [], {}, 0
+    for path in hotspot_sources(paths, skipped):
+        record = read_json(path)
+        if isinstance(record, str):
+            skipped.append({"path": path, "why": record})
+            continue
+        if isinstance(record, dict) and record.get("result") == MID_GATE_RESULT:
+            skipped.append({"path": path, "why": "still in progress"})
+            continue
+        problems = shape_problems(record)
+        if problems:
+            more = f" (and {len(problems) - 1} more)" if len(problems) > 1 else ""
+            skipped.append({"path": path, "why": f"fails its check: {problems[0]}{more}"})
+            continue
+        records += 1
+        task, run = hotspot_places(path)
+        defects = {}
+        for finding in record["findings"]:
+            if finding["tag"] not in levels:
+                continue
+            defect = defects.setdefault(finding["id"], {"tag": finding["tag"], "area": None, "title": finding["title"]})
+            if "area" in finding:
+                defect["area"] = normalize_area(finding["area"])[0]
+        for finding_id in sorted(defects):
+            defect = defects[finding_id]
+            if defect["area"] is None:
+                continue
+            key = (record["repository"].strip(), defect["area"])
+            place = places.setdefault(key, {"tags": {}, "gates": set(), "tasks": set(), "runs": set(), "titles": []})
+            add(place["tags"], defect["tag"])
+            place["gates"].add(os.path.realpath(path))
+            place["tasks"].add(task)
+            place["runs"].add(run)
+            place["titles"].append((-RANK[defect["tag"]], len(place["titles"]), " ".join(defect["title"].split())))
+    found = []
+    for (repository, area), place in places.items():
+        count = sum(place["tags"].values())
+        if count < min_count:
+            continue
+        samples = []
+        for _, _, title in sorted(place["titles"]):
+            if title not in samples:
+                samples.append(title)
+        found.append({"repository": repository, "area": area, "findings": count,
+                      "blockers": place["tags"].get("blocker", 0), "follow_ups": place["tags"].get("follow-up", 0),
+                      "nits": place["tags"].get("nit", 0), "pre_existing": place["tags"].get("pre-existing", 0),
+                      "gates": len(place["gates"]), "tasks": len(place["tasks"]), "runs": len(place["runs"]),
+                      "samples": samples[:3]})
+    found.sort(key=lambda h: (-h["findings"], -h["blockers"], -h["follow_ups"], -h["gates"], h["repository"], h["area"]))
+    for item in skipped:
+        print(f"hotspots: left out {item['path']}: {item['why']}", file=sys.stderr)
+    if as_json:
+        print(json.dumps({"records": records, "levels": [t for t in TAGS if t in levels], "min_count": min_count,
+                          "hotspots": found, "skipped": skipped}, indent=2))
+        return 0
+    counted = ", ".join(t for t in TAGS if t in levels)
+    if not found:
+        print(f"Hotspots: none ({records} record{'s' if records != 1 else ''} read, counting {counted}).")
+        return 0
+    print(f"Hotspots: {len(found)} area{'s' if len(found) != 1 else ''} in {records} "
+          f"record{'s' if records != 1 else ''} (counting {counted}).")
+    for place, item in enumerate(found, 1):
+        parts = [f"{item[k]} {word}{'s' if item[k] != 1 else ''}" for k, word in
+                 (("blockers", "blocker"), ("follow_ups", "follow-up"), ("nits", "nit"),
+                  ("pre_existing", "pre-existing")) if item[k]]
+        spread = ", ".join(f"{item[k]} {k[:-1] if item[k] == 1 else k}" for k in ("gates", "tasks", "runs"))
+        print(f"{place}. {item['repository']}: {item['area']} — {item['findings']} "
+              f"finding{'s' if item['findings'] != 1 else ''} ({', '.join(parts)}) in {spread}")
+        for title in item["samples"]:
+            print(f"   - {title}")
+    return 0
+
+
+def hotspots_command(rest):
+    """hotspots' arguments, or None for a mistake in the command."""
+    paths, as_json, min_count, levels = [], False, 1, {"blocker", "follow-up"}
+    while rest:
+        arg = rest[0]
+        if arg == "--":
+            paths.extend(rest[1:])
+            break
+        if arg == "--json":
+            as_json, rest = True, rest[1:]
+            continue
+        if arg in ("--min-count", "--levels") or arg.startswith(("--min-count=", "--levels=")):
+            name, _, value = arg.partition("=")
+            if not _:
+                if len(rest) < 2:
+                    return None
+                value, rest = rest[1], rest[2:]
+            else:
+                rest = rest[1:]
+            if name == "--min-count":
+                if not NUMBER.match(value) or int(value) < 1:
+                    return None
+                min_count = int(value)
+            else:
+                words = [w.strip().lower() for w in value.split(",")]
+                if not words or any(w not in HOTSPOT_LEVELS for w in words):
+                    return None
+                levels = {HOTSPOT_LEVELS[w] for w in words}
+            continue
+        if arg.startswith("--") or not arg:
+            return None
+        paths.append(arg)
+        rest = rest[1:]
+    if not paths or not all(paths):
+        return None
+    return paths, levels, min_count, as_json
+
+
 def main(argv):
     if argv and argv[0] == "table":
         rest, folder, forbidden, ok = argv[1:], None, [], True
@@ -1309,6 +1514,10 @@ def main(argv):
                 break
         if not rest:
             return totals(since, as_json)
+    if argv and argv[0] == "hotspots":
+        parsed = hotspots_command(argv[1:])
+        if parsed is not None:
+            return hotspots(*parsed)
     print("Usage:" + __doc__.split("Usage:")[1].split("\n\n")[0].rstrip(), file=sys.stderr)
     return 64
 
