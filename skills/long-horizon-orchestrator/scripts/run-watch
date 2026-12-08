@@ -8,7 +8,8 @@ Usage: run-watch <run directory> [--watch <file>|-] [--as <computer>]
        run-watch <run directory> --ack-once <id[,id...]>   (acknowledge delivered local one-time lines, under the lock)
        run-watch <run directory> --update-watch <JSON|->   (merge a JSON patch into watch.json atomically, under run-watch.lock; null deletes a key; new tasks require 'worktree' or 'thread';
                    each task it touches: "ready" needs a "ready_reason" from READY_REASONS, any other status drops it;
-                   a non-null "finishing" first adds the times.log lines not yet told and prints them)
+                   a non-null "finishing" first adds the times.log lines not yet told and prints them;
+                   a top-level key outside WATCH_KEYS, or of another JSON type, is refused (exit 2), with a hint)
 
 It reads <run directory>/watch.json (or --watch), which the orchestrator writes in Prepare and
 adds each task to at launch:
@@ -130,6 +131,11 @@ Each line starts with a word saying what it is:
                    path still on disk 30 minutes or more after its last turn ended (once when first
                    crossing 30m, then at most hourly while still uncleaned)
   note             watch.json is missing or unreadable (the machine checks still ran)
+  watch: <what>    (each wake, until fixed; never in --as mode, nor once "finished") a check watch.json turns
+                   off without a word (L-R233): a top-level key outside WATCH_KEYS (with "did you mean"), one of
+                   another type, and, unless "finishing": "repo" without "integration_branch" (or the reverse),
+                   <run directory>/usage without "sampler_pid" or usage/sampler.pid, keep-awake.pid without
+                   "keep_awake_pid"
   unreachable <computer>   (each wake it happens) the SSH check of that computer gave nothing: ssh
                    failed or timed out, no run directory or no copy of run-watch there, a copy
                    older than 5.10.0 (no --as), a Python too old, run-watch out of time there, or
@@ -264,6 +270,87 @@ SEND_COMMAND = ("acp-mcp-call", "t3_thread_send")   # the shell fallback that se
 MERGE_WINDOW_WAIT = "waiting for merge window"
 READY_REASONS = ("leave on branch", "narrow miss", "review didn't converge", "no reviewer available",
                  "live UI check pending", "waiting on pending prerequisite", MERGE_WINDOW_WAIT, "checkout dirty")
+# L-R233: watch.json's top-level keys and the JSON type of each, one owner (heartbeat reads it from here, and the
+# test holds it to every key the scripts read). A key outside it, or of another type, turns its check off without
+# a word, so --update-watch refuses either and each wake names one (watch_key_lines). The --as watch.json
+# run-watch sends another computer is its own ("ack", "deadline_seconds") and never checked.
+WATCH_KEYS = {
+    "started": "string", "run": "string", "previous_run": "string", "repo": "string", "integration_branch": "string",
+    "computer": "string", "host": "string", "orchestrator_thread": "string", "keep_awake_pid": "integer",
+    "sampler_pid": "integer", "owner_defaults": "array", "queued": "array", "usage_marks": "object",
+    "tasks": "object", "machines": "object", "next_run": "object", "leases": "string", "watcher": "string",
+    "finishing": "string", "finished": "string",
+}
+# keys written for one of WATCH_KEYS, said with the refusal or the wake's line (a near spelling is found as well)
+WATCH_KEY_HINTS = {
+    "branch": ("integration_branch",), "integration": ("integration_branch",), "base_branch": ("integration_branch",),
+    "budgets": ("usage_marks",), "budget": ("usage_marks",), "marks": ("usage_marks",), "usage": ("usage_marks",),
+    "orchestrator": ("orchestrator_thread", "host"), "thread": ("orchestrator_thread",), "harness": ("host",),
+    "repository": ("repo",), "checkout": ("repo",), "start": ("started",), "queue": ("queued",),
+    "computers": ("machines",), "keep_awake": ("keep_awake_pid",), "caffeinate_pid": ("keep_awake_pid",),
+    "sampler": ("sampler_pid",), "lease": ("leases",), "previous": ("previous_run",),
+}
+
+
+def json_type(value) -> str:
+    """The JSON type of a parsed value, as WATCH_KEYS names them."""
+    return ("null" if value is None else "boolean" if isinstance(value, bool) else "integer" if isinstance(value, int)
+            else "number" if isinstance(value, float) else "string" if isinstance(value, str)
+            else "array" if isinstance(value, list) else "object" if isinstance(value, dict) else type(value).__name__)
+
+
+def watch_key_hint(key) -> str:
+    """' (did you mean "x"?)' for a key not in WATCH_KEYS that was written for one, else ''."""
+    import difflib
+    import json   # heartbeat runs these alone (from_run_watch), so each imports what it uses
+    said = str(key).strip().casefold().replace("-", "_").replace(" ", "_")
+    near = list(WATCH_KEY_HINTS.get(said, ())) or difflib.get_close_matches(said, list(WATCH_KEYS), 2, 0.75)
+    return f" (did you mean {' or '.join(json.dumps(k) for k in near)}?)" if near else ""
+
+
+def watch_key_faults(watch: dict, keys=None) -> list:
+    """What is wrong with watch.json's top-level keys (all of them, or those named): an unknown key, with a hint,
+    or a known one of another type (null stands for a key not set)."""
+    import json
+    faults = []
+    for key in (watch if keys is None else keys):
+        if key not in watch or watch[key] is None:
+            continue
+        if key not in WATCH_KEYS:
+            faults.append(f"unknown key {json.dumps(key)}{watch_key_hint(key)}")
+        elif json_type(watch[key]) != WATCH_KEYS[key]:
+            faults.append(f"{json.dumps(key)} is {'an' if json_type(watch[key])[0] in 'aeiou' else 'a'} "
+                          f"{json_type(watch[key])}, not {'an' if WATCH_KEYS[key][0] in 'aeiou' else 'a'} {WATCH_KEYS[key]}")
+    return faults
+
+
+def watch_key_lines(watch: dict, run_dir: str) -> list:
+    """L-R233: one "watch:" line on each wake for each check watch.json turns off without a word: a key unknown
+    or of another type, and, while the run is active, a check set up halfway (the repository without its
+    branch, the run's usage/ folder or keep-awake.pid without the process ID the check reads). A whole
+    watch.json gives none, and a finished one none either."""
+    import json
+    import os
+    if not isinstance(watch, dict) or watch.get("finished"):
+        return []
+    lines = [f"watch: {fault}: nothing reads it" if fault.startswith("unknown") else f"watch: {fault}: its check is off"
+             for fault in watch_key_faults(watch)]
+    if watch.get("finishing"):
+        return lines
+    for have, lack, check in (("repo", "integration_branch", "merge times aren't read"),
+                              ("integration_branch", "repo", "merge times aren't read")):
+        if watch.get(have) and not watch.get(lack):
+            lines.append(f"watch: {json.dumps(have)} set but no {json.dumps(lack)}: {check}")
+    if (os.path.isdir(os.path.join(run_dir, "usage")) and watch.get("sampler_pid") is None
+            and not os.path.exists(os.path.join(run_dir, "usage", "sampler.pid"))):
+        lines.append(f"watch: {os.path.join(run_dir, 'usage')} is there but no \"sampler_pid\" (nor usage/sampler.pid): "
+                     "the sampler's process isn't checked; record it with --update-watch")
+    if os.path.exists(os.path.join(run_dir, "keep-awake.pid")) and watch.get("keep_awake_pid") is None:
+        lines.append(f"watch: {os.path.join(run_dir, 'keep-awake.pid')} is there but no \"keep_awake_pid\": "
+                     "the keep-awake isn't checked; record it with --update-watch")
+    return lines
+
+
 DIALOG = "SecurityAgent"
 # Only the system's own SecurityAgent is a real password dialog: a test's stand-in elsewhere is not.
 DIALOG_PATH = "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent"
@@ -1863,6 +1950,11 @@ def main(argv: list[str]) -> int:
                             print(f"run-watch: --update-watch refuses unknown task '{tid}' without 'worktree' or 'thread'", file=sys.stderr)
                             return 2
             updated = merge_watch_patch(cur or {}, patch)
+            faults = watch_key_faults(updated, list(patch))   # L-R233: the keys it sets, as merged; null removes any
+            if faults:
+                known = f"; the keys are {', '.join(WATCH_KEYS)}" if any(f.startswith("unknown") for f in faults) else ""
+                print(f"run-watch: --update-watch refuses {'; '.join(faults)}{known}: nothing changed", file=sys.stderr)
+                return 2
             refusal = settle_ready_reasons(patch, updated)
             if refusal:
                 print(refusal, file=sys.stderr)
@@ -1921,6 +2013,8 @@ def main(argv: list[str]) -> int:
         watch_readable = False
     else:
         watch_readable = True
+        if as_computer is None:   # L-R233: a check watch.json turns off without a word (an --as watch.json is run-watch's own)
+            lines.extend(watch_key_lines(watch, run_dir))
     if as_computer is not None:   # checked for an orchestrator on another computer: this one is the watch's computer
         global NEW_SESSIONS
         NEW_SESSIONS = True
