@@ -303,33 +303,68 @@ def log_order(path: Path) -> tuple:
     return (path.name[: m.start()] if m else path.name, -(int(m.group(1)) if m and m.group(1) else 0))
 
 
-def _extract_log_thread(text: str, record, wanted: set[str], codex_natives: dict) -> tuple[str | None, bool, str, str | None]:
+def _extract_log_thread(text: str, record, wanted: set[str], codex_natives: dict,
+                        is_claude: bool, is_codex: bool) -> tuple[str | None, bool, str, str | None]:
     """Identify the app thread a raw T3 provider log line belongs to, if readable.
+    Uses the line's provider marker (is_codex/is_claude) rather than field shape alone, since real
+    Codex log lines also carry providerSessionId.
     Returns (app_thread_if_in_run, is_explicitly_foreign, source_kind, codex_native_or_None)."""
+    src_kind = "codex" if is_codex else "claude" if is_claude else "t3"
+    native: str | None = None
+    app_from_session: str | None = None
     if isinstance(record, dict):
+        event = record.get("event")
+        payload = event.get("payload") if isinstance(event, dict) else None
+        params = payload.get("params") if isinstance(payload, dict) and isinstance(payload.get("params"), dict) else None
+        raw_native = params.get("threadId") if isinstance(params, dict) else None
+        if isinstance(raw_native, str) and raw_native:
+            native = raw_native
         session = record.get("providerSessionId")
         if isinstance(session, str) and session:
             sm = re.search(r":thread:(.+):[^:]+$", session)
             if sm:
-                app = unquote(sm.group(1))
-                return (app, False, "claude", None) if app in wanted else (None, True, "claude", None)
-        event = record.get("event")
-        payload = event.get("payload") if isinstance(event, dict) else None
-        params = payload.get("params") if isinstance(payload, dict) and isinstance(payload.get("params"), dict) else None
-        native = params.get("threadId") if isinstance(params, dict) else None
-        if isinstance(native, str) and native:
-            return (codex_natives[native], False, "codex", native) if native in codex_natives else (None, True, "codex", native)
-    sm = re.search(r'"providerSessionId"\s*:\s*"([^"]+)"', text)
-    if sm:
-        tm = re.search(r":thread:(.+):[^:]+$", sm.group(1))
-        if tm:
-            app = unquote(tm.group(1))
-            return (app, False, "claude", None) if app in wanted else (None, True, "claude", None)
-    cm = re.search(r'"threadId"\s*:\s*"([^"]+)"', text)
-    if cm:
-        native = cm.group(1)
-        return (codex_natives[native], False, "codex", native) if native in codex_natives else (None, True, "codex", native)
+                app_from_session = unquote(sm.group(1))
+    if native is None:
+        cm = re.search(r'"threadId"\s*:\s*"([^"]+)"', text)
+        if cm:
+            native = cm.group(1)
+    if app_from_session is None:
+        sm = re.search(r'"providerSessionId"\s*:\s*"([^"]+)"', text)
+        if sm:
+            tm = re.search(r":thread:(.+):[^:]+$", sm.group(1))
+            if tm:
+                app_from_session = unquote(tm.group(1))
+    if is_codex:
+        if native is not None:
+            return (codex_natives[native], False, "codex", native) if native in codex_natives else (None, True, "codex", None)
+        if app_from_session is not None:
+            if app_from_session not in wanted:
+                return None, True, "codex", None
+            matching_natives = [n for n, a in codex_natives.items() if a == app_from_session]
+            return app_from_session, False, "codex", (matching_natives[0] if len(matching_natives) == 1 else None)
+        return None, False, "t3", None
+    if app_from_session is not None:
+        return (app_from_session, False, "claude", None) if app_from_session in wanted else (None, True, "claude", None)
+    if native is not None:
+        return (codex_natives[native], False, "codex", native) if native in codex_natives else (None, True, "codex", None)
     return None, False, "t3", None
+
+
+CODEX_REQUIRED = ("inputTokens", "outputTokens")
+CODEX_OPTIONAL = ("cachedInputTokens", "cacheWriteInputTokens")
+CLAUDE_REQUIRED = ("inputTokens", "outputTokens")
+CLAUDE_OPTIONAL = ("cacheReadInputTokens", "cacheCreationInputTokens", "cacheCreationEphemeral1hInputTokens")
+
+
+def _valid_claude_model_entry(u) -> bool:
+    """Whether a Claude modelUsage / model_usage_since_last_result entry has valid numeric counters."""
+    if not isinstance(u, dict) or not counts(u, CLAUDE_REQUIRED, CLAUDE_OPTIONAL):
+        return False
+    if "costUSD" in u and u["costUSD"] is not None:
+        c = u["costUSD"]
+        if not (isinstance(c, (int, float)) and not isinstance(c, bool) and c >= 0 and c == c and c != float("inf")):
+            return False
+    return True
 
 
 def scan_t3_logs(wanted: set[str], codex_natives: dict) -> dict:
@@ -366,21 +401,27 @@ def scan_t3_logs(wanted: set[str], codex_natives: dict) -> dict:
                     if not isinstance(payload, dict):
                         raise TypeError
                 except (ValueError, KeyError, TypeError):
-                    app, foreign, src_kind, native = _extract_log_thread(text, record, wanted, codex_natives)
+                    app, foreign, src_kind, native = _extract_log_thread(text, record, wanted, codex_natives, is_claude, is_codex)
                     if not foreign:
                         malformed_events.append({"at": at, "thread": app, "source": src_kind, "native": native})
                     continue
                 if is_codex:
-                    params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+                    raw_params = payload.get("params")
+                    params = raw_params if isinstance(raw_params, dict) else {}
                     usage = (params.get("tokenUsage") or {}).get("total") if isinstance(params.get("tokenUsage"), dict) else None
                     native = params.get("threadId")
-                    if isinstance(native, str) and native in codex_natives:
-                        ev_at = stamp(payload.get("emittedAtMs")) or at
-                        if not isinstance(usage, dict):
-                            malformed_events.append({"at": ev_at, "thread": codex_natives[native], "source": "codex", "native": native})
-                            continue
-                        codex[native].append((ev_at, usage))
-                        apps.add(codex_natives[native])
+                    ev_at = stamp(payload.get("emittedAtMs")) or at
+                    if isinstance(native, str) and native:
+                        if native in codex_natives:
+                            if not isinstance(usage, dict) or not counts(usage, CODEX_REQUIRED, CODEX_OPTIONAL):
+                                malformed_events.append({"at": ev_at, "thread": codex_natives[native], "source": "codex", "native": native})
+                                continue
+                            codex[native].append((ev_at, usage))
+                            apps.add(codex_natives[native])
+                        continue
+                    app, foreign, src_kind, fallback_native = _extract_log_thread(text, record, wanted, codex_natives, is_claude, is_codex)
+                    if not foreign:
+                        malformed_events.append({"at": ev_at, "thread": app, "source": src_kind, "native": fallback_native})
                     continue
                 session = str(record.get("providerSessionId") or "")
                 sm = re.search(r":thread:(.+):[^:]+$", session)
@@ -416,12 +457,22 @@ def claude_usage(records: list, start: float, end: float, exclusive_end: bool = 
     for at, app, session, payload in sorted(records, key=lambda r: r[0]):
         in_span = _in_span(at, start, end, exclusive_end)
         try:
-            totals = payload.get("modelUsage") if isinstance(payload.get("modelUsage"), dict) else {}
-            since = payload.get("model_usage_since_last_result")
-            if not isinstance(since, dict):
+            raw_totals = payload.get("modelUsage")
+            raw_since = payload.get("model_usage_since_last_result")
+            totals = raw_totals if isinstance(raw_totals, dict) else {}
+            if isinstance(raw_since, dict):
+                since = raw_since
+            else:
+                if raw_since is not None:
+                    if in_span:
+                        malformed_events.append({"at": at, "thread": app, "source": "claude", "native": None})
+                if raw_totals is not None and not isinstance(raw_totals, dict):
+                    if in_span and raw_since is None:
+                        malformed_events.append({"at": at, "thread": app, "source": "claude", "native": None})
+                    continue
                 since = {}
                 for name, u in totals.items():
-                    if not isinstance(u, dict):
+                    if not _valid_claude_model_entry(u):
                         if in_span:
                             malformed_events.append({"at": at, "thread": app, "source": "claude", "native": None})
                         continue
@@ -431,12 +482,12 @@ def claude_usage(records: list, start: float, end: float, exclusive_end: bool = 
                                              "cacheCreationEphemeral1hInputTokens")}
                     since[name]["costUSD"] = max(0.0, float(u.get("costUSD") or 0) - float((before or {}).get("costUSD") or 0))
             for name, u in totals.items():
-                if isinstance(u, dict):
+                if _valid_claude_model_entry(u):
                     cumulative[(session, name)] = u
             if not in_span:
                 continue
             for name, u in since.items():
-                if not isinstance(u, dict):
+                if not _valid_claude_model_entry(u):
                     malformed_events.append({"at": at, "thread": app, "source": "claude", "native": None})
                     continue
                 slot = out[(app, name)]
@@ -453,23 +504,36 @@ def claude_usage(records: list, start: float, end: float, exclusive_end: bool = 
     return out, malformed_events
 
 
-def _codex_recovered(series: list, ev_at: float | None, end: float, exclusive_end: bool = False) -> bool:
+def _codex_recovered(series: list, ev_at: float | None, end: float, model_of, thread_runs: list,
+                     exclusive_end: bool = False) -> bool:
     """Whether a later valid cumulative Codex snapshot in the same span recovers a skipped malformed snapshot
-    (without a session reset where inputTokens drops)."""
+    without a session reset (inputTokens drop) and without any model change between ev_at and recovery."""
     if ev_at is None:
         return False
     ordered = sorted(series, key=lambda x: x[0])
     prev_inp = None
+    prev_out = None
     for t, total in ordered:
         if t <= ev_at:
             prev_inp = num(total.get("inputTokens"))
+            prev_out = num(total.get("outputTokens"))
         elif (t < end) if exclusive_end else (t <= end):
             cur_inp = num(total.get("inputTokens"))
-            return prev_inp is None or cur_inp >= prev_inp
+            cur_out = num(total.get("outputTokens"))
+            if (prev_inp is not None and cur_inp < prev_inp) or (prev_out is not None and cur_out < prev_out):
+                return False
+            ev_model = model_of(ev_at)
+            if model_of(t) != ev_model:
+                return False
+            # Also reject recovery if the thread ran another model strictly between ev_at and t.
+            if any(ev_at < rt <= t + 1 and m != ev_model for rt, m in thread_runs):
+                return False
+            return True
     return False
 
 
-def codex_usage(series: list, start: float, end: float, model_of, skip_first: bool = False) -> tuple[dict, bool]:
+def codex_usage(series: list, start: float, end: float, model_of, skip_first: bool = False,
+                exclusive_end: bool = False) -> tuple[dict, bool]:
     """model -> tokens: the rise of a Codex thread's cumulative counts inside the span, each rise under
     the model its thread ran at that time (a fall is a new session); and whether a count before the
     span was seen. Without one, the first count in the span is taken whole, or, with skip_first (a
@@ -484,7 +548,7 @@ def codex_usage(series: list, start: float, end: float, model_of, skip_first: bo
         if at < start:
             baseline = True
             continue
-        if at > end:
+        if (at >= end) if exclusive_end else (at > end):
             break
         if skip_first and not baseline and i == 0:
             continue   # its count holds what the thread did before the run: a baseline, not this run's use
@@ -496,7 +560,8 @@ def codex_usage(series: list, start: float, end: float, model_of, skip_first: bo
     return out, baseline
 
 
-def opencode_usage(sessions: set[str], start: float, end: float) -> tuple[dict, set, set, set]:
+def opencode_usage(sessions: set[str], start: float, end: float,
+                   exclusive_end: bool = False) -> tuple[dict, set, set, set]:
     """OpenCode session ID -> {model: tokens} for its assistant messages inside the span, each under its
     own model (session_message, else the older message table); the sessions counted by their whole-session
     totals (no per-message records, and the session lies inside the run); those left out (no
@@ -532,7 +597,7 @@ def opencode_usage(sessions: set[str], start: float, end: float) -> tuple[dict, 
                     raise TypeError
             except (TypeError, ValueError):
                 row_time = stamp(row_at) if isinstance(row_at, (int, float)) and not isinstance(row_at, bool) else None
-                if row_time is not None and not (start <= row_time <= end):
+                if row_time is not None and not _in_span(row_time, start, end, exclusive_end):
                     continue   # a record it can't read, but from outside the run: it changes nothing here
                 unreadable.add(sid)   # a record it can't read: the session's figure is partial
                 continue
@@ -547,7 +612,7 @@ def opencode_usage(sessions: set[str], start: float, end: float) -> tuple[dict, 
             except (TypeError, ValueError, AttributeError):
                 unreadable.add(sid)   # a usage record with no readable time: the session's figure is partial
                 continue
-            if not (start <= at <= end):
+            if not _in_span(at, start, end, exclusive_end):
                 continue   # outside the run, readable or not: it changes nothing here
             try:
                 t = d["tokens"]
@@ -574,7 +639,7 @@ def opencode_usage(sessions: set[str], start: float, end: float) -> tuple[dict, 
                               "time_created, time_updated from session_v2 where id = ?", (sid,)).fetchone()
         except sqlite3.Error:
             row = None
-        if row and not (start <= (stamp(row[6]) or 0) and (stamp(row[7]) or float("inf")) <= end):
+        if row and not (start <= (stamp(row[6]) or 0) and ((stamp(row[7]) or float("inf")) < end if exclusive_end else (stamp(row[7]) or float("inf")) <= end)):
             outside.add(sid)   # its totals can't be bounded to the run: not counted
             continue
         if row:
@@ -1106,7 +1171,8 @@ def _read_ag_db(path: Path, db_key: str) -> dict:
     return {"ok": True, "records": records, "malformed": len(malformed_times), "malformed_times": malformed_times, "error": None}
 
 
-def antigravity_usage(rows: list[dict], natives: dict, start: float, end: float) -> dict:
+def antigravity_usage(rows: list[dict], natives: dict, start: float, end: float,
+                      exclusive_end: bool = False) -> dict:
     """Read Antigravity conversation DBs for the run's threads, deduplicate by merge IDs across tables
     and threads in deterministic order, and return usage plus completeness flags."""
     out: dict = defaultdict(lambda: defaultdict(zero))
@@ -1176,9 +1242,9 @@ def antigravity_usage(rows: list[dict], natives: dict, start: float, end: float)
             res = _read_ag_db(path, str(key))
             cached[key] = res
             db_owner[key] = tid
-            in_span_mal = [ts for ts in res["malformed_times"] if ts is None or start <= ts <= end]
+            in_span_mal = [ts for ts in res["malformed_times"] if ts is None or _in_span(ts, start, end, exclusive_end)]
             for ts in in_span_mal:
-                malformed_events.append({"at": ts, "thread": tid, "source": "antigravity"})
+                malformed_events.append({"at": ts, "thread": tid, "source": "antigravity", "native": None})
             if not res["ok"]:
                 msg = res["error"] or "Antigravity conversation database couldn't be read"
                 if msg not in errors[tid]:
@@ -1239,7 +1305,7 @@ def antigravity_usage(rows: list[dict], natives: dict, start: float, end: float)
             output = max(output, o["output"])
         if inp + cache_read + cache_write + output == 0:
             continue
-        in_span = start <= best_ts <= end
+        in_span = _in_span(best_ts, start, end, exclusive_end)
         if best_ts_pri < 3:
             if in_span:
                 approx_in.add(owner_tid)
@@ -1472,27 +1538,37 @@ def is_reviewer_thread(tid: str, title: str, gate_threads: set[str]) -> bool:
     return bool(REVIEW.search(title or ""))
 
 
-def is_claude_subagent(r: dict, threads: dict, natives: dict, runs: dict, claude_logged: set[str],
-                       wanted: set[str], gate_threads: set[str]) -> bool:
-    """Whether a Claude child thread with no separate provider session/log of its own is a Claude Code
-    native subagent mirrored by T3 under a verified Claude accounting ancestor (whose Claude log already
-    includes its tokens), whatever its thread ID format."""
-    tid = r["thread"]
-    if r["role"] in ("orchestrator", "task") or tid in gate_threads or GATE_THREAD_ID.search(unquote(tid)):
+def _is_mirrored_claude_candidate(tid: str, t: dict, natives: dict, runs: dict,
+                                  gate_threads: set[str], claude_logged: set[str] | None = None) -> bool:
+    """One shared predicate for whether tid has the metadata shape of a mirrored Claude Code native
+    subagent (no separate provider session/run/log, not delegated/forked/review-gate)."""
+    if tid in gate_threads or GATE_THREAD_ID.search(unquote(tid)) or tid.startswith("thread:delegated-task:"):
         return False
-    if r["harness"] not in ("claude", "claude-api") and not tid.startswith("thread:provider:claudeAgent:native-thread:"):
+    harness = harness_of(t.get("instance"))
+    if harness not in ("claude", "claude-api") and not tid.startswith("thread:provider:claudeAgent:native-thread:"):
         return False
-    if tid.startswith("thread:delegated-task:") or tid in claude_logged or natives.get(tid) or runs.get(tid):
+    if (claude_logged is not None and tid in claude_logged) or natives.get(tid) or runs.get(tid):
         return False
-    t = threads.get(tid) or {}
     if t.get("active_provider_thread") or t.get("relationship") == "fork":
         return False
     src = t.get("creation_source")
-    if src is not None and src != "provider":
+    return src is None or src == "provider"
+
+
+def is_claude_subagent(r: dict, threads: dict, natives: dict, runs: dict, claude_logged: set[str],
+                       claude_in_span: set[str], wanted: set[str], gate_threads: set[str],
+                       task_threads: set[str], orchestrator: str | None) -> bool:
+    """Whether a Claude child thread with no separate provider session/log of its own is a Claude Code
+    native subagent mirrored by T3 under a verified in-span Claude accounting ancestor (whose Claude
+    log in this span already includes its tokens), whatever its thread ID format."""
+    tid = r["thread"]
+    if r["role"] in ("orchestrator", "task"):
         return False
-    # Climb ancestry through Claude threads (or a parent that logged Claude usage before switching provider);
-    # require a verified Claude accounting ancestor inside wanted so a non-Claude parent (e.g. Codex) never
-    # marks a Claude child as included without Claude accounting.
+    t = threads.get(tid) or {}
+    if not _is_mirrored_claude_candidate(tid, t, natives, runs, gate_threads, claude_logged):
+        return False
+    # Climb through nested mirrored subagent candidates until the nearest concrete ancestor; require
+    # that concrete ancestor to be in wanted AND have actual Claude usage logged in this span.
     parent = t.get("parent")
     seen = {tid}
     while parent and parent not in seen:
@@ -1500,17 +1576,21 @@ def is_claude_subagent(r: dict, threads: dict, natives: dict, runs: dict, claude
         pt = threads.get(parent)
         if not pt:
             return False
-        is_claude_acct = harness_of(pt.get("instance")) in ("claude", "claude-api") or parent in claude_logged
-        if not is_claude_acct:
-            return False
-        if parent in wanted:
+        if parent in wanted and parent in claude_in_span:
             return True
+        # Only climb through an intermediate node if it is itself a mirrored Claude candidate (not a
+        # top-level task/orchestrator or a concrete non-Claude/delegated thread with no Claude log here).
+        if parent in task_threads or parent == orchestrator:
+            return False
+        if not _is_mirrored_claude_candidate(parent, pt, natives, runs, gate_threads, claude_logged):
+            return False
         parent = pt.get("parent")
     return False
 
 
 def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, tasks: dict,
-            since: float | None = None, exclusive_end: bool = False) -> dict:
+            since: float | None = None, exclusive_end: bool = False,
+            round_tasks: set[str] | None = None, round_lo: float | None = None) -> dict:
     """Every thread's tokens between start and end. Reviewers and helpers are found among the threads created
     from since (the run's start, for a round) on, so one started in an earlier round still counts its tokens."""
     threads, natives, runs = load_threads(userdata() / "statev2.sqlite")
@@ -1538,9 +1618,7 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
                 continue   # a thread from another run on the same parent
             ct = threads[child]
             is_mirrored_claude = (ct.get("creation_source") == "provider"
-                                  and harness_of(ct.get("instance")) in ("claude", "claude-api")
-                                  and not natives.get(child) and not runs.get(child) and not ct.get("active_provider_thread")
-                                  and child not in gate_threads and not GATE_THREAD_ID.search(unquote(child)))
+                                  and _is_mirrored_claude_candidate(child, ct, natives, runs, gate_threads))
             role_child = "helper" if is_mirrored_claude else ("reviewer" if is_reviewer_thread(child, ct["title"], gate_threads) else "helper")
             add(child, owner, role_child)
 
@@ -1554,23 +1632,52 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
     scan = scan_t3_logs(wanted, codex_natives)
     claude_logged = {app for _, app, _, _ in scan["claude"]}
     claude, claude_mal = claude_usage(scan["claude"], start, end, exclusive_end=exclusive_end)
-    scan_mal = [ev for ev in scan["malformed_events"] if ev["at"] is None or _in_span(ev["at"], start, end, exclusive_end)]
+    claude_in_span = {app for app, _ in claude}
     oc_sessions = {n: r["thread"] for r in rows for d, n in natives.get(r["thread"], []) if d == "opencode"}
-    opencode, whole, outside, unreadable = opencode_usage(set(oc_sessions), start, end)
-    ag = antigravity_usage(rows, natives, start, end)
-    malformed_events = scan_mal + claude_mal + ag["malformed_events"]
+    opencode, whole, outside, unreadable = opencode_usage(set(oc_sessions), start, end, exclusive_end=exclusive_end)
+    ag = antigravity_usage(rows, natives, start, end, exclusive_end=exclusive_end)
+
+    # Single attribution predicate for BOTH malformed counts and per-thread incomplete flags:
+    # in whole-run mode, keep in-span and untimestamped events; in round-scoped mode, keep events
+    # placed in the round by timestamp or untimestamped events belonging to a round-owned thread.
+    round_owned: set[str] | None = None
+    if round_tasks is not None:
+        lo_bound = (start - 60) if round_lo is None else round_lo
+        round_owned = {
+            r["thread"] for r in rows
+            if r["owner"] in round_tasks
+            or (threads.get(r["thread"], {}).get("created") is not None
+                and _in_span(threads[r["thread"]]["created"], lo_bound, end, exclusive_end))
+        }
+
+    def ev_in_scope(ev: dict) -> bool:
+        ev_at, ev_tid = ev.get("at"), ev.get("thread")
+        if ev_at is not None:
+            return _in_span(ev_at, start, end, exclusive_end)
+        if round_owned is None:
+            return True
+        return ev_tid is not None and ev_tid in round_owned
+
+    malformed_events = [ev for ev in (scan["malformed_events"] + claude_mal + ag["malformed_events"]) if ev_in_scope(ev)]
     malformed = len(malformed_events)
     claude_malformed_threads: set[str] = set()
     codex_malformed_threads: set[str] = set()
-    for ev in scan_mal + claude_mal:
+    ag_malformed_threads: set[str] = set()
+    for ev in malformed_events:
         tid_ev = ev.get("thread")
         if not tid_ev:
             continue
-        if ev.get("source") == "claude":
+        src_ev = ev.get("source")
+        if src_ev == "claude":
             claude_malformed_threads.add(tid_ev)
-        elif ev.get("source") == "codex":
+        elif src_ev == "antigravity":
+            ag_malformed_threads.add(tid_ev)
+        elif src_ev == "codex":
             native_ev = ev.get("native")
-            if not _codex_recovered(scan["codex"].get(native_ev, []) if native_ev else [], ev.get("at"), end, exclusive_end):
+            row_model = threads.get(tid_ev, {}).get("model")
+            model_fn = lambda at, app=tid_ev, fallback=row_model: model_at(app, at, threads, runs) or fallback or "unknown"
+            if not _codex_recovered(scan["codex"].get(native_ev, []) if native_ev else [],
+                                    ev.get("at"), end, model_fn, runs.get(tid_ev, []), exclusive_end):
                 codex_malformed_threads.add(tid_ev)
 
     def flag(l: dict, why: str) -> None:
@@ -1606,7 +1713,7 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
                 older = created is not None and created < start - 60
                 by_model, baseline = codex_usage(scan["codex"][native], start, end,
                                                  lambda at, app=app: model_at(app, at, threads, runs) or r["model"] or "unknown",
-                                                 skip_first=older)
+                                                 skip_first=older, exclusive_end=exclusive_end)
                 for model, tokens in by_model.items():
                     mine.append(line(r, model, tokens))
                 if older and not baseline:
@@ -1636,7 +1743,7 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
             if r["thread"] in codex_malformed_threads:
                 for l in mine:
                     flag(l, "some of Codex's records for it couldn't be read")
-            if r["thread"] in ag["malformed_threads"]:
+            if r["thread"] in ag_malformed_threads:
                 for l in mine:
                     flag(l, "some of Antigravity's records for it couldn't be read")
             if r["thread"] in ag["approx_in"]:
@@ -1653,7 +1760,7 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
         if mine and first is not None and first > max(start, created or start) + 60:
             for l in mine:
                 flag(l, "T3's logs for it begin after the run's start (rotated away): earlier turns are missing")
-        ag_issue = bool(ag["errors"].get(r["thread"]) or r["thread"] in ag["malformed_threads"]
+        ag_issue = bool(ag["errors"].get(r["thread"]) or r["thread"] in ag_malformed_threads
                         or r["thread"] in ag["approx_out"] or r["thread"] in ag["shared"])
         oc_issue = any(app == r["thread"] and (sid in unreadable or sid in outside) for sid, app in oc_sessions.items())
         if not mine and not ag_issue and not oc_issue and any(app == r["thread"] and sid in opencode and not opencode[sid] for sid, app in oc_sessions.items()):
@@ -1668,14 +1775,14 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
             continue
         if mine:
             lines += mine
-        elif is_claude_subagent(r, threads, natives, runs, claude_logged, wanted, gate_threads):
+        elif is_claude_subagent(r, threads, natives, runs, claude_logged, claude_in_span, wanted, gate_threads, task_threads, orchestrator):
             # a subagent Claude Code ran inside a task: T3 mirrors it as a thread, and its tokens are
             # already in its parent's result figures
             lines.append(dict(r, tokens=None, usd=None, included=True, basis="in its parent's Claude figures (a Claude Code subagent)", billed=False))
         else:
             why = ("its harness keeps no token counts that can be read" if r["harness"] == "copilot"
                    else "; ".join(ag["errors"][r["thread"]]) if ag["errors"].get(r["thread"])
-                   else "Antigravity's records for it couldn't be read" if r["thread"] in ag["malformed_threads"]
+                   else "Antigravity's records for it couldn't be read" if r["thread"] in ag_malformed_threads
                    else f"its conversation's records are counted under {ag['shared'][r['thread']]}" if r["thread"] in ag["shared"]
                    else "Antigravity kept no timestamp for its records and the conversation's start or file time fell outside the run" if r["thread"] in ag["approx_out"]
                    else "Antigravity conversation database not found" if r["harness"] == "antigravity"
@@ -1996,7 +2103,7 @@ def round_only(data: dict, chosen: dict, own: str | None, created: dict, statuse
                     l.pop("reported_usd", None)
             kept.append(l)
             continue
-        if l["owner"] in others and not (used(l) or (born(l) is not None and lo <= born(l) <= hi)):
+        if l["owner"] in others and not (used(l) or (born(l) is not None and _in_span(born(l), lo, hi, bool(chosen.get("exclusive_end"))))):
             continue
         if not used(l) and born(l) is not None and born(l) < lo and l["owner"] not in mine:
             continue   # started before the round and didn't work in it, whatever its line says
@@ -2004,21 +2111,11 @@ def round_only(data: dict, chosen: dict, own: str | None, created: dict, statuse
     data["lines"] = kept
     missing = {c: [t for t in ids if t in mine or reaches(t)] for c, ids in (data.get("computers_missing") or {}).items()}
     data["computers_missing"] = {c: ids for c, ids in missing.items() if ids}
-    # Attribute malformed log records to this round ONLY when their timestamp or thread ID actually places them here.
-    round_owned_threads = {
-        l["thread"] for l in kept
-        if l["owner"] in mine or (born(l) is not None and lo <= born(l) <= hi)
-    }
+    # Malformed events for local threads were already filtered in collect() via the same round-ownership
+    # predicate used for per-thread incomplete flags; add remote computer malformed counts only when that
+    # computer's span lies inside this round and at least one of its lines stayed in the round.
     kept_computers = {l.get("computer") for l in kept if l.get("computer") not in (None, own)}
-    excl_end = bool(chosen.get("exclusive_end"))
-    round_mal = 0
-    for ev in data.get("_malformed_events") or []:
-        ev_at, ev_tid = ev.get("at"), ev.get("thread")
-        if ev_at is not None:
-            if _in_span(ev_at, chosen["start"], chosen["end"], excl_end):
-                round_mal += 1
-        elif ev_tid is not None and ev_tid in round_owned_threads:
-            round_mal += 1
+    round_mal = len(data.get("_malformed_events") or [])
     for comp, count in (data.get("_remote_malformed") or {}).items():
         if comp not in kept_computers:
             continue
@@ -2116,7 +2213,8 @@ def main(argv: list[str]) -> int:
     if chosen:
         try:
             part = collect(run_dir, orchestrator, chosen["start"], chosen["end"], tasks, since=start,
-                           exclusive_end=bool(chosen.get("exclusive_end")))
+                           exclusive_end=bool(chosen.get("exclusive_end")),
+                           round_tasks=set(chosen["tasks"]), round_lo=chosen["start"] - 60)
         except (sqlite3.Error, OSError) as e:
             print(f"run-costs: T3 Code's records at {userdata()} can't be read ({e}); this works only for a run under T3", file=sys.stderr)
             return 2

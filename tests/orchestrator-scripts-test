@@ -6872,6 +6872,281 @@ for tid in ("thread:delegated-task:command%3Amcp%3A1%3Adelegate-task%3Amissing-d
 assert by_tid["thread:subagent:under-switched-cl"].get("included") is True, by_tid["thread:subagent:under-switched-cl"]
 EOF
 
+# Round-2 blocker regressions (strict counter validation & Codex model-change/providerSessionId recovery,
+# unified half-open boundary across Codex/OpenCode/Antigravity, span-scoped verified Claude ancestry &
+# nested negative chain, and unified round-ownership predicate for untimestamped malformed records):
+rc2="$work/r2-costs"
+mkdir -p "$rc2/t3/logs/provider" "$rc2/t3/providers/antigravity/p1/antigravity-acp/conversations" "$rc2/run"
+python3 -I - "$rc2" <<'EOF'
+import json, os, sqlite3, sys
+from datetime import datetime
+from urllib.parse import quote
+root = sys.argv[1]
+t3 = os.path.join(root, "t3")
+convs = os.path.join(t3, "providers/antigravity/p1/antigravity-acp/conversations")
+db = sqlite3.connect(os.path.join(t3, "statev2.sqlite"))
+db.execute("create table orchestration_v2_projection_threads (thread_id text, payload_json text)")
+db.execute("create table orchestration_v2_projection_provider_threads (thread_id text, payload_json text)")
+db.execute("create table orchestration_v2_projection_runs (thread_id text, requested_at text, payload_json text)")
+
+def add_t(tid, title, inst, model, parent=None, created="2026-11-10T00:10:00Z", native=None, driver=None, src=None, rel=None):
+    p = {"title": title, "providerInstanceId": inst, "modelSelection": {"model": model},
+         "lineage": {"parentThreadId": parent}, "createdAt": created}
+    if src is not None: p["creationSource"] = src
+    if rel is not None: p["lineage"]["relationshipToParent"] = rel
+    db.execute("insert into orchestration_v2_projection_threads values (?, ?)", (tid, json.dumps(p)))
+    if native:
+        db.execute("insert into orchestration_v2_projection_provider_threads values (?, ?)",
+                   (tid, json.dumps({"nativeThreadRef": {"driver": driver, "nativeId": native}})))
+
+def add_run(tid, at_iso, model):
+    db.execute("insert into orchestration_v2_projection_runs values (?, ?, ?)",
+               (tid, at_iso, json.dumps({"modelSelection": {"model": model}})))
+
+# Orchestrator + Round 1 task A (Claude in R1, follow-up in R2) + Round 2 task C + boundary threads
+add_t("orch-2", "Orchestrator", "claudeAgent", "claude-opus-5-5", created="2026-11-10T00:00:00Z")
+add_t("task-a", "A", "claudeAgent", "claude-opus-5-5", created="2026-11-10T00:10:00Z")
+add_t("task-c", "C", "claudeAgent", "claude-opus-5-5", created="2026-11-10T03:05:00Z")
+# Boundary test threads (owned by R1 task A, active at exact 03:00:00Z touching boundary)
+add_t("cx-bound", "A review (Bound)", "codex", "gpt-6.2-sol", parent="task-a", created="2026-11-10T00:20:00Z", native="nat-bound", driver="codex", src="mcp")
+add_t("oc-bound", "A helper oc", "opencode", "opencode/glm-5.3-flash-free", parent="task-a", created="2026-11-10T00:20:00Z", native="ses-bound", driver="opencode", src="mcp")
+add_t("ag-bound", "A helper ag", "antigravity", "gemini-4-neon", parent="task-a", created="2026-11-10T00:20:00Z", native="ag-bound", driver="antigravity", src="mcp")
+# Codex reviewer in R2 whose malformed log line carries providerSessionId AND recovers cleanly on same model
+add_t("cx-rec-ok", "C review (RecOK)", "codex", "gpt-6.2-sol", parent="task-c", created="2026-11-10T03:10:00Z", native="nat-rec-ok", driver="codex", src="mcp")
+# Span-scoped ancestry: parent with Claude usage ONLY in R1 (and Codex in R2) + Claude subagent created in R2
+add_t("r1-only-cl", "A helper R1CL", "claudeAgent", "claude-opus-5-5", parent="task-a", created="2026-11-10T00:30:00Z", native="nat-r1-only", driver="codex", src="mcp")
+add_t("thread:subagent:r2-under-r1cl", "Explore R2", "claudeAgent", "claude-haiku-5-5", parent="r1-only-cl", created="2026-11-10T03:20:00Z", src="provider", rel="subagent")
+# Nested negative chain: codex-parent -> cl-mid -> cl-grand (BOTH must stay uncounted!)
+add_t("cx-par", "C review (Par)", "codex", "gpt-6.2-sol", parent="task-c", created="2026-11-10T03:12:00Z", native="nat-cx-par", driver="codex", src="mcp")
+add_t("cl-mid", "Mid child", "claudeAgent", "claude-haiku-5-5", parent="cx-par", created="2026-11-10T03:13:00Z", src="provider", rel="subagent")
+add_t("cl-grand", "Grand child", "claudeAgent", "claude-haiku-5-5", parent="cl-mid", created="2026-11-10T03:14:00Z", src="provider", rel="subagent")
+db.commit()
+
+# OpenCode DB: one message at 01:00Z (R1) and one at exact 03:00:00Z (R2 ONLY under half-open [00:00, 03:00)!)
+T_0100 = 1794272400
+T_0300 = 1794279600
+oc = sqlite3.connect(os.path.join(root, "opencode.db"))
+oc.execute("create table session_message (id text, session_id text, type text, time_created int, data text)")
+for mid, ts, inp in (("m1", T_0100 * 1000, 100), ("m2", T_0300 * 1000, 500)):
+    oc.execute("insert into session_message values (?, 'ses-bound', 'assistant', ?, ?)", (mid, ts, json.dumps({
+        "time": {"created": ts}, "model": {"id": "glm-5.3-flash-free", "providerID": "opencode"},
+        "tokens": {"input": inp, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}})))
+oc.commit(); oc.close()
+
+# Antigravity DB: one valid generation at 01:00Z, one valid generation at exact 03:00:00Z, AND one
+# malformed step blob timestamped at exact 03:00:00Z -> usage, incomplete flag, and skipped count ALL
+# belong ONLY to Round 2 (never Round 1)!
+def enc_v(v):
+    out = bytearray()
+    while True:
+        b = v & 0x7F; v >>= 7
+        out.append(b | 0x80 if v else b)
+        if not v: return bytes(out)
+pb_v = lambda f, v: enc_v((f << 3) | 0) + enc_v(v)
+pb_b = lambda f, p: enc_v((f << 3) | 2) + enc_v(len(p)) + (p.encode() if isinstance(p, str) else p)
+def ag_row(inp, req, ts):
+    return pb_b(1, pb_v(3, 1532) + pb_b(4, pb_v(1, 1532) + pb_v(2, inp) + pb_v(3, 0) + pb_b(11, req))
+                + pb_b(9, pb_b(4, pb_v(1, ts))) + pb_b(19, "gemini-4-neon"))
+agdb = sqlite3.connect(os.path.join(convs, "ag-bound.db"))
+agdb.execute("create table gen_metadata (idx integer primary key, data blob)")
+agdb.execute("create table steps (idx integer primary key, metadata blob)")
+agdb.execute("create table trajectory_metadata_blob (id text primary key, data blob)")
+agdb.execute("insert into gen_metadata values (0, ?)", (ag_row(100, "req-b1", T_0100),))
+agdb.execute("insert into gen_metadata values (1, ?)", (ag_row(400, "req-b2", T_0300),))
+agdb.execute("insert into steps values (0, ?)", (pb_b(8, pb_v(1, T_0300)) + pb_b(28, b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"),))
+agdb.commit(); agdb.close()
+
+def cl_line(at, tid, uid, inp, out=0):
+    return f"[{at}] NTIVE: " + json.dumps({
+        "provider": "claudeAgent",
+        "providerSessionId": f"provider-session:provider-instance:claudeAgent:thread:{quote(tid, safe='')}:s1",
+        "event": {"payload": {"uuid": uid, "total_cost_usd": 1.0, "model_usage_since_last_result": {
+            "claude-opus-5-5": {"inputTokens": inp, "outputTokens": out, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}}}}})
+
+def cx_line(at, native, inp, out=0, tid_sess=None):
+    rec = {"provider": "codex",
+           "event": {"payload": {"method": "thread/tokenUsage/updated",
+                                 "params": {"threadId": native, "tokenUsage": {"total": {
+                                     "inputTokens": inp, "cachedInputTokens": 0, "cacheWriteInputTokens": 0, "outputTokens": out}}}}}}
+    if tid_sess:
+        rec["providerSessionId"] = f"provider-session:provider-instance:codex:thread:{quote(tid_sess, safe='')}:s1"
+    return f"[{at}] NTIVE: " + json.dumps(rec)
+
+log = [
+    "[2026-11-10T00:00:00.000Z] INFO: provider log started",
+    cl_line("2026-11-10T00:30:00.000Z", "orch-2", "o1", 500),
+    cl_line("2026-11-10T00:40:00.000Z", "task-a", "a1", 2000),
+    cl_line("2026-11-10T00:50:00.000Z", "r1-only-cl", "r1cl", 300),
+    # Codex cx-bound: valid at 01:00 (200), malformed at 02:50, valid at exact 03:00:00Z (900)
+    # -> In R1 [00:00, 03:00): 03:00 is EXCLUDED so R1 sees 200 AND 02:50 is NOT recovered in R1!
+    # -> In R2 [03:00, 06:00]: 03:00 delta (700) belongs to R2 ONLY!
+    cx_line("2026-11-10T01:00:00.000Z", "nat-bound", 200),
+    '[2026-11-10T02:50:00.000Z] NTIVE: ' + json.dumps({
+        "provider": "codex", "providerSessionId": "provider-session:provider-instance:codex:thread:cx-bound:s1",
+        "event": {"payload": {"method": "thread/tokenUsage/updated",
+                              "params": {"threadId": "nat-bound", "tokenUsage": {"total": None}}}}}),
+    cx_line("2026-11-10T03:00:00.000Z", "nat-bound", 900),
+    # Round 2 turns (orch 500, task-a follow-up 200, task-c 2000, cx-rec-ok 1000, cx-par 300)
+    cl_line("2026-11-10T03:10:00.000Z", "orch-2", "o2", 500),
+    cl_line("2026-11-10T03:15:00.000Z", "task-a", "a2", 200),
+    cl_line("2026-11-10T03:20:00.000Z", "task-c", "c1", 2000),
+    cx_line("2026-11-10T03:22:00.000Z", "nat-r1-only", 100),   # R2 Codex usage on parent that only logged Claude in R1
+    cx_line("2026-11-10T03:25:00.000Z", "nat-cx-par", 300),
+    # cx-rec-ok: valid at 03:30, malformed WITH providerSessionId at 03:35 (must classify as codex, NOT claude!), valid at 03:40 (recovers!)
+    cx_line("2026-11-10T03:30:00.000Z", "nat-rec-ok", 400, tid_sess="cx-rec-ok"),
+    '[2026-11-10T03:35:00.000Z] NTIVE: {"provider":"codex","providerSessionId":"provider-session:provider-instance:codex:thread:cx-rec-ok:s1","event":{"payload":{"method":"thread/tokenUsage/updated","params":{"threadId":"nat-rec-ok","broken":',
+    cx_line("2026-11-10T03:40:00.000Z", "nat-rec-ok", 1000, tid_sess="cx-rec-ok"),
+    # Untimestamped malformed Claude line on Round 1 thread task-a (which ALSO has the 03:15 follow-up in R2!):
+    # -> belongs to Round 1 (and whole run), must NOT leak into Round 2's malformed count OR incomplete flags!
+    'NTIVE: {"provider":"claudeAgent","providerSessionId":"provider-session:provider-instance:claudeAgent:thread:task-a:s1","total_cost_usd":broken',
+]
+open(os.path.join(t3, "logs/provider/events.r2.log"), "w").write("\n".join(log) + "\n")
+
+prices = {"fetchedAtMs": 1794345905354, "document": {
+    "claude-opus-5-5": {"input_cost_per_token": 1e-03, "output_cost_per_token": 1e-02},
+    "gpt-6.2-sol": {"input_cost_per_token": 1e-03, "output_cost_per_token": 1e-02},
+    "gpt-6.1-terra": {"input_cost_per_token": 5e-04, "output_cost_per_token": 5e-03},
+    "gemini/gemini-4-neon": {"input_cost_per_token": 1e-03, "output_cost_per_token": 1e-02},
+    "glm-5.3-flash": {"input_cost_per_token": 1e-03, "output_cost_per_token": 1e-02},
+}}
+json.dump(prices, open(os.path.join(t3, "usage-model-rates.json"), "w"))
+json.dump({"started": "2026-11-10T00:00:00Z", "finished": "2026-11-10T06:00:00Z", "orchestrator_thread": "orch-2",
+           "tasks": {"A": {"thread": "task-a", "status": "merged"}, "C": {"thread": "task-c", "status": "merged"}}},
+          open(os.path.join(root, "run", "watch.json"), "w"))
+local = lambda iso: datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+facts = {
+    "title": "R2 Regressions", "orchestrator": "Claude Code (T3) · Opus 5.5 (High)",
+    "integration": {"branch": "main", "head": "2222222"},
+    "run": {"start": local("2026-11-10T00:00:00Z"), "end": local("2026-11-10T06:00:00Z"), "level": "high", "worked_minutes": 20, "wakes": 4},
+    "costs": {"file": "costs-r2.json"},
+    "rounds": [
+        {"n": 1, "title": "R1", "start": local("2026-11-10T00:00:00Z"), "end": local("2026-11-10T03:00:00Z")},
+        {"n": 2, "title": "R2", "start": local("2026-11-10T03:00:00Z"), "end": local("2026-11-10T06:00:00Z")},
+    ],
+    "tasks": [
+        {"id": "A", "name": "A", "level": "high", "status": "merged", "first_wave": True,
+         "launched": local("2026-11-10T00:10:00Z"), "ended": local("2026-11-10T02:55:00Z"), "worked_minutes": 80},
+        {"id": "C", "name": "C", "level": "high", "status": "merged", "first_wave": True,
+         "launched": local("2026-11-10T03:05:00Z"), "ended": local("2026-11-10T05:50:00Z"), "worked_minutes": 80},
+    ],
+}
+json.dump(facts, open(os.path.join(root, "run", "facts.json"), "w"))
+EOF
+T3_USERDATA="$rc2/t3" OPENCODE_DB="$rc2/opencode.db" env -u ANTIGRAVITY_CONVERSATIONS_DIR "$scripts/run-costs" "$rc2/run" --round 1 --json "$rc2/run/costs-r1.json" > /dev/null
+T3_USERDATA="$rc2/t3" OPENCODE_DB="$rc2/opencode.db" env -u ANTIGRAVITY_CONVERSATIONS_DIR "$scripts/run-costs" "$rc2/run" --round 2 --json "$rc2/run/costs-r2.json" > /dev/null
+python3 -I - "$rc2" <<'EOF'
+import json, os, sys
+root = sys.argv[1]
+d1 = json.load(open(os.path.join(root, "run", "costs-r1.json")))
+d2 = json.load(open(os.path.join(root, "run", "costs-r2.json")))
+r1_by = {l["thread"]: l for l in d1["round"]["lines"]}
+r2_by = {l["thread"]: l for l in d2["round"]["lines"]}
+whole_by = {l["thread"]: l for l in d2["lines"]}
+
+# 1. Unified half-open [00:00, 03:00) vs [03:00, 06:00]: 03:00:00Z belongs ONLY to Round 2 across Codex, OpenCode, Antigravity!
+assert r1_by["cx-bound"]["tokens"]["input"] == 200 and "some of Codex's records" in (r1_by["cx-bound"].get("missing") or ""), r1_by["cx-bound"]
+assert r2_by["cx-bound"]["tokens"]["input"] == 700 and not r2_by["cx-bound"].get("missing"), r2_by["cx-bound"]
+assert r1_by["oc-bound"]["tokens"]["input"] == 100 and r2_by["oc-bound"]["tokens"]["input"] == 500, (r1_by["oc-bound"], r2_by["oc-bound"])
+assert r1_by["ag-bound"]["tokens"]["input"] == 100 and not r1_by["ag-bound"].get("missing"), r1_by["ag-bound"]
+assert r2_by["ag-bound"]["tokens"]["input"] == 400 and "some of Antigravity's records" in (r2_by["ag-bound"].get("missing") or ""), r2_by["ag-bound"]
+
+# 2. Codex malformed line WITH providerSessionId classified as codex and recovered by 03:40 valid snapshot -> clean!
+assert r2_by["cx-rec-ok"]["tokens"]["input"] == 1000 and not r2_by["cx-rec-ok"].get("missing"), r2_by["cx-rec-ok"]
+
+# 3. Untimestamped malformed Claude line on R1 task-a: counted & flagged in R1, NOT in R2 (even though task-a had a follow-up in R2!)
+assert "some of Claude's records" in (r1_by["task-a"].get("missing") or ""), r1_by["task-a"]
+assert r2_by["task-a"]["tokens"]["input"] == 200 and not r2_by["task-a"].get("missing"), r2_by["task-a"]
+assert d1["round"]["totals"]["malformed"] == 2, d1["round"]["totals"]   # 02:50 cx-bound + untimestamped task-a (NOT 03:00 ag-bound!)
+assert d2["round"]["totals"]["malformed"] == 2, d2["round"]["totals"]   # 03:00 ag-bound + 03:35 recovered cx-rec-ok!
+
+# 4. Span-scoped Claude ancestry + nested negative chain:
+#    - r2-under-r1cl is NOT included in R2 (parent logged Claude ONLY in R1!), IS included in whole run
+#    - BOTH cl-mid AND cl-grand stay NOT included (uncounted)!
+assert not r2_by["thread:subagent:r2-under-r1cl"].get("included") and r2_by["thread:subagent:r2-under-r1cl"]["usd"] is None, r2_by["thread:subagent:r2-under-r1cl"]
+assert whole_by["thread:subagent:r2-under-r1cl"].get("included") is True, whole_by["thread:subagent:r2-under-r1cl"]
+for tid in ("cl-mid", "cl-grand"):
+    assert not r2_by[tid].get("included") and r2_by[tid]["usd"] is None and r2_by[tid].get("missing"), (tid, r2_by[tid])
+EOF
+
+# Now test strict validation & model-change rejection + restored untimestamped Round-2-owned thread attribution:
+python3 -I - "$rc2" <<'EOF'
+import json, os, sqlite3, sys
+root = sys.argv[1]
+t3 = os.path.join(root, "t3")
+db = sqlite3.connect(os.path.join(t3, "statev2.sqlite"))
+def add_t(tid, title, inst, model, parent, created, native=None, driver=None):
+    db.execute("insert into orchestration_v2_projection_threads values (?, ?)", (tid, json.dumps({
+        "title": title, "providerInstanceId": inst, "modelSelection": {"model": model},
+        "lineage": {"parentThreadId": parent}, "createdAt": created, "creationSource": "mcp"})))
+    if native:
+        db.execute("insert into orchestration_v2_projection_provider_threads values (?, ?)",
+                   (tid, json.dumps({"nativeThreadRef": {"driver": driver, "nativeId": native}})))
+# (a) Codex reviewer with outputTokens: null in recovery snapshot -> MUST NOT recover!
+add_t("cx-null-out", "C review (NullOut)", "codex", "gpt-6.2-sol", "task-c", "2026-11-10T03:50:00Z", "nat-null-out", "codex")
+# (b) Codex reviewer switching model between skipped snapshot (terra) and later valid snapshot (sol) -> MUST NOT recover!
+add_t("cx-mod-chg", "C review (ModChg)", "codex", "gpt-6.1-terra", "task-c", "2026-11-10T03:50:00Z", "nat-mod-chg", "codex")
+db.execute("insert into orchestration_v2_projection_runs values (?, ?, ?)",
+           ("cx-mod-chg", "2026-11-10T03:51:00Z", json.dumps({"modelSelection": {"model": "gpt-6.1-terra"}})))
+db.execute("insert into orchestration_v2_projection_runs values (?, ?, ?)",
+           ("cx-mod-chg", "2026-11-10T03:56:00Z", json.dumps({"modelSelection": {"model": "gpt-6.2-sol"}})))
+# (c) Claude thread with outputTokens: null in modelUsage + wholly non-dict modelUsage -> BOTH flagged!
+add_t("cl-null-out", "C helper nullout", "claudeAgent", "claude-opus-5-5", "task-c", "2026-11-10T03:50:00Z")
+add_t("cl-bad-mu", "C helper badmu", "claudeAgent", "claude-opus-5-5", "task-c", "2026-11-10T03:50:00Z")
+# (d) Round 2 Claude thread with untimestamped malformed line -> counted & flagged in R2, NOT in R1!
+add_t("cl-untime-r2", "C helper untime", "claudeAgent", "claude-opus-5-5", "task-c", "2026-11-10T03:50:00Z")
+db.commit(); db.close()
+
+with open(os.path.join(t3, "logs/provider/events.r2.log"), "a") as f:
+    # (a) cx-null-out: valid 100 -> bad None -> later snapshot with outputTokens: null (NOT valid recovery!)
+    f.write('[2026-11-10T03:52:00.000Z] NTIVE: ' + json.dumps({"provider": "codex", "event": {"payload": {
+        "method": "thread/tokenUsage/updated", "params": {"threadId": "nat-null-out", "tokenUsage": {"total": {"inputTokens": 100, "outputTokens": 10}}}}}}) + '\n')
+    f.write('[2026-11-10T03:54:00.000Z] NTIVE: ' + json.dumps({"provider": "codex", "event": {"payload": {
+        "method": "thread/tokenUsage/updated", "params": {"threadId": "nat-null-out", "tokenUsage": {"total": None}}}}}) + '\n')
+    f.write('[2026-11-10T03:58:00.000Z] NTIVE: ' + json.dumps({"provider": "codex", "event": {"payload": {
+        "method": "thread/tokenUsage/updated", "params": {"threadId": "nat-null-out", "tokenUsage": {"total": {"inputTokens": 500, "outputTokens": None}}}}}}) + '\n')
+    # (b) cx-mod-chg: valid 100 on terra -> bad None on terra (03:54) -> switch to sol (03:56) -> valid 500 on sol (03:58)
+    f.write('[2026-11-10T03:52:00.000Z] NTIVE: ' + json.dumps({"provider": "codex", "event": {"payload": {
+        "method": "thread/tokenUsage/updated", "params": {"threadId": "nat-mod-chg", "tokenUsage": {"total": {"inputTokens": 100, "outputTokens": 10}}}}}}) + '\n')
+    f.write('[2026-11-10T03:54:00.000Z] NTIVE: ' + json.dumps({"provider": "codex", "event": {"payload": {
+        "method": "thread/tokenUsage/updated", "params": {"threadId": "nat-mod-chg", "tokenUsage": {"total": None}}}}}) + '\n')
+    f.write('[2026-11-10T03:58:00.000Z] NTIVE: ' + json.dumps({"provider": "codex", "event": {"payload": {
+        "method": "thread/tokenUsage/updated", "params": {"threadId": "nat-mod-chg", "tokenUsage": {"total": {"inputTokens": 500, "outputTokens": 50}}}}}}) + '\n')
+    # (c) cl-null-out: valid turn + turn with outputTokens: null; cl-bad-mu: wholly non-dict modelUsage
+    f.write('[2026-11-10T03:52:00.000Z] NTIVE: ' + json.dumps({"provider": "claudeAgent",
+        "providerSessionId": "provider-session:provider-instance:claudeAgent:thread:cl-null-out:s1",
+        "event": {"payload": {"uuid": "nu1", "total_cost_usd": 1.0, "modelUsage": {
+            "claude-opus-5-5": {"inputTokens": 100, "outputTokens": 10}}}}}) + '\n')
+    f.write('[2026-11-10T03:54:00.000Z] NTIVE: ' + json.dumps({"provider": "claudeAgent",
+        "providerSessionId": "provider-session:provider-instance:claudeAgent:thread:cl-null-out:s1",
+        "event": {"payload": {"uuid": "nu2", "total_cost_usd": 1.0, "modelUsage": {
+            "claude-opus-5-5": {"inputTokens": 200, "outputTokens": None}}}}}) + '\n')
+    f.write('[2026-11-10T03:53:00.000Z] NTIVE: ' + json.dumps({"provider": "claudeAgent",
+        "providerSessionId": "provider-session:provider-instance:claudeAgent:thread:cl-bad-mu:s1",
+        "event": {"payload": {"uuid": "bm1", "total_cost_usd": 1.0, "modelUsage": "corrupt"}}}) + '\n')
+    # (d) Untimestamped malformed Claude line on Round 2-owned cl-untime-r2 -> counted & flagged in R2 ONLY!
+    f.write('NTIVE: {"provider":"claudeAgent","providerSessionId":"provider-session:provider-instance:claudeAgent:thread:cl-untime-r2:s1","total_cost_usd":bad\n')
+EOF
+T3_USERDATA="$rc2/t3" OPENCODE_DB="$rc2/opencode.db" env -u ANTIGRAVITY_CONVERSATIONS_DIR "$scripts/run-costs" "$rc2/run" --round 1 --json "$rc2/run/costs-r1b.json" > /dev/null
+T3_USERDATA="$rc2/t3" OPENCODE_DB="$rc2/opencode.db" env -u ANTIGRAVITY_CONVERSATIONS_DIR "$scripts/run-costs" "$rc2/run" --round 2 --json "$rc2/run/costs-r2b.json" > /dev/null
+python3 -I - "$rc2" <<'EOF'
+import json, os, sys
+root = sys.argv[1]
+r1b = json.load(open(os.path.join(root, "run", "costs-r1b.json")))
+r2b = json.load(open(os.path.join(root, "run", "costs-r2b.json")))
+by2 = {l["thread"]: [x for x in r2b["round"]["lines"] if x["thread"] == l["thread"]] for l in r2b["round"]["lines"]}
+# (a) outputTokens: null rejected -> cx-null-out flagged incomplete!
+assert all("some of Codex's records" in (x.get("missing") or "") for x in by2["cx-null-out"]), by2["cx-null-out"]
+# (b) model switch between skipped snapshot and next valid snapshot -> cx-mod-chg flagged incomplete!
+assert all("some of Codex's records" in (x.get("missing") or "") for x in by2["cx-mod-chg"]), by2["cx-mod-chg"]
+# (c) Claude outputTokens: null and non-dict modelUsage -> BOTH flagged incomplete!
+assert all("some of Claude's records" in (x.get("missing") or "") for x in by2["cl-null-out"]), by2["cl-null-out"]
+assert by2["cl-bad-mu"][0]["usd"] is None and "Claude's records" in (by2["cl-bad-mu"][0].get("missing") or ""), by2["cl-bad-mu"]
+# (d) Untimestamped malformed line on R2-owned thread -> counted in R2, NOT in R1!
+assert by2["cl-untime-r2"][0]["usd"] is None and "Claude's records" in (by2["cl-untime-r2"][0].get("missing") or ""), by2["cl-untime-r2"]
+assert r1b["round"]["totals"]["malformed"] == 2, r1b["round"]["totals"]   # only R1's 02:50 cx-bound + untimestamped task-a (NOT cl-untime-r2, NOT 03:00 ag-bound!)
+assert r2b["round"]["totals"]["malformed"] == 8, r2b["round"]["totals"]   # 1 (03:00 ag-bound) + 1 (cx-rec-ok) + 2 (cx-null-out) + 1 (cx-mod-chg) + 1 (cl-null-out) + 1 (cl-bad-mu) + 1 (cl-untime-r2)
+EOF
+
 }
 
 section_share_usage() {
