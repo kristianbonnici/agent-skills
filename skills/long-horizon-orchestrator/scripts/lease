@@ -162,8 +162,16 @@ def leader_start(pid, ps):
         out = subprocess.run([ps, "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=10,
                              env=dict(os.environ, LC_ALL="C", TZ="UTC")).stdout
     except (OSError, subprocess.SubprocessError):
-        return True, ""
-    return True, " ".join(out.split())
+        out = ""
+    start = " ".join(out.split())
+    if not start:   # gone meanwhile (ps finds nothing), or ps can't say
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False, ""
+        except OSError:
+            pass
+    return True, start
 
 
 def group_is_ours(pgid, start, ps):
@@ -757,6 +765,8 @@ def command(argv: list[str], usage: int) -> int:
                 print(f"lease: can't run {command_args[0]}: {error}", file=sys.stderr)
                 return 127
             start = leader_start(process.pid, PS)[1]   # not reaped yet, so the ID is still the command's
+            if watch:
+                watch.send(f"start {start}\n")   # the watcher's own reading may come after a reap
             state["raise"] = True
             if state["pending"] is not None:
                 state["raise"] = False   # one stop is being handled; a second must not interrupt its cleanup
@@ -797,13 +807,14 @@ def command(argv: list[str], usage: int) -> int:
 # and the watcher doesn't know it), and "run" writes "done" once it has ended the command itself. If the
 # pipe closes before that, "run" was killed and couldn't clean up, so the watcher ends the group: SIGTERM,
 # a grace that never reaches past the lease's end (less a margin: nothing holds the slot any more, so
-# a waiter may take it then), then SIGKILL. It notes the leader's start time when the group arrives (the
-# command's child, before its command, still runs) and signals only while group_is_ours says so.
+# a waiter may take it then), then SIGKILL. It takes the leader's start time from "run", which reads it
+# before it can reap the command; its own reading when the group arrives stands in only when "run" died
+# before sending it. It signals only while group_is_ours says so.
 WATCHER = IDENTITY + r"""
 import os, signal, sys, time
 grace, ends, margin = (float(v) for v in sys.argv[1:4])
 ps = sys.argv[4]
-pgid, start, pending = None, "", b""
+pgid, start, run_start, pending = None, "", "", b""
 while True:
     chunk = os.read(0, 4096)
     if not chunk:
@@ -816,8 +827,11 @@ while True:
         if line.startswith(b"pgid "):
             pgid = int(line[5:])
             start = leader_start(pgid, ps)[1]
+        elif line.startswith(b"start "):
+            run_start = line[6:].decode(errors="replace").strip()
 if pgid is None:
     sys.exit(0)
+start = run_start or start   # "run" read it before it could reap the command: the one to trust
 wait = min(grace, ends - margin - time.time())
 for sig, seconds in ([(signal.SIGTERM, wait)] if wait > 0 else []) + [(signal.SIGKILL, 2)]:
     if not group_is_ours(pgid, start, ps):
