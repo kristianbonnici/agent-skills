@@ -304,28 +304,69 @@ def disk_size(st):
 
 
 def tree_size(path):
-    """Size on disk of a file or folder, links counted as links and never followed. Walks with a stack,
-    not recursion, so a folder too deep for a hard guard is still measured for its refusal line."""
+    """Size on disk of a file or folder, links counted as links and never followed. Each folder is opened
+    from its parent's handle without following a link and must still be the folder listed there (device
+    and inode), so a folder swapped for a link meanwhile is skipped, not followed. Walks with a stack of
+    handles, not recursion, at most MAX_PATH_DEPTH deep, so a folder too deep for a hard guard is still
+    measured (down to that depth) for its refusal line."""
     try:
         st = os.lstat(path)
     except OSError:
         return 0
     total = disk_size(st)
-    stack = [path] if stat.S_ISDIR(st.st_mode) else []
-    while stack:
+    if not stat.S_ISDIR(st.st_mode):
+        return total
+    try:
+        fd = os.open(path, DIR_FLAGS)
+    except OSError:
+        return total
+    stack = []   # [(folder handle, [(name, st_dev, st_ino) of the folders in it still to walk])]
+
+    def enter(dir_fd, expected):
+        nonlocal total
         try:
-            with os.scandir(stack.pop()) as it:
-                entries = list(it)
+            dst = os.fstat(dir_fd)
+            if (dst.st_dev, dst.st_ino) != expected:
+                os.close(dir_fd)
+                return
         except OSError:
-            continue
-        for entry in entries:
+            os.close(dir_fd)
+            return
+        subdirs = []
+        try:
+            with os.scandir(dir_fd) as it:
+                for entry in it:
+                    try:
+                        est = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    total += disk_size(est)
+                    if stat.S_ISDIR(est.st_mode):
+                        subdirs.append((entry.name, est.st_dev, est.st_ino))
+        except OSError:
+            pass
+        stack.append((dir_fd, subdirs))
+
+    try:
+        enter(fd, (st.st_dev, st.st_ino))
+        while stack:
+            dir_fd, subdirs = stack[-1]
+            if not subdirs:
+                os.close(dir_fd)
+                stack.pop()
+                continue
+            name, dev, ino = subdirs.pop()
             try:
-                est = entry.stat(follow_symlinks=False)
+                child = os.open(name, DIR_FLAGS, dir_fd=dir_fd)
             except OSError:
                 continue
-            total += disk_size(est)
-            if stat.S_ISDIR(est.st_mode):
-                stack.append(entry.path)
+            if len(stack) >= MAX_PATH_DEPTH:
+                os.close(child)
+                continue
+            enter(child, (dev, ino))
+    finally:
+        for dir_fd, _ in stack:
+            os.close(dir_fd)
     return total
 
 
@@ -2104,7 +2145,7 @@ def prune_scratch(root, task, force=False):
     task_name = safe_display(os.path.basename(real))
     scratch = _find_child_entry(real, "scratch", ci) or os.path.join(real, "scratch")
     if os.path.lexists(os.path.join(real, "KEEP")):
-        print(f"{task_name}: holds KEEP; scratch left alone")
+        print(f"{task_name}: holds KEEP; scratch left alone ({human(tree_size(scratch))})")
         return 0
     if os.path.islink(scratch) or not os.path.isdir(scratch):
         print(f"{task_name}: no scratch folder, nothing to remove")
