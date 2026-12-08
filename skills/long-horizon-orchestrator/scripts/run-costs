@@ -87,7 +87,6 @@ if sys.version_info < (3, 9):    # the oldest Python its checks run on: macOS's 
     sys.exit(69)
 
 import argparse
-import errno
 import json
 import os
 import re
@@ -101,13 +100,12 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 REVIEW = re.compile(
-    r"\b(?:(?:re-?)?review\w*|critique\w*|re-?look|"
-    r"(?:visual|rebase|fresh|open|split|fix-?up|fixup|final|post-?rebase|whole-?diff|supplemental)\s+look|"
-    r"tag[- ]?(?:question|reply|replies|check|dispute)|"
-    r"(?:deep|standard|light)\s+(?:r\d+|round\s*\d+|gate|pass)|"
-    r"(?:r\d+|round\s*\d+)[\s-]+(?:pass|look|logic|open|tests?|security|supplemental|re-?check|"
-    r"sol|opus|sonnet|neon|haiku|hydrogen|deepseek|glm|kimi)|"
-    r"(?:supplemental|fresh)\s+pass|fresh-?eye\s+audit)\b",
+    r"(?:(?<!p)review|critique|re-?look|"
+    r"\b(?:visual|rebase|fresh|open|split|fix-?up|fixup|post-?rebase|whole-?diff|supplemental)\s+look\b(?!-)|"
+    r"\btag[- ]?(?:question|reply|replies|dispute)\b|"
+    r"\b(?:deep|standard|light)\s+(?:r\d+|round\s*\d+|gate|pass)\b|"
+    r"\b(?:r\d+|round\s*\d+)\s+(?:pass|review|look|re-?check|supplemental)\b|"
+    r"\b(?:supplemental|fresh)\s+pass\b|\bfresh-?eye\s+audit\b)",
     re.I,
 )
 GATE_THREAD_ID = re.compile(r"(?:^|[:/._-])review(?:-[A-Za-z0-9._-]+)?-rg-", re.I)
@@ -305,40 +303,40 @@ def log_order(path: Path) -> tuple:
     return (path.name[: m.start()] if m else path.name, -(int(m.group(1)) if m and m.group(1) else 0))
 
 
-def _extract_log_thread(text: str, record, wanted: set[str], codex_natives: dict) -> tuple[str | None, bool]:
+def _extract_log_thread(text: str, record, wanted: set[str], codex_natives: dict) -> tuple[str | None, bool, str, str | None]:
     """Identify the app thread a raw T3 provider log line belongs to, if readable.
-    Returns (app_thread_if_in_run, is_explicitly_foreign)."""
+    Returns (app_thread_if_in_run, is_explicitly_foreign, source_kind, codex_native_or_None)."""
     if isinstance(record, dict):
         session = record.get("providerSessionId")
         if isinstance(session, str) and session:
             sm = re.search(r":thread:(.+):[^:]+$", session)
             if sm:
                 app = unquote(sm.group(1))
-                return (app, False) if app in wanted else (None, True)
+                return (app, False, "claude", None) if app in wanted else (None, True, "claude", None)
         event = record.get("event")
         payload = event.get("payload") if isinstance(event, dict) else None
         params = payload.get("params") if isinstance(payload, dict) and isinstance(payload.get("params"), dict) else None
         native = params.get("threadId") if isinstance(params, dict) else None
         if isinstance(native, str) and native:
-            return (codex_natives[native], False) if native in codex_natives else (None, True)
+            return (codex_natives[native], False, "codex", native) if native in codex_natives else (None, True, "codex", native)
     sm = re.search(r'"providerSessionId"\s*:\s*"([^"]+)"', text)
     if sm:
         tm = re.search(r":thread:(.+):[^:]+$", sm.group(1))
         if tm:
             app = unquote(tm.group(1))
-            return (app, False) if app in wanted else (None, True)
+            return (app, False, "claude", None) if app in wanted else (None, True, "claude", None)
     cm = re.search(r'"threadId"\s*:\s*"([^"]+)"', text)
     if cm:
         native = cm.group(1)
-        return (codex_natives[native], False) if native in codex_natives else (None, True)
-    return None, False
+        return (codex_natives[native], False, "codex", native) if native in codex_natives else (None, True, "codex", native)
+    return None, False, "t3", None
 
 
 def scan_t3_logs(wanted: set[str], codex_natives: dict) -> dict:
     """From T3's provider logs, every relevant record, whatever its time (the span is applied later, and
     Codex needs the last cumulative count before the run): Claude results per app thread, Codex
     cumulative counts per native thread, each app thread's earliest logged line in the files it appears
-    in, and structured malformed-record events (with timestamp and thread when available)."""
+    in, and structured malformed-record events (with timestamp, thread, source, and native when available)."""
     folder = userdata() / "logs" / "provider"
     claude, codex, file_first, malformed_events = [], defaultdict(list), {}, []
     seen: set = set()
@@ -368,9 +366,9 @@ def scan_t3_logs(wanted: set[str], codex_natives: dict) -> dict:
                     if not isinstance(payload, dict):
                         raise TypeError
                 except (ValueError, KeyError, TypeError):
-                    app, foreign = _extract_log_thread(text, record, wanted, codex_natives)
+                    app, foreign, src_kind, native = _extract_log_thread(text, record, wanted, codex_natives)
                     if not foreign:
-                        malformed_events.append({"at": at, "thread": app, "source": "t3"})
+                        malformed_events.append({"at": at, "thread": app, "source": src_kind, "native": native})
                     continue
                 if is_codex:
                     params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
@@ -379,7 +377,7 @@ def scan_t3_logs(wanted: set[str], codex_natives: dict) -> dict:
                     if isinstance(native, str) and native in codex_natives:
                         ev_at = stamp(payload.get("emittedAtMs")) or at
                         if not isinstance(usage, dict):
-                            malformed_events.append({"at": ev_at, "thread": codex_natives[native], "source": "codex"})
+                            malformed_events.append({"at": ev_at, "thread": codex_natives[native], "source": "codex", "native": native})
                             continue
                         codex[native].append((ev_at, usage))
                         apps.add(codex_natives[native])
@@ -404,7 +402,11 @@ def scan_t3_logs(wanted: set[str], codex_natives: dict) -> dict:
 CLAUDE_KEYS = (("inputTokens", "input"), ("cacheReadInputTokens", "cache_read"), ("outputTokens", "output"))
 
 
-def claude_usage(records: list, start: float, end: float) -> tuple[dict, list[dict]]:
+def _in_span(at: float, start: float, end: float, exclusive_end: bool = False) -> bool:
+    return (start <= at < end) if exclusive_end else (start <= at <= end)
+
+
+def claude_usage(records: list, start: float, end: float, exclusive_end: bool = False) -> tuple[dict, list[dict]]:
     """(app thread, model) -> {tokens, usd} inside the span, from results in time order. A result's own
     since-last-result figures are used; one without them counts the rise of its session's cumulative
     figures, which every result (of either kind) moves forward."""
@@ -412,7 +414,7 @@ def claude_usage(records: list, start: float, end: float) -> tuple[dict, list[di
     cumulative: dict = {}
     malformed_events: list[dict] = []
     for at, app, session, payload in sorted(records, key=lambda r: r[0]):
-        in_span = start <= at <= end
+        in_span = _in_span(at, start, end, exclusive_end)
         try:
             totals = payload.get("modelUsage") if isinstance(payload.get("modelUsage"), dict) else {}
             since = payload.get("model_usage_since_last_result")
@@ -420,6 +422,8 @@ def claude_usage(records: list, start: float, end: float) -> tuple[dict, list[di
                 since = {}
                 for name, u in totals.items():
                     if not isinstance(u, dict):
+                        if in_span:
+                            malformed_events.append({"at": at, "thread": app, "source": "claude", "native": None})
                         continue
                     before = cumulative.get((session, name))
                     since[name] = {k: max(0, num(u.get(k)) - num((before or {}).get(k))) if before else num(u.get(k))
@@ -433,7 +437,7 @@ def claude_usage(records: list, start: float, end: float) -> tuple[dict, list[di
                 continue
             for name, u in since.items():
                 if not isinstance(u, dict):
-                    malformed_events.append({"at": at, "thread": app, "source": "claude"})
+                    malformed_events.append({"at": at, "thread": app, "source": "claude", "native": None})
                     continue
                 slot = out[(app, name)]
                 for src, dst in CLAUDE_KEYS:
@@ -445,8 +449,24 @@ def claude_usage(records: list, start: float, end: float) -> tuple[dict, list[di
                 slot["usd"] += float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else 0.0
         except (TypeError, ValueError, AttributeError):
             if in_span:
-                malformed_events.append({"at": at, "thread": app, "source": "claude"})
+                malformed_events.append({"at": at, "thread": app, "source": "claude", "native": None})
     return out, malformed_events
+
+
+def _codex_recovered(series: list, ev_at: float | None, end: float, exclusive_end: bool = False) -> bool:
+    """Whether a later valid cumulative Codex snapshot in the same span recovers a skipped malformed snapshot
+    (without a session reset where inputTokens drops)."""
+    if ev_at is None:
+        return False
+    ordered = sorted(series, key=lambda x: x[0])
+    prev_inp = None
+    for t, total in ordered:
+        if t <= ev_at:
+            prev_inp = num(total.get("inputTokens"))
+        elif (t < end) if exclusive_end else (t <= end):
+            cur_inp = num(total.get("inputTokens"))
+            return prev_inp is None or cur_inp >= prev_inp
+    return False
 
 
 def codex_usage(series: list, start: float, end: float, model_of, skip_first: bool = False) -> tuple[dict, bool]:
@@ -1250,11 +1270,11 @@ def harness_of(instance: str | None) -> str:
             else "copilot" if "copilot" in i else i or "unknown")
 
 
-def _safe_read_gate_file(path: Path, max_bytes: int = GATE_FILE_MAX_BYTES) -> str | None:
-    """Read a regular non-symlink file inside a gate folder without blocking on FIFOs."""
+def _safe_read_gate_file_fd(dir_fd: int, filename: str, max_bytes: int = GATE_FILE_MAX_BYTES) -> str | None:
+    """Read a regular non-symlink file directly relative to an already-verified gate dir_fd."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, flags)
+        fd = os.open(filename, flags, dir_fd=dir_fd)
     except (OSError, ValueError):
         return None
     try:
@@ -1279,19 +1299,31 @@ def _safe_read_gate_file(path: Path, max_bytes: int = GATE_FILE_MAX_BYTES) -> st
     return raw.decode("utf-8", errors="replace")
 
 
-def _is_review_gate_dir(folder: Path) -> bool:
+def _open_sub_dir_fd(parent_fd: int, name: str) -> int | None:
+    """Open an immediate child directory without following symlinks."""
+    if not name or name in (".", "..") or "/" in name or "\x00" in name:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        return os.open(name, flags, dir_fd=parent_fd)
+    except (OSError, ValueError):
+        return None
+
+
+def _is_review_gate_dir_fd(gate_fd: int) -> bool:
     """A review* folder is a gate only when it holds review.json or gate report/tracking artifacts."""
     try:
-        entries = list(os.scandir(folder))
+        names = os.listdir(gate_fd)
     except OSError:
         return False
-    for entry in entries:
+    for name in names:
+        if not REVIEW_GATE_ARTIFACT.match(name):
+            continue
         try:
-            if entry.is_dir(follow_symlinks=False):
-                continue
+            st = os.lstat(name, dir_fd=gate_fd)
         except OSError:
             continue
-        if REVIEW_GATE_ARTIFACT.match(entry.name):
+        if not stat.S_ISDIR(st.st_mode):
             return True
     return False
 
@@ -1349,62 +1381,84 @@ def _threads_from_threads_txt(raw: str) -> set[str]:
 
 def load_gate_reviewer_threads(run_dir: Path) -> set[str]:
     """Authoritative reviewer thread IDs from every gate folder under run_dir
-    (<run_dir>/<task>/review*/ and collected <run_dir>/computers/<comp>/<task>/review*/)."""
+    (<run_dir>/<task>/review*/ and collected <run_dir>/computers/<comp>/<task>/review*/),
+    traversed descriptor-relatively with O_DIRECTORY | O_NOFOLLOW to prevent symlink escapes."""
     found: set[str] = set()
-    if not run_dir.is_dir():
+    root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        root_fd = os.open(run_dir, root_flags)
+    except (OSError, ValueError):
         return found
 
-    def is_real_dir(entry: os.DirEntry) -> bool:
+    def scan_task_fd(task_fd: int) -> None:
         try:
-            return entry.is_dir(follow_symlinks=False)
-        except OSError:
-            return False
-
-    def scan_task_dir(task_dir: Path) -> None:
-        try:
-            entries = sorted(os.scandir(task_dir), key=lambda e: e.name)
+            names = sorted(os.listdir(task_fd))
         except OSError:
             return
-        for entry in entries:
-            if not REVIEW_FOLDER.match(entry.name) or not is_real_dir(entry):
+        for name in names:
+            if not REVIEW_FOLDER.match(name):
                 continue
-            gate_dir = task_dir / entry.name
-            if not _is_review_gate_dir(gate_dir):
+            gate_fd = _open_sub_dir_fd(task_fd, name)
+            if gate_fd is None:
                 continue
-            raw_threads = _safe_read_gate_file(gate_dir / "threads.txt")
-            if raw_threads is not None:
-                found.update(_threads_from_threads_txt(raw_threads))
-            raw_json = _safe_read_gate_file(gate_dir / "review.json")
-            if raw_json is not None:
-                found.update(_threads_from_review_json(raw_json))
+            try:
+                if not _is_review_gate_dir_fd(gate_fd):
+                    continue
+                raw_threads = _safe_read_gate_file_fd(gate_fd, "threads.txt")
+                if raw_threads is not None:
+                    found.update(_threads_from_threads_txt(raw_threads))
+                raw_json = _safe_read_gate_file_fd(gate_fd, "review.json")
+                if raw_json is not None:
+                    found.update(_threads_from_review_json(raw_json))
+            finally:
+                os.close(gate_fd)
 
     try:
-        top_entries = sorted(os.scandir(run_dir), key=lambda e: e.name)
-    except OSError:
-        return found
-    for entry in top_entries:
-        if entry.name.startswith(".") or not is_real_dir(entry):
-            continue
-        if entry.name == "computers":
-            comp_root = run_dir / "computers"
-            try:
-                comp_entries = sorted(os.scandir(comp_root), key=lambda e: e.name)
-            except OSError:
+        try:
+            top_names = sorted(os.listdir(root_fd))
+        except OSError:
+            return found
+        for name in top_names:
+            if name.startswith("."):
                 continue
-            for comp in comp_entries:
-                if comp.name.startswith(".") or not is_real_dir(comp):
-                    continue
-                comp_dir = comp_root / comp.name
-                try:
-                    rtasks = sorted(os.scandir(comp_dir), key=lambda e: e.name)
-                except OSError:
-                    continue
-                for rtask in rtasks:
-                    if rtask.name.startswith(".") or not is_real_dir(rtask):
+            child_fd = _open_sub_dir_fd(root_fd, name)
+            if child_fd is None:
+                continue
+            try:
+                if name == "computers":
+                    try:
+                        comp_names = sorted(os.listdir(child_fd))
+                    except OSError:
                         continue
-                    scan_task_dir(comp_dir / rtask.name)
-        else:
-            scan_task_dir(run_dir / entry.name)
+                    for comp in comp_names:
+                        if comp.startswith("."):
+                            continue
+                        comp_fd = _open_sub_dir_fd(child_fd, comp)
+                        if comp_fd is None:
+                            continue
+                        try:
+                            try:
+                                rtasks = sorted(os.listdir(comp_fd))
+                            except OSError:
+                                continue
+                            for rtask in rtasks:
+                                if rtask.startswith("."):
+                                    continue
+                                rtask_fd = _open_sub_dir_fd(comp_fd, rtask)
+                                if rtask_fd is None:
+                                    continue
+                                try:
+                                    scan_task_fd(rtask_fd)
+                                finally:
+                                    os.close(rtask_fd)
+                        finally:
+                            os.close(comp_fd)
+                else:
+                    scan_task_fd(child_fd)
+            finally:
+                os.close(child_fd)
+    finally:
+        os.close(root_fd)
     return found
 
 
@@ -1421,9 +1475,10 @@ def is_reviewer_thread(tid: str, title: str, gate_threads: set[str]) -> bool:
 def is_claude_subagent(r: dict, threads: dict, natives: dict, runs: dict, claude_logged: set[str],
                        wanted: set[str], gate_threads: set[str]) -> bool:
     """Whether a Claude child thread with no separate provider session/log of its own is a Claude Code
-    native subagent mirrored by T3 (already counted in its parent's Claude figures), whatever its ID format."""
+    native subagent mirrored by T3 under a verified Claude accounting ancestor (whose Claude log already
+    includes its tokens), whatever its thread ID format."""
     tid = r["thread"]
-    if r["role"] in ("orchestrator", "task") or tid in gate_threads:
+    if r["role"] in ("orchestrator", "task") or tid in gate_threads or GATE_THREAD_ID.search(unquote(tid)):
         return False
     if r["harness"] not in ("claude", "claude-api") and not tid.startswith("thread:provider:claudeAgent:native-thread:"):
         return False
@@ -1435,41 +1490,27 @@ def is_claude_subagent(r: dict, threads: dict, natives: dict, runs: dict, claude
     src = t.get("creation_source")
     if src is not None and src != "provider":
         return False
-    # Verify ancestry under a thread in wanted, with a Claude parent/ancestor (or explicit provider-mirrored subagent).
+    # Climb ancestry through Claude threads (or a parent that logged Claude usage before switching provider);
+    # require a verified Claude accounting ancestor inside wanted so a non-Claude parent (e.g. Codex) never
+    # marks a Claude child as included without Claude accounting.
     parent = t.get("parent")
     seen = {tid}
-    has_claude_ancestor = False
-    has_wanted_ancestor = False
     while parent and parent not in seen:
         seen.add(parent)
         pt = threads.get(parent)
         if not pt:
-            break
+            return False
+        is_claude_acct = harness_of(pt.get("instance")) in ("claude", "claude-api") or parent in claude_logged
+        if not is_claude_acct:
+            return False
         if parent in wanted:
-            has_wanted_ancestor = True
-        if harness_of(pt.get("instance")) in ("claude", "claude-api"):
-            has_claude_ancestor = True
-            break
-        if src != "provider":
-            break
+            return True
         parent = pt.get("parent")
-    if not has_wanted_ancestor:
-        cur = t.get("parent")
-        visited = {tid}
-        while cur and cur not in visited:
-            visited.add(cur)
-            if cur in wanted:
-                has_wanted_ancestor = True
-                break
-            cur = (threads.get(cur) or {}).get("parent")
-    if not has_wanted_ancestor:
-        return False
-    if has_claude_ancestor:
-        return True
-    return src == "provider" and t.get("relationship") == "subagent" and r["harness"] in ("claude", "claude-api")
+    return False
 
 
-def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, tasks: dict, since: float | None = None) -> dict:
+def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, tasks: dict,
+            since: float | None = None, exclusive_end: bool = False) -> dict:
     """Every thread's tokens between start and end. Reviewers and helpers are found among the threads created
     from since (the run's start, for a round) on, so one started in an earlier round still counts its tokens."""
     threads, natives, runs = load_threads(userdata() / "statev2.sqlite")
@@ -1495,9 +1536,12 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
             created = threads[child]["created"]
             if created is not None and not (since - 60 <= created <= end):
                 continue   # a thread from another run on the same parent
-            is_native_sub = (threads[child].get("creation_source") == "provider"
-                             and child not in gate_threads and not GATE_THREAD_ID.search(unquote(child)))
-            role_child = "helper" if is_native_sub else ("reviewer" if is_reviewer_thread(child, threads[child]["title"], gate_threads) else "helper")
+            ct = threads[child]
+            is_mirrored_claude = (ct.get("creation_source") == "provider"
+                                  and harness_of(ct.get("instance")) in ("claude", "claude-api")
+                                  and not natives.get(child) and not runs.get(child) and not ct.get("active_provider_thread")
+                                  and child not in gate_threads and not GATE_THREAD_ID.search(unquote(child)))
+            role_child = "helper" if is_mirrored_claude else ("reviewer" if is_reviewer_thread(child, ct["title"], gate_threads) else "helper")
             add(child, owner, role_child)
 
     if orchestrator:
@@ -1509,13 +1553,25 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
     codex_natives = {n: r["thread"] for r in rows for d, n in natives.get(r["thread"], []) if d == "codex"}
     scan = scan_t3_logs(wanted, codex_natives)
     claude_logged = {app for _, app, _, _ in scan["claude"]}
-    claude, claude_mal = claude_usage(scan["claude"], start, end)
-    scan_mal = [ev for ev in scan["malformed_events"] if ev["at"] is None or start <= ev["at"] <= end]
+    claude, claude_mal = claude_usage(scan["claude"], start, end, exclusive_end=exclusive_end)
+    scan_mal = [ev for ev in scan["malformed_events"] if ev["at"] is None or _in_span(ev["at"], start, end, exclusive_end)]
     oc_sessions = {n: r["thread"] for r in rows for d, n in natives.get(r["thread"], []) if d == "opencode"}
     opencode, whole, outside, unreadable = opencode_usage(set(oc_sessions), start, end)
     ag = antigravity_usage(rows, natives, start, end)
     malformed_events = scan_mal + claude_mal + ag["malformed_events"]
     malformed = len(malformed_events)
+    claude_malformed_threads: set[str] = set()
+    codex_malformed_threads: set[str] = set()
+    for ev in scan_mal + claude_mal:
+        tid_ev = ev.get("thread")
+        if not tid_ev:
+            continue
+        if ev.get("source") == "claude":
+            claude_malformed_threads.add(tid_ev)
+        elif ev.get("source") == "codex":
+            native_ev = ev.get("native")
+            if not _codex_recovered(scan["codex"].get(native_ev, []) if native_ev else [], ev.get("at"), end, exclusive_end):
+                codex_malformed_threads.add(tid_ev)
 
     def flag(l: dict, why: str) -> None:
         """Add a reason the line's figure is partial, keeping the ones it has."""
@@ -1574,6 +1630,12 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
             for err in ag["errors"].get(r["thread"], []):
                 for l in mine:
                     flag(l, err)
+            if r["thread"] in claude_malformed_threads:
+                for l in mine:
+                    flag(l, "some of Claude's records for it couldn't be read")
+            if r["thread"] in codex_malformed_threads:
+                for l in mine:
+                    flag(l, "some of Codex's records for it couldn't be read")
             if r["thread"] in ag["malformed_threads"]:
                 for l in mine:
                     flag(l, "some of Antigravity's records for it couldn't be read")
@@ -1618,6 +1680,8 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
                    else "Antigravity kept no timestamp for its records and the conversation's start or file time fell outside the run" if r["thread"] in ag["approx_out"]
                    else "Antigravity conversation database not found" if r["harness"] == "antigravity"
                    else "OpenCode's records for it couldn't be read" if any(app == r["thread"] and sid in unreadable for sid, app in oc_sessions.items())
+                   else "Claude's records for it couldn't be read" if r["thread"] in claude_malformed_threads
+                   else "Codex's records for it couldn't be read" if r["thread"] in codex_malformed_threads
                    else "no usage logged in the span")
             lines.append(dict(r, tokens=None, usd=None, basis="not counted: " + why, missing=why, billed=False))
     return {"run": run_dir.name, "from": datetime.fromtimestamp(start).astimezone().isoformat(timespec="minutes"),
@@ -1857,9 +1921,15 @@ def pick_round(facts: dict, which: str, start: float, end: float, watch_tasks: d
         raise ValueError(f"it has no round {want}: its rounds are {', '.join(str(r['n']) for r in numbered) or '1 (the whole run)'}")
     later = [r["start"] for r in numbered if r["start"] > chosen["start"]]
     upto = chosen["end"] if chosen["end"] is not None else min(later) if later else end
+    exclusive_end = False
     if later:
-        upto = min(upto, min(later))   # the next round owns its first minute
+        next_start = min(later)
+        if next_start <= upto:
+            upto = next_start   # the next round owns its first minute
+            exclusive_end = True
     begins, upto = max(chosen["start"], start), min(upto, end)
+    if upto < next_start if exclusive_end else False:
+        exclusive_end = False
     if upto <= begins:
         raise ValueError(f"round {want} lies outside the run's span")
 
@@ -1887,6 +1957,7 @@ def pick_round(facts: dict, which: str, start: float, end: float, watch_tasks: d
         if task not in members and isinstance(info, dict) and base:
             members[task] = members[base.group(1)] if base.group(1) in members else launched_in(starts[task])
     return {"n": want, "rounds": len(numbered), "title": chosen["title"], "start": begins, "end": upto,
+            "exclusive_end": exclusive_end,
             "tasks": sorted(t for t, n in members.items() if n == want), "others": {t for t, n in members.items() if n != want},
             "starts": starts}
 
@@ -1939,11 +2010,12 @@ def round_only(data: dict, chosen: dict, own: str | None, created: dict, statuse
         if l["owner"] in mine or (born(l) is not None and lo <= born(l) <= hi)
     }
     kept_computers = {l.get("computer") for l in kept if l.get("computer") not in (None, own)}
+    excl_end = bool(chosen.get("exclusive_end"))
     round_mal = 0
     for ev in data.get("_malformed_events") or []:
         ev_at, ev_tid = ev.get("at"), ev.get("thread")
         if ev_at is not None:
-            if chosen["start"] <= ev_at <= chosen["end"]:
+            if _in_span(ev_at, chosen["start"], chosen["end"], excl_end):
                 round_mal += 1
         elif ev_tid is not None and ev_tid in round_owned_threads:
             round_mal += 1
@@ -2043,7 +2115,8 @@ def main(argv: list[str]) -> int:
     data["table"], data["paragraph"] = text.split("\n\n", 1)[0], text.split("\n\n", 1)[1].strip()
     if chosen:
         try:
-            part = collect(run_dir, orchestrator, chosen["start"], chosen["end"], tasks, since=start)
+            part = collect(run_dir, orchestrator, chosen["start"], chosen["end"], tasks, since=start,
+                           exclusive_end=bool(chosen.get("exclusive_end")))
         except (sqlite3.Error, OSError) as e:
             print(f"run-costs: T3 Code's records at {userdata()} can't be read ({e}); this works only for a run under T3", file=sys.stderr)
             return 2
