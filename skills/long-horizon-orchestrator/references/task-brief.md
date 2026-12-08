@@ -48,7 +48,7 @@ Constraints, besides those in the common file:
 - <For a task in a multi-agent mode (Ultracode, Ultra): "At most <n> sub-agents at once, <m> in all", from the contract.>
 - <Rules for this task only, such as a resource it alone may use.>
 
-<Optional "Help available" sections from routing.md that only this task gets. Include one only when the orchestrator has checked that the provider has room.>
+<Optional "Help available" sections from [quota-recovery.md](quota-recovery.md#handing-work-to-another-provider) that only this task gets. Include one only when the orchestrator has checked that the provider has room.>
 
 Validation (show the output in the conversation):
 - <exact commands>
@@ -110,7 +110,7 @@ The owner is away for the whole run. <Or, in an evening run: The owner may be at
 - <If more than about eight tasks merge into one branch:> Merge cadence: merges batch into <integration branch> on <the contract's clock windows or wave/batch trigger, serialized through the `merge` lease>. Finish implementation, checks and review on your branch first without chasing merges mid-work. If you finish while a merge window is open, take the `merge` lease, rebase onto <integration branch>, re-check, and fast-forward; if outside an open window, stop and report `status=ready` with `"waiting for merge window"` — the orchestrator will send you a follow-up when the next merge window opens.
 - <If another orchestrator runs:> Another run works on <its code areas>. Don't edit them; its merges into <integration branch> are normal, so rebase onto them as onto any other.
 
-<"Help available" sections from routing.md that every task gets.>
+<"Help available" sections from [quota-recovery.md](quota-recovery.md#handing-work-to-another-provider) that every task gets.>
 
 Rules added during the run:
 - <time>: <rule>

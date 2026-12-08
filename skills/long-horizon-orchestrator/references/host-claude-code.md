@@ -39,7 +39,7 @@ Before posting the warm-up's admin block, create a one-shot `CronCreate` (`recur
 
 ## When the usage window runs out
 
-You and every subagent share one Claude subscription, so its 5-hour window runs out for all of you at once. Policy: [routing.md](routing.md#3-when-a-window-runs-short-or-runs-out). Here:
+You and every subagent share one Claude subscription, so its 5-hour window runs out for all of you at once. Policy: [quota-recovery.md](quota-recovery.md#when-a-window-runs-short-or-runs-out). Here:
 - **Before it runs out,** schedule a one-shot `CronCreate` (`recurring: false`) for a few minutes after the reset, pinned to that local date and time. Its prompt says to re-read the ledger (and the skill's `SKILL.md` from the folder it names, if needed) and resume the paused tasks. Record its ID.
 - **Subagents stopped by the limit** report as finished with an error. Leave their worktrees as they are. After the reset, continue each one with `SendMessage`, so it keeps its context: "Your usage limit has reset. Continue the brief from where you stopped."
 - **Session-only.** Cron jobs live in this session. If the session closes, nothing resumes the run, so say so in the contract.

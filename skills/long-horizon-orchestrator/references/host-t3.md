@@ -40,6 +40,7 @@ Omit `threadId`, so it renames your own thread. Keep the title short, such as `O
 t3_thread_launch({
   title: "<task ID>: <short title>",
   projectId: "<the integration checkout's T3 project, when your own thread is in another project>",
+  delegatedFrom: {environmentId: "<your environmentId>", threadId: "<your parentThreadId>", title: "<your thread title>"},
   workspaceStrategy: {type: "worktree", baseRef: "<integration branch; under 'leave on branch', a dependent's predecessor branch>", branch: "<task branch>", startFromOrigin: false},
   clientRequestId: "<run>-<task>-launch",
   modelSelection: {instanceId: "<provider>", model: "<model id>", options: [<reasoning option, see routing.md>]},
@@ -52,7 +53,7 @@ t3_thread_launch({
 - **Base on local commits.** With `startFromOrigin: false`, the worktree starts from local commits. Uncommitted changes are never copied, so commit anything the task needs first.
 - **Select the workspace in this call.** Never ask a task to create its own worktree from the shell: T3's thread binding would not follow it.
 - **Retries.** After an error or a lost response, call `t3_thread_launch` again with the same `clientRequestId`: it returns the thread already made instead of a second one. Keep the returned `threadId`.
-- **A top-level thread per task.** T3 makes new top-level threads only when the user asks for them; the contract says each task runs in one, and the user's approval is that request.
+- **A top-level thread per task.** T3 makes new top-level threads only when the user asks for them; the contract says each task runs in one, and the user's approval is that request. Passing `delegatedFrom` also lets each task automatically inherit the orchestrator's T3 thread group ("Thread groups" below).
 - **`runtimeMode`.** The task must run commands, commit and merge without approval prompts, so use `full-access` unless the contract says otherwise.
 - **Record what actually launched.** Call `t3_thread_configure` with the task's `threadId` and no `modelSelection`, and record the provider, model and reasoning option it returns. Take the launch time from the thread's `createdAt` in `t3_thread_list`, not from your own estimate.
 - **Add it to `watch.json` via `scripts/run-watch <run directory> --update-watch`** (SKILL.md, "Launch the ready tasks"; e.g. `{"tasks": {"<task ID>": {"worktree": "...", "harness": "...", "thread": "...", "branch": "...", "launched": "...", "model": "...", "status": "running"}}}`): `worktree` and `branch` from `t3_thread_read` (`thread.worktreePath`, `thread.branch`), `harness` from the provider (`claudeAgent` is `claude-code`, `codex` is `codex`, any other its own name), `thread` the `threadId`, `launched` the `createdAt`. Leave `session` out: T3's thread data doesn't carry the provider's session, but T3 starts a Claude Code task's `claude` in its worktree with `--session-id=<id>` (and `--resume=<the same id>` after a restart), which names its log, `~/.claude/projects/<worktree path, every character but letters and digits as "-">/<id>.jsonl`; `run-watch` reads it from the process and remembers it. A Codex task's log is the rollout in `~/.codex/sessions` whose first line names the worktree; `run-watch` finds that too. An Antigravity task's conversation DB (`.db` and `.db-wal`) is mapped from its `thread` through T3's `statev2.sqlite` (`nativeThreadRef.nativeId`), giving `run-watch` activity and 20-minute `quiet` tracking (not per-call `hang`, `idle`, `approval`, or `report` lines; approval prompts on Antigravity rely on the heartbeat's T3 check below).
@@ -190,7 +191,7 @@ A task's turn usually ends with its final message, just after the report-back. I
 
 ## When a window runs out
 
-For the policy, see [routing.md](routing.md#3-when-a-window-runs-short-or-runs-out): short 5-hour windows pause and resume on the same thread, while weekly limits or budgets on a peer primary subscription may spill queued work or hand off a running task at most once. The mechanics:
+For the policy, see [quota-recovery.md](quota-recovery.md#when-a-window-runs-short-or-runs-out): short 5-hour windows pause and resume on the same thread, while weekly limits or budgets on a peer primary subscription may spill queued work or hand off a running task at most once. The mechanics:
 
 - **A task stopped on a 5-hour quota:** leave its thread, queue and worktree alone. Schedule the resume wake. On the first wake after the reset, read the thread with `t3_thread_list`. If it isn't running again, send `t3_thread_send` in mode `"auto"`: "Your usage limit has reset. Continue the brief from where you stopped." The agent keeps its whole conversation, so it carries on where it was.
 - **Your own window is nearly used up:** schedule the resume wake, update the ledger, and end your turn.
@@ -201,7 +202,7 @@ For the policy, see [routing.md](routing.md#3-when-a-window-runs-short-or-runs-o
   ```
 
   On the next wake (the heartbeat brings it), read it back with `t3_thread_configure` and the `threadId` alone, and send the continue message in mode `"auto"` only once it shows Opus 5.5. If it still shows Fable, set it again as the last call of that wake and read it back on the next one. After the task's next turn starts, check its run's `model` in `t3_thread_read`; if it still ran on Fable, interrupt it and start again from the read-back. Record the switch in the ledger. The warning below is about your own thread, which you never switch.
-- **A running task stopped by a weekly limit or weekly budget on a peer primary subscription** ([routing.md](routing.md#a-weekly-limit)): when the peer primary subscription has ample room and the task has not already moved once:
+- **A running task stopped by a weekly limit or weekly budget on a peer primary subscription** ([quota-recovery.md](quota-recovery.md#a-weekly-limit)): when the peer primary subscription has ample room and the task has not already moved once:
   1. Delete the old thread's review-gate and helper wakes first (`list_scheduled_tasks` on its computer, titled `<task> review-gate wake` or `<task> helper wake`, bound to its thread -> `delete_scheduled_task`) and empty `<task>/review*/wake.txt` and `<task>/helper-wake.txt`.
   2. Stop the predecessor and drain its delegates safely (**never call `t3_thread_interrupt` on a delegate**; only top-level threads accept it):
      - *On a run-budget stop (provider still has quota):* send the old thread a short stop message (`t3_thread_send` mode `"auto"`) telling it to stop editing, call `task_cancel` on every running reviewer/helper it launched, confirm each stopped via `task_status`, and stop; call `t3_thread_interrupt` on the top-level old thread if it does not stop promptly.
@@ -231,6 +232,13 @@ Keep the user's thread list clear of this run's tasks. Use `t3_thread_organize`:
 - **Throwaway probe threads you created, and superseded threads** (a failed attempt you relaunched): settle them.
 
 Don't archive anything; settling is enough and easy to undo. A settled thread drops out of `t3_thread_list` by default. Track tasks by the thread IDs in the ledger, and unsettle a thread before sending it a follow-up.
+
+### Thread groups
+
+T3 Code groups related threads across projects and machines via `t3_thread_group({action: "group", group: {id: "<uuid>", name: "<short run topic>"}})` (omitting `threadId` acts on your own thread).
+
+- **Automatic inheritance on `delegatedFrom` launches:** once your own orchestrator thread belongs to a group (created or joined once at run start), every task launched with `t3_thread_launch` and `delegatedFrom` pointing to your thread **automatically inherits** the orchestrator's thread group. Do not call `t3_thread_group` per task for delegated task threads.
+- **When to call `t3_thread_group`:** only to create or join the orchestrator's own group at start, or to group an ungrouped thread (one launched without `delegatedFrom` or created before your thread was grouped; a thread already in another group needs `action: "ungroup"` first).
 
 ## `delegate_task`: short work in your own checkout
 

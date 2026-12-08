@@ -63,7 +63,7 @@ In the skill's Finish order: if OrbOS's server is registered for Codex (`read-al
 
 ## When the usage window runs out
 
-You and every subagent share one Codex subscription. Policy: [routing.md](routing.md#3-when-a-window-runs-short-or-runs-out). Codex has no scheduler to wake you after a reset, so:
+You and every subagent share one Codex subscription. Policy: [quota-recovery.md](quota-recovery.md#when-a-window-runs-short-or-runs-out). Codex has no scheduler to wake you after a reset, so:
 - **Pause, don't move.** When the 5-hour window is nearly used up, record in the ledger which tasks are paused and when the window resets, and leave their worktrees as they are.
 - **Resume after the reset** with `send_input` (or `followup_task`) on each paused agent, so it keeps its context. If your own turn ended because of the limit, the run continues only when the session is resumed. Say this in the contract, with the likely reset time.
 

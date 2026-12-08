@@ -70,7 +70,13 @@ prints
 
   release <task>[, <task> ...]: …     release them now, not at the next merge window (SKILL.md's finish rule)
 
-which makes the wake not idle.
+which makes the wake not idle. Routine wake cues also appear automatically when relevant (zero noise while
+everything runs smoothly): any "ready" tasks appear in the summary with their canonical ready_reason and
+next check ("ready: T2 (waiting for merge window — wait for next merge window)"), and actionable "action:"
+lines wake the run when a "checkout dirty" ready task's integration checkout is now clean, when a "waiting
+on pending prerequisite" ready task has no active or queued tasks left, when all recorded tasks are terminal
+("action: all tasks terminal — ready for finish"), or when keep-awake or usage-sampler is unexpectedly DOWN
+while tasks are still running (if not already flagged by run-watch).
 
 It adds "- HH:MM heartbeat: <the summary>" to the ledger (<run directory>.md) unless --no-ledger, at the
 end of its last events section (a heading whose title has the word "events": "## Events", "### Round 2
@@ -1391,6 +1397,17 @@ def add_to_ledger(ledger: str, line: str, tries: int = 5) -> None:
 
 
 NOT_TO_RUN = {"merged", "ready", "blocked", "failed", "stopped", "parked", "cancelled"}   # run-watch's DONE
+TERMINAL_STATUSES = NOT_TO_RUN - {"ready"}
+READY_NEXT_CHECK = {
+    "leave on branch": "leave on branch for owner",
+    "narrow miss": "decide merge-with-follow-up or keep ready",
+    "review didn't converge": "decide follow-up, fix-up, or keep ready",
+    "no reviewer available": "retry after eligible reviewer reset",
+    "live UI check pending": "retry after lease/reset or keep for owner",
+    "waiting on pending prerequisite": "follow up once prerequisites merge",
+    "waiting for merge window": "wait for next merge window",
+    "checkout dirty": "retry once integration checkout is clean",
+}
 RUN_WATCH_SHARED = ("MERGE_WINDOW_WAIT", "READY_REASONS", "canonical_ready_reason")   # run-watch owns them
 _RUN_WATCH = {}
 
@@ -1447,6 +1464,62 @@ def release_line(watch: dict):
         return None
     return (f"release {', '.join(waiting)}: every task left to finish waits for a merge window, and none runs, "
             "waits or is queued: release them now (each its merge follow-up, through the merge lease), not at the next window")
+
+
+def wake_cues(watch: dict, tasks: dict, running: list, dirty, down_helpers: list,
+              flagged: list, run_dir: str) -> tuple:
+    """Routine wake cues from watch.json, checkout state, and local helpers.
+    Returns (ready_summary, action_lines) with zero noise when everything runs smoothly."""
+    finishing = bool(watch.get("finishing"))
+    finished = bool(watch.get("finished"))
+    valid_tasks = {t: v for t, v in tasks.items() if isinstance(v, dict)}
+    try:
+        canonical = from_run_watch("canonical_ready_reason")
+    except OSError:
+        canonical = None
+    ready_entries = []
+    if not finished:
+        for t in sorted(valid_tasks):
+            v = valid_tasks[t]
+            if str(v.get("status", "running")) == "ready":
+                raw_reason = v.get("ready_reason")
+                canon = canonical(raw_reason) if canonical is not None else None
+                if canon is not None:
+                    reason = canon
+                elif isinstance(raw_reason, str) and raw_reason.strip():
+                    reason = " ".join(raw_reason.strip().split())
+                else:
+                    reason = "unspecified"
+                ready_entries.append((t, reason, canon))
+    ready_summary = None
+    if ready_entries:
+        parts = []
+        for t, reason, canon in ready_entries:
+            key = canon if canon is not None else reason.casefold()
+            nxt = READY_NEXT_CHECK.get(key, "check task state in ledger")
+            parts.append(f"{t} ({reason} — {nxt})")
+        ready_summary = "ready: " + ", ".join(parts)
+    actions = []
+    if not finishing and not finished:
+        queued = watch.get("queued", [])
+        no_queued = isinstance(queued, list) and not queued
+        any_active = any(str(v.get("status", "running")) not in NOT_TO_RUN for v in valid_tasks.values())
+        for t, reason, canon in ready_entries:
+            eff = canon if canon is not None else reason.casefold()
+            if eff == "checkout dirty" and dirty == 0:
+                actions.append(f"action: ready {t} (checkout dirty) — integration checkout is clean; retry rebase and merge")
+            elif eff == "waiting on pending prerequisite" and no_queued and not any_active:
+                actions.append(f"action: ready {t} (waiting on pending prerequisite) — no active tasks remain; follow up to rebase and merge if prerequisites merged, else park for finish")
+        if valid_tasks and no_queued and all(str(v.get("status", "running")) in TERMINAL_STATUSES for v in valid_tasks.values()):
+            actions.append("action: all tasks terminal — ready for finish")
+        if running:
+            usage_dir = os.path.join(run_dir, "usage")
+            for label, pid in down_helpers:
+                if label == "keep-awake" and not any(l.startswith("keep-awake:") for l in flagged):
+                    actions.append(f"action: keep-awake DOWN (pid {pid}) while tasks run — restart via scripts/detach and update watch.json")
+                elif label == "sampler" and not any(l.startswith("sampler:") for l in flagged):
+                    actions.append(f"action: sampler DOWN (pid {pid}) while tasks run — restart usage-sampler on {usage_dir} via scripts/detach and update watch.json")
+    return ready_summary, actions
 
 
 def main(argv):
@@ -1606,13 +1679,21 @@ def main(argv):
         # only the system's own SecurityAgent, by its path: a test's stand-in elsewhere is no dialog
         dialogs = len([l for l in ps.splitlines() if l.strip().split(None, 1)[1:] == [DIALOG_PATH]])
         alive = []
+        down_helpers = []
         for name in ("keep_awake_pid", "sampler_pid"):
             pid = watch.get(name)
             if isinstance(pid, int) and not isinstance(pid, bool):
-                alive.append(f"{name.split('_pid')[0].replace('_', '-')} {'up' if run([ps_cmd, '-p', str(pid), '-o', 'pid=']).strip() else 'DOWN'}")
+                label = name.split("_pid")[0].replace("_", "-")
+                is_up = bool(run([ps_cmd, "-p", str(pid), "-o", "pid="]).strip())
+                alive.append(f"{label} {'up' if is_up else 'DOWN'}")
+                if not is_up:
+                    down_helpers.append((label, pid))
 
+        ready_summary, action_cues = wake_cues(watch, tasks, running, dirty, down_helpers, flagged, run_dir)
         now = time.strftime("%H:%M")
         bits = [f"running {', '.join(running) or 'none'}"]
+        if ready_summary:
+            bits.append(ready_summary)
         if events:
             bits.append("; ".join(f"{word} {' '.join(who)}" for word, who in sorted(events.items())))
         if head:
@@ -1691,8 +1772,8 @@ def main(argv):
         bits.append(usage_line)
         summary = ". ".join(bits) + "."
         release = [l for l in (release_line(watch),) if l]
-        flagged += pending + limits + release
-        watch_lines += pending + limits + release
+        flagged += pending + limits + release + action_cues
+        watch_lines += pending + limits + release + action_cues
         if dialogs and not any(l.startswith("dialog") for l in flagged):
             flagged.append(f"dialog: {dialogs} password dialog(s) on the screen")
             watch_lines.append(flagged[-1])

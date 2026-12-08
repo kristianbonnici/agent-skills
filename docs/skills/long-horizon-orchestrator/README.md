@@ -39,7 +39,7 @@ flowchart TD
 - `references/run-watch.md`: what each line of the wake's first check means.
 - `references/finish.md`: the finish, and what happens when the user comes back.
 - `references/ledger.md`: what the ledger holds.
-- `references/routing.md`: which model does what, capacity, limits and the review gate's place.
+- `references/routing.md`, `references/quota-recovery.md`, `references/provider-profile.md`: contract-time routing/budgets/helpers/review-gate states, mid-run quota recovery and cross-provider hand-offs, and `providers.md` maintenance.
 - `references/task-brief.md`: the brief and the common file every task reads.
 - `references/final-report.md`: the report and its charts.
 - `references/host-*.md`: launching and waking on T3, Claude Code and Codex.

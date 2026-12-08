@@ -40,7 +40,7 @@ defaults read com.apple.WindowManager GloballyEnabled 2>&1   # Stage Manager: wa
 pmset -g | grep -E '^ *(sleep|displaysleep) '                # system and display sleep, in minutes (0 = never)
 ```
 
-The owner's profile ([routing.md](routing.md#6-the-owners-profile)) lists what earlier runs granted on this computer, so ask only for what's new.
+The owner's profile ([provider-profile.md](provider-profile.md)) lists what earlier runs granted on this computer, so ask only for what's new.
 
 ## 3. The warm-up
 
