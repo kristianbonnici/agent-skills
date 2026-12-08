@@ -117,11 +117,12 @@ Each line starts with a word saying what it is:
                    report-back it sent, once each, for the ledger; they are also added to
                    <run directory>/times.log, so a wake that skimmed them loses none. A report-back is
                    a line that starts with "[long-horizon-orchestrator] run=<this run> task=<this task>"
-                   in a message a call sends, whatever the tool: T3's t3_thread_send (or the same
-                   through a tool_call wrapper), or the shell fallback `acp-mcp-call t3_thread_send
-                   '<JSON>'` (over ssh too); the run is watch.json's "run", else the run directory's
-                   name. The mark in any other text (a heredoc, a file written, an echo), or another
-                   run's or task's report, is never one (L-HGTG).
+                   in a message a call sends, known by the logged tool: T3's t3_thread_send (or T3's
+                   tool_call naming it), or the shell fallback `acp-mcp-call t3_thread_send '<JSON>'`
+                   that a shell call runs (through ssh, sh -c or env too); the run is watch.json's
+                   "run", else the run directory's name. The mark in any other text (a heredoc, a file
+                   written, a printed command, another tool's message), or another run's or task's
+                   report, is never one (L-HGTG).
   cleanup <task>   a task with status "merged", no "cleaned" marker in watch.json, and a worktree
                    path still on disk 30 minutes or more after its last turn ended (once when first
                    crossing 30m, then at most hourly while still uncleaned)
@@ -253,7 +254,7 @@ REPORT = "[long-horizon-orchestrator]"
 # task sends (references/host-t3.md), never the mark anywhere else: a test fixture, a heredoc, a file written, an
 # echo, a quoted example, another run's or task's report in a shared log.
 REPORT_LINE = re.compile(r"^\[long-horizon-orchestrator\][ \t]+run=(\S+)[ \t]+task=(\S+)(.*)$", re.M)
-REPORT_DEPTH = 8          # how deep a call's input is read: nested objects, JSON arguments and shell layers together
+REPORT_DEPTH = 8          # how many shell layers (ssh, sh -c, eval) a send is read through
 SEND_COMMAND = ("acp-mcp-call", "t3_thread_send")   # the shell fallback that sends it: <...> acp-mcp-call t3_thread_send '<JSON>'
 # Why a "ready" task isn't merged (references/ledger.md lists the same, in this order; the test holds them equal).
 # --update-watch keeps "ready_reason" on a "ready" task, one of these, and on no other; heartbeat reads them from here.
@@ -773,64 +774,130 @@ def find_antigravity_db(task: dict, remembered: str | None) -> str | None:
     return None
 
 
-def report_statuses(value, run: str, task: str, depth: int = 0) -> list[str]:
-    """L-HGTG's one classifier of report-backs, for every log reader: the status of each report line, in order,
-    in a call's input. A report is a line that starts with the mark and names this run and this task, in a
-    "message" the call sends, whatever the tool: T3's t3_thread_send (its "message"), the same through a
-    tool_call wrapper (its "arguments", an object or JSON text), or the shell fallback, `acp-mcp-call
-    t3_thread_send '<JSON>'`, read from any shell command in the input, also inside another (ssh <host>
-    '<command>'). No other text counts: a command's own lines (a heredoc), a file's content, an echo or
-    another argument never sends a message, so the mark there is data. Never raises on what a log holds."""
+SEND_TOOL = re.compile(r"(?:^|[_.:/-])t3_thread_send$")      # T3's send, as each harness names the tool
+WRAPPER_TOOL = re.compile(r"(?:^|[_.:/-])tool_call$")        # T3's tool_call, which runs a tool named in its input
+SHELL_RUNNERS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}  # run the script given after -c (-lc, -ic, ...)
+PREFIXES = {"env", "exec", "command", "nohup", "time", "caffeinate"}   # run the command after them
+PRINTERS = {"echo", "printf", "print", "cat"}                # print their arguments, never run them
+SSH_ARG_OPTIONS = set("bcDEeFIiJLlmOoPpQRSWw")               # ssh options that take a value
+
+
+def report_statuses(tool: str, inp, run: str, task: str) -> list[str]:
+    """L-HGTG's one classifier of report-backs, for every log reader: the status of each report a call sends, by
+    the logged tool and where the message sits in it. A report is a line that starts with the mark and names this
+    run and this task, in the "message" of T3's t3_thread_send (called directly, or through T3's tool_call with
+    "name" t3_thread_send and its "arguments", an object or JSON text), or in the JSON argument of `acp-mcp-call
+    t3_thread_send '<JSON>'` that a shell call runs (Claude Code's Bash, Codex's shell tools), also inside ssh, sh
+    -c, env and the like. Nothing else counts: another tool's fields, a file written, a heredoc, a prompt, or a
+    command that only prints a send (printf '%s' "... acp-mcp-call ..."). Never raises on what a log holds."""
+    name = str(tool or "")
+    if not isinstance(inp, dict):
+        return []
+    if SEND_TOOL.search(name):
+        return message_statuses(inp, run, task)
+    if WRAPPER_TOOL.search(name) and SEND_TOOL.search(str(inp.get("name") or "")):
+        args = inp.get("arguments")
+        return message_statuses(report_json(args) if isinstance(args, str) else args, run, task)
+    if name in CLAUDE_SHELL or name in CODEX_SHELL:
+        command = inp.get("command", inp.get("cmd"))
+        if isinstance(command, list) and all(isinstance(w, str) for w in command):
+            return sent_by_words(command, run, task, 0)
+        if isinstance(command, str):
+            return sent_by_shell(command, run, task, 0)
+    return []
+
+
+def message_statuses(args, run: str, task: str) -> list[str]:
+    """The status of each report line in a send's "message"."""
     found: list[str] = []
-    if depth > REPORT_DEPTH:
-        return found
-    if isinstance(value, list):
-        for i, v in enumerate(value):   # an argv list ([..., "acp-mcp-call", "t3_thread_send", "<JSON>"]) too
-            if tuple(value[i:i + 2]) == SEND_COMMAND and i + 2 < len(value) and isinstance(value[i + 2], str):
-                found += report_statuses(report_json(value[i + 2]), run, task, depth + 1)
-            found += report_statuses(v, run, task, depth + 1)
-        return found
-    if isinstance(value, dict):
-        for key, v in value.items():
-            if key == "message" and isinstance(v, str):
-                for m in REPORT_LINE.finditer(v):
-                    if m.group(1) == run and m.group(2) == task:
-                        st = re.search(r"(?:^|\s)status=(\w+)", m.group(3))
-                        found.append(st.group(1) if st else "?")
-            elif key == "arguments" and isinstance(v, str):
-                found += report_statuses(report_json(v), run, task, depth + 1)
-            else:
-                found += report_statuses(v, run, task, depth + 1)
-        return found
-    if isinstance(value, str) and REPORT in value and SEND_COMMAND[0] in value:
-        found += sent_by_shell(value, run, task, depth + 1)
+    message = args.get("message") if isinstance(args, dict) else None
+    if isinstance(message, str):
+        for m in REPORT_LINE.finditer(message):
+            if m.group(1) == run and m.group(2) == task:
+                st = re.search(r"(?:^|\s)status=(\w+)", m.group(3))
+                found.append(st.group(1) if st else "?")
     return found
 
 
-def report_json(text: str):
+def report_json(text):
     """JSON text as a value, or None when it isn't JSON (or nests too deeply to read)."""
     try:
         return json.loads(text)
-    except (ValueError, RecursionError):
+    except (TypeError, ValueError, RecursionError):
         return None
 
 
-def sent_by_shell(command: str, run: str, task: str, depth: int) -> list[str]:
-    """The reports a shell command sends with `acp-mcp-call t3_thread_send '<JSON>'` (the JSON's "message"),
-    including in a command it passes on as one word (ssh <host> '<command>', sh -c '<command>')."""
-    found: list[str] = []
-    if depth > REPORT_DEPTH:
-        return found
+def sent_by_shell(script: str, run: str, task: str, depth: int) -> list[str]:
+    """The reports a shell script sends: each of its simple commands (split at newlines, ;, &&, ||, | and &) read
+    by sent_by_words."""
+    if depth > REPORT_DEPTH or REPORT not in script or SEND_COMMAND[0] not in script:
+        return []
     try:
-        words = shlex.split(command, comments=False, posix=True)
+        lexer = shlex.shlex(without_heredocs(script), posix=True, punctuation_chars=";&|()\n")
+        lexer.whitespace = " \t\r"
+        lexer.commenters = ""   # shlex ends a word at any "#", a URL's too
+        lexer.whitespace_split = True
+        tokens = list(lexer)
     except ValueError:
-        return found
-    for i, word in enumerate(words):
-        if tuple(words[i:i + 2]) == SEND_COMMAND and i + 2 < len(words):
-            found += report_statuses(report_json(words[i + 2]), run, task, depth + 1)
-        elif SEND_COMMAND[0] in word and word not in SEND_COMMAND and words != [command]:
-            found += sent_by_shell(word, run, task, depth + 1)
+        return []
+    found: list[str] = []
+    words: list[str] = []
+    for token in tokens + [";"]:
+        if token and set(token) <= set(";&|()\n"):
+            found += sent_by_words(words, run, task, depth)
+            words = []
+        else:
+            words.append(token)
     return found
+
+
+def without_heredocs(script: str) -> str:
+    """A script without its here-documents' bodies, which are data the command reads, never commands."""
+    kept, ends = [], []
+    for line in script.split("\n"):
+        if ends:
+            if (line.lstrip("\t") if ends[0][1] else line) == ends[0][0]:
+                ends.pop(0)
+            continue
+        kept.append(line)
+        ends = [(m.group(3), bool(m.group(1))) for m in
+                re.finditer(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2", line)]
+    return "\n".join(kept)
+
+
+def sent_by_words(words: list, run: str, task: str, depth: int) -> list[str]:
+    """The reports one simple command (its words) sends: `<runner> acp-mcp-call t3_thread_send '<JSON>'` when the
+    command runs acp-mcp-call (itself, or the program, such as node, its path an argument before it), or a script
+    the command runs: sh/bash/zsh -c '<script>', ssh <host> <command>, eval <words>."""
+    if depth > REPORT_DEPTH:
+        return []
+    i = 0
+    while i < len(words) and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[i]) or os.path.basename(words[i]) in PREFIXES
+                              or (i and os.path.basename(words[i - 1]) in PREFIXES and words[i].startswith("-"))):
+        i += 1
+    if i >= len(words):
+        return []
+    program = os.path.basename(words[i])
+    if program in PRINTERS:
+        return []
+    for j in range(i, min(i + 3, len(words))):   # acp-mcp-call itself, or a script the program (node) runs
+        if tuple(words[j:j + 2]) == SEND_COMMAND and j + 2 < len(words):
+            if all(w.startswith(("$", "/", "~", ".", "-")) for w in words[i + 1:j]):
+                return message_statuses(report_json(words[j + 2]), run, task)
+    rest = words[i + 1:]
+    if program in SHELL_RUNNERS:
+        for k, w in enumerate(rest):
+            if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w) and k + 1 < len(rest):
+                return sent_by_shell(rest[k + 1], run, task, depth + 1)
+        return []
+    if program == "eval":
+        return sent_by_shell(" ".join(rest), run, task, depth + 1)
+    if program == "ssh":
+        k = 0
+        while k < len(rest) and rest[k].startswith("-"):
+            k += 2 if (len(rest[k]) == 2 and rest[k][1] in SSH_ARG_OPTIONS) else 1
+        return sent_by_shell(" ".join(rest[k + 1:]), run, task, depth + 1) if k + 1 < len(rest) else []
+    return []
 
 
 def claude_calls(path: str, run: str = "", task: str = "") -> tuple[dict, list, list]:
@@ -866,7 +933,7 @@ def claude_calls(path: str, run: str = "", task: str = "") -> tuple[dict, list, 
                                           "bg": bool(inp.get("run_in_background"))}
                     if c.get("name") in CLAUDE_SHELL:
                         starts.append((c.get("id"), t))
-                    said = report_statuses(inp, run, task)
+                    said = report_statuses(c.get("name", ""), inp, run, task)
                     if said:   # one report per call: its first report line
                         reports.append((c.get("id"), t, said[0]))
                 elif c.get("type") == "tool_result":
@@ -912,8 +979,8 @@ def codex_calls(path: str, run: str = "", task: str = "") -> tuple[dict, list, l
                 if name in CODEX_SHELL:
                     starts.append((p.get("call_id"), t))
                 raw = p.get("arguments")
-                said = report_statuses(report_json(raw) if isinstance(raw, str) else raw, run, task) \
-                    + report_statuses(p.get("input") or p.get("action"), run, task)
+                args = report_json(raw) if isinstance(raw, str) else (raw if raw is not None else p.get("action"))
+                said = report_statuses(name, args, run, task)
                 if said:
                     reports.append((p.get("call_id"), t, said[0]))
             elif kind.endswith("_output"):
