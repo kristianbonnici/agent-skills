@@ -144,7 +144,7 @@ schedule_task({
 })
 ```
 
-Record its ID in the ledger, disable it during an owner-requested pause (`enabled: false`), and delete it with `delete_scheduled_task` at the finish. Record each task waiting for a window in `watch.json` via `scripts/run-watch <run directory> --update-watch '{"tasks": {"<task ID>": {"status": "ready", "ready_reason": "waiting for merge window"}}}'`. On resume after a pause (or if a turn fails before chaining the next opening), calculate and schedule the next future opening rather than re-enabling a `once` wake whose `runAt` already passed.
+Record its ID in the ledger, disable it during an owner-requested pause (`enabled: false`), and delete it with `delete_scheduled_task` at the finish. On resume after a pause (or if a turn fails before chaining the next opening), calculate and schedule the next future opening rather than re-enabling a `once` wake whose `runAt` already passed. Record each task waiting for a window in `watch.json` via `scripts/run-watch <run directory> --update-watch '{"tasks": {"<task ID>": {"status": "ready", "ready_reason": "waiting for merge window"}}}'`.
 
 ## When a task's run fails or is cancelled
 
