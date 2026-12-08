@@ -2,7 +2,7 @@
 
 Who reviews, by the author's family, the level, the round and what has room. `scripts/choose-reviewers` encodes this file: run it for each round's lineup ([SKILL.md, section 2](../SKILL.md#2-choose-the-reviewers)), and read this when a case is unclear. If the two ever differ, follow this file and say so in your handoff or reply.
 
-The script's T3 targets use the single-instance defaults (`codex`, `claudeAgent`, `antigravity`, `opencode`). On a host with several instances of one provider, pass the instance the owner's profile or the run's common file allows as `--instance <route>=<id>`, and every instance in the effective exclusion set as `--forbid-instance <id>`: a route whose instance is forbidden is out, as if it had no room. For a reviewer that fails after the round's others started, it names the new model that takes the failed focus, or the running reviewer that owes a supplemental pass on it (Limits, below).
+The script's T3 targets use the single-instance defaults (`codex`, `claudeAgent`, `antigravity`, `opencode`). On a host with several instances of one provider, pass the instance the owner's profile or the run's common file allows as `--instance <route>=<id>`, and every instance in the effective exclusion set as `--forbid-instance <id>`: a route whose instance is forbidden is out, as if it had no room. For a reviewer that fails after the round's others started, it names the new model that takes the failed focus, or the running reviewer that owes a supplemental pass on it (Limits, below); a reviewer that takes both focuses takes the full diff, and with no paid reviewer of another family still running it names none, as the fallback row's reviewers launch on their own roles.
 
 ## The models
 
