@@ -91,6 +91,7 @@ if sys.version_info < (3, 9):    # the oldest Python its checks run on: macOS's 
           "python3 (on a Mac, Homebrew's), and over SSH through the login shell (zsh -l)", file=sys.stderr)
     sys.exit(69)
 
+import ast
 import errno
 import fcntl
 import hashlib
@@ -1390,18 +1391,39 @@ def add_to_ledger(ledger: str, line: str, tries: int = 5) -> None:
 
 
 NOT_TO_RUN = {"merged", "ready", "blocked", "failed", "stopped", "parked", "cancelled"}   # run-watch's DONE
+RUN_WATCH_SHARED = ("MERGE_WINDOW_WAIT", "READY_REASONS", "canonical_ready_reason")   # run-watch owns them
 _RUN_WATCH = {}
 
 
 def from_run_watch(name: str):
-    """A value whose one owner is run-watch (MERGE_WINDOW_WAIT, canonical_ready_reason), read once from the
-    run-watch beside this script (never HEARTBEAT_RUN_WATCH's stand-in); compiled here, never cached on disk."""
+    """One of RUN_WATCH_SHARED, read once from the run-watch beside this script (never HEARTBEAT_RUN_WATCH's
+    stand-in): only those top-level definitions are taken from its parsed source (annotations dropped) and run
+    here, so nothing else of run-watch runs in this process (not its Python 3.10 check, not its settings from
+    the environment), and nothing is cached on disk. OSError when they can't be read."""
     if not _RUN_WATCH:
         path = os.path.join(HERE, "run-watch")
-        module = {"__name__": "lho_run_watch", "__file__": path}
-        with open(path, encoding="utf-8") as fh:
-            exec(compile(fh.read(), path, "exec"), module)
-        _RUN_WATCH.update(module)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), path)
+            keep = []
+            for node in tree.body:
+                if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in RUN_WATCH_SHARED
+                                                        for t in node.targets):
+                    keep.append(node)
+                elif isinstance(node, ast.FunctionDef) and node.name in RUN_WATCH_SHARED:
+                    node.returns, node.decorator_list = None, []
+                    a = node.args
+                    for arg in a.posonlyargs + a.args + a.kwonlyargs + [x for x in (a.vararg, a.kwarg) if x]:
+                        arg.annotation = None
+                    keep.append(node)
+            module = {"__name__": "lho_run_watch_shared"}
+            exec(compile(ast.Module(body=keep, type_ignores=[]), path, "exec"), module)
+            missing = [n for n in RUN_WATCH_SHARED if n not in module]
+            if missing:
+                raise ValueError(f"it defines no {', '.join(missing)}")
+        except (OSError, SyntaxError, ValueError, TypeError, NameError) as e:
+            raise OSError(f"can't read the ready reasons from {path}: {e}") from None
+        _RUN_WATCH.update({n: module[n] for n in RUN_WATCH_SHARED})
     return _RUN_WATCH[name]
 
 
@@ -1415,7 +1437,10 @@ def release_line(watch: dict):
     if not isinstance(queued, list) or queued:
         return None   # tasks still to launch (or a list it can't read): the cadence still batches
     tasks = {t: v for t, v in (watch.get("tasks") or {}).items() if isinstance(v, dict)} if isinstance(watch.get("tasks"), dict) else {}
-    wait, canonical = from_run_watch("MERGE_WINDOW_WAIT"), from_run_watch("canonical_ready_reason")
+    try:
+        wait, canonical = from_run_watch("MERGE_WINDOW_WAIT"), from_run_watch("canonical_ready_reason")
+    except OSError as e:   # a broken install: said on every wake, never a crash
+        return f"note: {e}; the release line can't be checked: reinstall the skill's scripts"
     waiting = sorted(t for t, v in tasks.items() if str(v.get("status", "running")) == "ready"
                      and canonical(v.get("ready_reason")) == wait)
     if not waiting or any(str(v.get("status", "running")) not in NOT_TO_RUN for v in tasks.values()):

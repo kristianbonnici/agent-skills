@@ -1447,13 +1447,30 @@ def read_session(kind: str | None, log: str) -> tuple[dict, list, list, list]:
     return calls, reports, logs, starts
 
 
+def reflog(path: str, ref: str) -> tuple[str, str | None]:
+    """A reflog as "<sha>\t<selector>\t<subject>" lines, and why it couldn't be read (git failed, timed out or
+    wasn't there), else None: an empty reflog and a failed read are told apart."""
+    cmd = ["git", "-C", path, "log", "-g", "--date=iso-strict", "--format=%H%x09%gd%x09%gs", ref]
+    try:
+        done = capture(cmd, 10, env=dict(os.environ, LC_ALL="C"))
+    except (OSError, subprocess.SubprocessError) as e:
+        return "", f"git couldn't read {ref}'s reflog in {path}: {type(e).__name__}: {e}"
+    if done.returncode != 0:
+        return done.stdout, (f"git couldn't read {ref}'s reflog in {path} (exit {done.returncode}): "
+                             f"{short(' '.join(done.stderr.split()), 160) or 'no message'}")
+    return done.stdout, None
+
+
 def add_times(run_dir: str, watch: dict, tasks: dict, started: float, told: dict,
-              reports_by_task: dict) -> tuple[list[str], list[str], dict]:
+              reports_by_task: dict) -> tuple[list[str], list[str], dict, list[str]]:
     """L-XLF5's one owner of the times: each local task's commits (its worktree's reflog), merges (the
     integration branch's reflog: its own branch or a milestone of it) and report-backs not told before, added
     to times.log and marked in `told` (changed in place). Returns the new lines, notes (times.log couldn't be
-    written: those lines stay untold, so the next pass adds them), and each task's latest git time."""
+    written: those lines stay untold, so the next pass adds them), each task's latest git time, and the
+    reflogs it couldn't read (a wake reads them again next time; the finish says so)."""
     timed: list[tuple[str, str, str]] = []
+    misses: list[str] = []
+    repo_logs: dict = {}
     merged_times: dict[str, float] = {}
     branches = {k: v.get("branch") for k, v in (watch.get("tasks") or {}).items() if isinstance(v, dict)}
 
@@ -1465,7 +1482,9 @@ def add_times(run_dir: str, watch: dict, tasks: dict, started: float, told: dict
         launched = parse_time(task.get("launched")) or started
         out = []
         if os.path.isdir(task["worktree"]):
-            log = run(["git", "-C", task["worktree"], "log", "-g", "--date=iso-strict", "--format=%H%x09%gd%x09%gs", "HEAD"])
+            log, why = reflog(task["worktree"], "HEAD")
+            if why and os.path.exists(os.path.join(task["worktree"], ".git")):   # a folder outside git has no commits
+                misses.append(f"{tid}: {why}")
             for line in log.splitlines():
                 f = line.split("\t", 2)
                 if len(f) < 3:
@@ -1480,7 +1499,11 @@ def add_times(run_dir: str, watch: dict, tasks: dict, started: float, told: dict
                     out.append((t, "c" + f[0], f"commit {tid} {iso(t)} {f[0][:10]} {short(subject, 70)}"))
         repo, branch = watch.get("repo"), watch.get("integration_branch")
         if repo and branch and task.get("branch") and os.path.isdir(repo):
-            log = run(["git", "-C", repo, "log", "-g", "--date=iso-strict", "--format=%H%x09%gd%x09%gs", "refs/heads/" + branch])
+            if (repo, branch) not in repo_logs:   # one read of the integration branch per pass
+                repo_logs[(repo, branch)] = reflog(repo, "refs/heads/" + branch)
+                if repo_logs[(repo, branch)][1]:
+                    misses.append(repo_logs[(repo, branch)][1])
+            log = repo_logs[(repo, branch)][0]
             for line in log.splitlines():
                 f = line.split("\t", 2)
                 # its own branch or a milestone of it (<branch>-m2), never a sibling's such as <branch>-tests,
@@ -1512,14 +1535,15 @@ def add_times(run_dir: str, watch: dict, tasks: dict, started: float, told: dict
             notes.append(f"note: couldn't add the times to {os.path.join(run_dir, TIMES_LOG)}: {e}; they are printed again next time")
             for tid, k, _ in timed:   # not told, so the next wake prints and adds them again
                 told[tid] = [x for x in told[tid] if x != k]
-    return [line for _, _, line in timed], notes, merged_times
+    return [line for _, _, line in timed], notes, merged_times, misses
 
 
 def times_before_finishing(run_dir: str, watch: dict) -> tuple[list[str], list[str]]:
     """L-XLF5: the times a run setting "finishing" would otherwise lose (a merge after the last wake), from
     add_times alone: local tasks, sessions found without processes, no SSH and no machine checks. Called under
     run-watch.lock; saves the state's "told" so a later pass doesn't add them twice. Raises on a state it
-    can't read or save; returns the new lines and add_times' notes."""
+    can't read or save; returns the new lines and warnings (add_times' notes, the reflogs and session logs it
+    couldn't read)."""
     state_path = os.path.join(run_dir, "run-watch.state.json")
     state = load_json(state_path)
     if state is None and os.path.exists(state_path) or state is not None and not isinstance(state, dict):
@@ -1531,18 +1555,25 @@ def times_before_finishing(run_dir: str, watch: dict) -> tuple[list[str], list[s
     tasks = {k: v for k, v in all_tasks.items() if v.get("worktree") and k not in elsewhere}
     started = run_started(watch, run_dir)
     sessions = state.get("sessions") if isinstance(state.get("sessions"), dict) else {}
-    reports_by_task = {}
+    reports_by_task, unread = {}, []
     for tid, task in tasks.items():
         kind = harness_kind(task)
-        log = locate_session_log(task, kind, parse_time(task.get("launched")) or started, {}, {}, sessions.get(tid))
-        if log and os.access(log, os.R_OK):
-            reports_by_task[tid] = read_session(kind, log)[1]
+        if kind not in ("claude", "codex"):   # no report-backs read from any other harness's log
+            continue
+        try:   # one task's unreadable log never stops the others, nor any reflog
+            log = locate_session_log(task, kind, parse_time(task.get("launched")) or started, {}, {}, sessions.get(tid))
+            if log and os.access(log, os.R_OK):
+                reports_by_task[tid] = read_session(kind, log)[1]
+            elif log:
+                unread.append(f"{tid}: its session log {log} can't be read, so its report-backs weren't scanned")
+        except OSError as e:
+            unread.append(f"{tid}: its session log couldn't be read ({e}), so its report-backs weren't scanned")
     told = state.get("told") if isinstance(state.get("told"), dict) else {}
-    lines, notes, _ = add_times(run_dir, watch, tasks, started, told, reports_by_task)
-    if lines:
+    lines, notes, _, misses = add_times(run_dir, watch, tasks, started, told, reports_by_task)
+    if lines and not notes:   # added to times.log: told from now on
         state["told"] = told
         save_state(state_path, state)
-    return lines, notes
+    return lines, notes + misses + unread
 
 
 def on_computer(line: str, name: str) -> str:
@@ -1681,13 +1712,13 @@ def main(argv: list[str]) -> int:
             if refusal:
                 print(refusal, file=sys.stderr)
                 return 2
-            if patch.get("finishing"):   # the run's last times first (L-XLF5); never blocks the finish
+            if patch.get("finishing") is not None:   # the run's last times first (L-XLF5); never blocks the finish
                 try:
-                    new_lines, notes = times_before_finishing(run_abs, updated)
+                    new_lines, warnings = times_before_finishing(run_abs, updated)
                     for line in new_lines:
                         print(line)
-                    for note in notes:
-                        print(f"run-watch: warning: {note}", file=sys.stderr)
+                    for warning in warnings:   # the scan missed these: take those times from git reflog by hand
+                        print(f"run-watch: warning: {warning}", file=sys.stderr)
                 except Exception as e:   # noqa: BLE001 — fail open: "finishing" is written whatever the scan met
                     print(f"run-watch: warning: the times.log scan before \"finishing\" failed ({type(e).__name__}: {e}); "
                           "\"finishing\" is written anyway: take the last merges' times from the integration branch's "
@@ -2272,7 +2303,7 @@ def main(argv: list[str]) -> int:
 
     # Exact times for the ledger: commits, merges and report-backs not printed before.
     told = state.get("told", {})
-    timed_lines, times_notes, merged_times = add_times(run_dir, watch, tasks, started, told, reports_by_task)
+    timed_lines, times_notes, merged_times, _ = add_times(run_dir, watch, tasks, started, told, reports_by_task)
     lines.extend(timed_lines)
     lines.extend(times_notes)
 
