@@ -65,7 +65,7 @@ When a task rejects a finding its reviewer tagged a blocker, or gives it a lower
 
 ## A task with no independent reviewer
 
-A task whose review gate found no reviewer of another family available (each one and its replacement limited) reports `ready` with "no reviewer available" (record `"status": "ready", "ready_reason": "no reviewer available"` in `watch.json` via `--update-watch`). Don't merge it, and don't do its gate yourself: the contract promised an independent review. On a later wake, once a reviewer's subscription has room (after its reset), send the task a follow-up to run the review gate again; its dependents wait meanwhile. If no reviewer has room before the finish, it stays `ready` and the report lists it.
+A task whose review gate found no reviewer of another family available (each one and its replacement limited) reports `ready` with "no reviewer available" (record `"status": "ready", "ready_reason": "no reviewer available"` in `watch.json` via `--update-watch`). Don't merge it, and don't do its gate yourself: the contract promised an independent review. If an eligible reviewer's window resets within about six hours, schedule a resume wake for that reset; on a later wake once a reviewer's subscription has room, send the task a follow-up to run the review gate again; its dependents wait meanwhile. If no reviewer has room before the finish, it stays `ready` and the report lists it.
 
 ## A task with a live UI check pending
 
@@ -87,7 +87,7 @@ The integration branch may have moved, or the checkout may have been dirty at th
 
 ## Launching dependents
 
-A dependent task launches only when every prerequisite is `merged` (or `ready`, under "leave on branch", or when the contract explicitly allows stacking on a `ready` `"live UI check pending"` branch — in which case the stacked dependent reports `ready` with `"waiting on pending prerequisite"` and never fast-forwards the integration branch until every prerequisite whose commits would enter integration has merged); for a prerequisite split into milestones, once the milestone it needs is, based under "leave on branch" on that milestone's own branch. A prerequisite that merged after a split doesn't count for a dependent that needs its kept code: that dependent stays `parked` until the kept code merges.
+A dependent task launches only when every prerequisite is `merged` (or `ready` with `ready_reason` `"leave on branch"` under that policy — never `"review didn't converge"` or `"no reviewer available"` — or when the contract explicitly allows stacking on a `ready` `"live UI check pending"` branch, in which case the stacked dependent reports `ready` with `"waiting on pending prerequisite"` and never fast-forwards the integration branch until every prerequisite whose commits would enter integration has merged); for a prerequisite split into milestones, once the milestone it needs is, based under "leave on branch" on that milestone's own branch. A prerequisite that merged after a split doesn't count for a dependent that needs its kept code: that dependent stays `parked` until the kept code merges.
 
 - Base it on the current integration branch head, or, under "leave on branch", on the predecessor's branch: in T3 that branch is the launch's `baseRef`, and its brief says to rebase onto that branch, not the integration branch.
 - Mention in its brief what the predecessors added and where. This is the context a fresh agent lacks.
