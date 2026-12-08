@@ -116,10 +116,12 @@ Each line starts with a word saying what it is:
                    worktree, of each merge of its branch into the integration branch, and of each
                    report-back it sent, once each, for the ledger; they are also added to
                    <run directory>/times.log, so a wake that skimmed them loses none. A report-back is
-                   a line of a call's input (any tool's: a T3 send, or a shell or ssh call that sends
-                   it) that starts with "[long-horizon-orchestrator] run=<this run> task=<this task>";
-                   the run is watch.json's "run", else the run directory's name. The mark anywhere
-                   else on a line, or another run's or task's report, is never one (L-HGTG).
+                   a line that starts with "[long-horizon-orchestrator] run=<this run> task=<this task>"
+                   in a message a call sends, whatever the tool: T3's t3_thread_send (or the same
+                   through a tool_call wrapper), or the shell fallback `acp-mcp-call t3_thread_send
+                   '<JSON>'` (over ssh too); the run is watch.json's "run", else the run directory's
+                   name. The mark in any other text (a heredoc, a file written, an echo), or another
+                   run's or task's report, is never one (L-HGTG).
   cleanup <task>   a task with status "merged", no "cleaned" marker in watch.json, and a worktree
                    path still on disk 30 minutes or more after its last turn ended (once when first
                    crossing 30m, then at most hourly while still uncleaned)
@@ -247,10 +249,12 @@ CODEX_SHELL = {"shell", "shell_command", "exec_command", "exec", "local_shell", 
                "unified_exec"}
 AGENT_CLIS = {"codex", "claude", "opencode", "gemini", "agy", "copilot", "cursor-agent", "ccs"}
 REPORT = "[long-horizon-orchestrator]"
-# L-HGTG: a report-back is a line that starts with the mark and names this run and this task, never the mark
-# anywhere else (a test fixture, a heredoc, a quoted example, another run's or task's report in a shared log).
+# L-HGTG: a report-back is a line that starts with the mark and names this run and this task, in the message a
+# task sends (references/host-t3.md), never the mark anywhere else: a test fixture, a heredoc, a file written, an
+# echo, a quoted example, another run's or task's report in a shared log.
 REPORT_LINE = re.compile(r"^\[long-horizon-orchestrator\][ \t]+run=(\S+)[ \t]+task=(\S+)(.*)$", re.M)
-REPORT_DEPTH = 4   # layers of JSON and shell quoting a report is unwrapped from (a shell call that sends it)
+REPORT_DEPTH = 8          # how deep a call's input is read: nested objects, JSON arguments and shell layers together
+SEND_COMMAND = ("acp-mcp-call", "t3_thread_send")   # the shell fallback that sends it: <...> acp-mcp-call t3_thread_send '<JSON>'
 # Why a "ready" task isn't merged (references/ledger.md lists the same, in this order; the test holds them equal).
 # --update-watch keeps "ready_reason" on a "ready" task, one of these, and on no other; heartbeat reads them from here.
 MERGE_WINDOW_WAIT = "waiting for merge window"
@@ -770,45 +774,62 @@ def find_antigravity_db(task: dict, remembered: str | None) -> str | None:
 
 
 def report_statuses(value, run: str, task: str, depth: int = 0) -> list[str]:
-    """L-HGTG's one classifier of report-backs, for every log reader: the status of each line in a call's input
-    that starts with the report mark and names this run and this task, whatever the tool (a T3 send, a shell
-    call that sends it, the same over ssh). A string is read as lines; one holding the mark elsewhere on a line
-    is unwrapped once more: as JSON when it is a JSON object or list, else as shell words, of which only a JSON
-    argument (the send's arguments) or a nested script (an ssh or sh -c command) is read again. A quoted string
-    that merely starts with the mark (a test fixture, an echo) is an argument, never a report."""
+    """L-HGTG's one classifier of report-backs, for every log reader: the status of each report line, in order,
+    in a call's input. A report is a line that starts with the mark and names this run and this task, in a
+    "message" the call sends, whatever the tool: T3's t3_thread_send (its "message"), the same through a
+    tool_call wrapper (its "arguments", an object or JSON text), or the shell fallback, `acp-mcp-call
+    t3_thread_send '<JSON>'`, read from any shell command in the input, also inside another (ssh <host>
+    '<command>'). No other text counts: a command's own lines (a heredoc), a file's content, an echo or
+    another argument never sends a message, so the mark there is data. Never raises on what a log holds."""
     found: list[str] = []
     if depth > REPORT_DEPTH:
         return found
-    if isinstance(value, dict):
-        for v in value.values():
-            found += report_statuses(v, run, task, depth)
-        return found
     if isinstance(value, list):
-        for v in value:
-            found += report_statuses(v, run, task, depth)
+        for i, v in enumerate(value):   # an argv list ([..., "acp-mcp-call", "t3_thread_send", "<JSON>"]) too
+            if tuple(value[i:i + 2]) == SEND_COMMAND and i + 2 < len(value) and isinstance(value[i + 2], str):
+                found += report_statuses(report_json(value[i + 2]), run, task, depth + 1)
+            found += report_statuses(v, run, task, depth + 1)
         return found
-    if not isinstance(value, str) or REPORT not in value:
+    if isinstance(value, dict):
+        for key, v in value.items():
+            if key == "message" and isinstance(v, str):
+                for m in REPORT_LINE.finditer(v):
+                    if m.group(1) == run and m.group(2) == task:
+                        st = re.search(r"(?:^|\s)status=(\w+)", m.group(3))
+                        found.append(st.group(1) if st else "?")
+            elif key == "arguments" and isinstance(v, str):
+                found += report_statuses(report_json(v), run, task, depth + 1)
+            else:
+                found += report_statuses(v, run, task, depth + 1)
         return found
-    for m in REPORT_LINE.finditer(value):
-        if m.group(1) == run and m.group(2) == task:
-            st = re.search(r"(?:^|\s)status=(\w+)", m.group(3))
-            found.append(st.group(1) if st else "?")
-    if found or all(line.startswith(REPORT) for line in value.splitlines() if REPORT in line):
-        return found
-    text = value.strip()
-    if text[:1] in "{[":
-        try:
-            return report_statuses(json.loads(text), run, task, depth + 1)
-        except ValueError:
-            pass
+    if isinstance(value, str) and REPORT in value and SEND_COMMAND[0] in value:
+        found += sent_by_shell(value, run, task, depth + 1)
+    return found
+
+
+def report_json(text: str):
+    """JSON text as a value, or None when it isn't JSON (or nests too deeply to read)."""
     try:
-        words = shlex.split(value, comments=False, posix=True)
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+
+
+def sent_by_shell(command: str, run: str, task: str, depth: int) -> list[str]:
+    """The reports a shell command sends with `acp-mcp-call t3_thread_send '<JSON>'` (the JSON's "message"),
+    including in a command it passes on as one word (ssh <host> '<command>', sh -c '<command>')."""
+    found: list[str] = []
+    if depth > REPORT_DEPTH:
+        return found
+    try:
+        words = shlex.split(re.sub(r"(?m)^[ \t]*#.*$", "", command), posix=True)   # a comment line's apostrophe opens no quote
     except ValueError:
         return found
-    if words != [value]:
-        for w in words:
-            if REPORT in w and not w.lstrip().startswith(REPORT):
-                found += report_statuses(w, run, task, depth + 1)
+    for i, word in enumerate(words):
+        if tuple(words[i:i + 2]) == SEND_COMMAND and i + 2 < len(words):
+            found += report_statuses(report_json(words[i + 2]), run, task, depth + 1)
+        elif SEND_COMMAND[0] in word and word not in SEND_COMMAND and words != [command]:
+            found += sent_by_shell(word, run, task, depth + 1)
     return found
 
 
@@ -890,7 +911,9 @@ def codex_calls(path: str, run: str = "", task: str = "") -> tuple[dict, list, l
                                            "shell": name in CODEX_SHELL, "bg": False}
                 if name in CODEX_SHELL:
                     starts.append((p.get("call_id"), t))
-                said = report_statuses(p.get("arguments") or p.get("input") or p.get("action"), run, task)
+                raw = p.get("arguments")
+                said = report_statuses(report_json(raw) if isinstance(raw, str) else raw, run, task) \
+                    + report_statuses(p.get("input") or p.get("action"), run, task)
                 if said:
                     reports.append((p.get("call_id"), t, said[0]))
             elif kind.endswith("_output"):
