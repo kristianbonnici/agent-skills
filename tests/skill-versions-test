@@ -41,6 +41,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 python3 -I - "$mode" "$script_path" "${target_root:-$repo_root}" <<'EOF'
+import errno
 import os
 import re
 import stat
@@ -51,30 +52,82 @@ from pathlib import Path
 
 MAX_BYTES = 20_480
 MAX_WORDS = 3_000
+MAX_BASELINE_BYTES = 1024 * 1024
 BASELINE_REL = Path("tests") / "skill-size-baselines.tsv"
 SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
+POS_INT_RE = re.compile(r"^[1-9][0-9]{0,9}$")
+DIR_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+FILE_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+
+def _read_baseline_bytes(root, rel):
+    """Open tests/skill-size-baselines.tsv relative to root via directory descriptors with
+    O_NOFOLLOW and O_NONBLOCK, fstat the opened fd, and read from the same descriptor (no TOCTOU)."""
+    try:
+        root_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError as err:
+        return None, f"{rel}: cannot open root directory ({err.strerror or err})"
+    tests_fd = None
+    file_fd = None
+    try:
+        try:
+            tests_fd = os.open("tests", DIR_NOFOLLOW_FLAGS, dir_fd=root_fd)
+        except OSError as err:
+            if err.errno == errno.ENOENT:
+                return None, None
+            if err.errno == errno.ELOOP:
+                return None, f"{rel}: parent directory tests/ must not be a symlink"
+            if err.errno == errno.ENOTDIR:
+                try:
+                    if stat.S_ISLNK(os.lstat("tests", dir_fd=root_fd).st_mode):
+                        return None, f"{rel}: parent directory tests/ must not be a symlink"
+                except OSError:
+                    pass
+                return None, f"{rel}: parent path tests is not a directory"
+            return None, f"{rel}: cannot open tests/ ({err.strerror or err})"
+        try:
+            file_fd = os.open("skill-size-baselines.tsv", FILE_NOFOLLOW_FLAGS, dir_fd=tests_fd)
+        except OSError as err:
+            if err.errno == errno.ENOENT:
+                return None, None
+            if err.errno in (errno.ELOOP, errno.ENXIO):
+                return None, f"{rel}: must be a regular file (not a symlink, directory, or special file)"
+            return None, f"{rel}: cannot open ({err.strerror or err})"
+        try:
+            st = os.fstat(file_fd)
+        except OSError as err:
+            return None, f"{rel}: cannot stat ({err.strerror or err})"
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"{rel}: must be a regular file (not a symlink, directory, or special file)"
+        if st.st_size > MAX_BASELINE_BYTES:
+            return None, f"{rel}: exceeds {MAX_BASELINE_BYTES:,} B size limit"
+        fh = os.fdopen(file_fd, "rb")
+        file_fd = None  # owned by fh now
+        try:
+            with fh:
+                raw = fh.read(MAX_BASELINE_BYTES + 1)
+        except OSError as err:
+            return None, f"{rel}: cannot read ({err.strerror or err})"
+        if len(raw) > MAX_BASELINE_BYTES:
+            return None, f"{rel}: exceeds {MAX_BASELINE_BYTES:,} B size limit"
+        return raw, None
+    finally:
+        for fd in (file_fd, tests_fd, root_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 def load_size_baselines(root):
     """Load committed per-skill over-budget ratchet baselines from tests/skill-size-baselines.tsv."""
-    tests_dir = root / "tests"
-    path = root / BASELINE_REL
     rel = BASELINE_REL.as_posix()
-    if tests_dir.is_symlink():
-        return {}, [f"{rel}: parent directory tests/ must not be a symlink"]
-    try:
-        st = path.lstat()
-    except FileNotFoundError:
+    raw, read_err = _read_baseline_bytes(root, rel)
+    if read_err is not None:
+        return {}, [read_err]
+    if raw is None:
         return {}, []
-    except OSError as err:
-        return {}, [f"{rel}: cannot stat ({err.strerror or err})"]
-    if not stat.S_ISREG(st.st_mode):
-        return {}, [f"{rel}: must be a regular file (not a symlink, directory, or special file)"]
-    try:
-        raw = path.read_bytes()
-    except OSError as err:
-        return {}, [f"{rel}: cannot read ({err.strerror or err})"]
     try:
         text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError:
@@ -348,8 +401,7 @@ def run_self_tests(script_path):
         p_gf = write_skill(gf, "big-skill", "2.0.0", " ".join(["word"] * 4_000) + "\n")
         gf_bytes = len(p_gf.read_bytes())
         gf_words = len(p_gf.read_text(encoding="utf-8").split())
-        assert gf_bytes < MAX_BYTES or gf_bytes > MAX_BYTES  # sanity
-        assert gf_words > MAX_WORDS
+        assert gf_bytes > 0 and gf_words > MAX_WORDS
         write_baselines(gf, f"# Comment line\n\nbig-skill\t{gf_bytes}\t{gf_words}\n", newline="\r\n")
         res = invoke("--root", str(gf))
         assert res.returncode == 0, (res.stdout, res.stderr)
@@ -408,6 +460,7 @@ def run_self_tests(script_path):
             ("bad-int", "big-skill\t25000.5\t4000\n", "must be positive integers"),
             ("zero-int", "big-skill\t0\t4000\n", "must be positive integers"),
             ("neg-int", "big-skill\t-1\t4000\n", "must be positive integers"),
+            ("huge-int", f"big-skill\t{'9' * 5000}\t4000\n", "must be positive integers"),
             ("bad-name", "Big_Skill\t25000\t4000\n", "invalid skill name"),
             ("dup-skill", "big-skill\t25000\t4000\nbig-skill\t26000\t4100\n", "duplicate baseline"),
             ("unknown-skill", "ghost-skill\t25000\t4000\n", "unknown skill 'ghost-skill'"),
@@ -436,6 +489,22 @@ def run_self_tests(script_path):
         (dir_base / BASELINE_REL).mkdir(parents=True, exist_ok=True)
         res = invoke("--root", str(dir_base))
         assert res.returncode == 1 and "must be a regular file" in res.stderr, (res.stdout, res.stderr)
+
+        fifo_base = work / "bad-baseline-fifo"
+        write_skill(fifo_base, "tiny", "1.0.0", "Short.\n")
+        (fifo_base / "tests").mkdir(parents=True, exist_ok=True)
+        os.mkfifo(fifo_base / BASELINE_REL)
+        res = invoke("--root", str(fifo_base))
+        assert res.returncode == 1 and "must be a regular file" in res.stderr, (res.stdout, res.stderr)
+
+        sym_tests = work / "bad-baseline-symtests"
+        write_skill(sym_tests, "tiny", "1.0.0", "Short.\n")
+        outside_tests = work / "outside-tests-dir"
+        outside_tests.mkdir(parents=True, exist_ok=True)
+        (outside_tests / "skill-size-baselines.tsv").write_text("tiny\t25000\t4000\n", encoding="utf-8")
+        os.symlink(outside_tests, sym_tests / "tests")
+        res = invoke("--root", str(sym_tests))
+        assert res.returncode == 1 and "must not be a symlink" in res.stderr, (res.stdout, res.stderr)
 
         utf8_dir = work / "bad-baseline-utf8"
         write_skill(utf8_dir, "tiny", "1.0.0", "Short.\n")
