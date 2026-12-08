@@ -31,6 +31,12 @@ flowchart TD
   repository. `skills/skill-evolution/scripts/lessons` is the only writer: each entry's own file
   and a random ID that never changes mean two computers never edit the same text, nothing is
   renumbered, and an ID shown to the owner holds for good.
+- **The post-run audit script** (`skills/skill-evolution/scripts/audit-run`) is strictly read-only:
+  it inspects a finished run directory's structured artifacts (`facts.json`, `watch.json`,
+  `report/costs.json`, `report/summary.txt`, `times.log`, `usage/providers.jsonl`, gate-artifact
+  `review*/` folders locally and under `computers/`, and merged tasks' leftover `scratch/` folders)
+  before human or agent judgment so concrete efficiency and report-sanity regressions never go
+  unnoticed.
 - **An applied change** lands here like any other: the skill's version raised, its changelog entry
   with the evidence in aggregate, and longer evidence in `docs/skills/<skill>/evidence.md`.
 

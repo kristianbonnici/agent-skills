@@ -11,9 +11,12 @@
 #    inline blocker titles, >=3-round same-finding blocker recurrence highlights and round-1
 #    follow-ups fixed, digit-suffixed rework folders, version-aware non-blocker cap
 #    (including unparseable/missing gate versions), relaunch cost and overlapping wall-clock interval
-#    merging, incomplete costs denominator fallback, finish-phase tails, multi-round --round scoping
-#    and Latest-vs-Earlier grouping, longest-wait sanity, nested remote records, depth-limit
-#    reporting, malformed records, symlink/FIFO safety, and CLI exit codes.
+#    merging, incomplete costs denominator fallback, included subagent & minor-malformed / round-scoped
+#    cost alignment, gate-folder artifact detection (ignoring non-gate review-* asset folders and
+#    captures/), late/missing usage sampling and stray root usage files, leftover >100 MB scratch/
+#    on merged tasks (respecting KEEP, hardlinks, symlinks, FIFOs and unreadable dirs), finish-phase
+#    tails, multi-round --round scoping and Latest-vs-Earlier grouping, longest-wait sanity, nested
+#    remote records, depth-limit reporting, malformed records, symlink/FIFO safety, and CLI exit codes.
 set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -1457,5 +1460,380 @@ assert "blocker counts: 4 -> 2 -> 3 -> 3 (R1 follow-ups fixed: 1)" in churn["Saw
 assert "R1 follow-ups" not in churn["None"]["message"] and "r1_follow_ups_fixed" not in churn["None"]["details"], churn["None"]
 res_fu_h = run_audit(r1fu)
 assert "(R1 follow-ups fixed: 2)" in res_fu_h.stdout and "(R1 follow-ups fixed: 1)" in res_fu_h.stdout, res_fu_h.stdout
+
+
+# 26. L-947R: gate-folder detection requires gate artifacts (review.json, threads.txt, wake.txt,
+# round-/look-/reply-*.md); pure asset folders (review-pictures/, review-notes/, captures/) are ignored
+# while genuinely incomplete gate folders are still caught.
+gate_det = work / "gate-detection-run"
+write_json(gate_det / "facts.json", {
+    "run": {"start": "01:00", "end": "01:30"},
+    "tasks": [
+        {"id": "T1", "name": "Clean with review assets", "status": "merged", "launched": "01:00", "ended": "01:25"},
+        {"id": "T2", "name": "Incomplete gate artifacts", "status": "merged", "launched": "01:00", "ended": "01:25"},
+        {"id": "T3", "name": "Remote with assets + incomplete gate", "computer": "studio-mac", "status": "merged", "launched": "01:00", "ended": "01:25"},
+    ],
+})
+write_json(gate_det / "T1" / "review" / "review.json", base_review())
+write_text(gate_det / "T1" / "review" / "captures" / "before.png", "png-bytes")
+write_text(gate_det / "T1" / "review-pictures" / "shot-1.png", "png-bytes")
+write_text(gate_det / "T1" / "review-pictures" / "shot-2.jpg", "jpg-bytes")
+write_text(gate_det / "T1" / "review-pictures" / "captures" / "extra.png", "png-bytes")
+write_text(gate_det / "T1" / "review-notes" / "notes.md", "scratch notes\n")
+write_text(gate_det / "T1" / "review-fixup-pictures" / "fix.png", "png-bytes")
+(gate_det / "T1" / "review-empty").mkdir(parents=True, exist_ok=True)
+# A directory named like a report file must NOT count as a gate report file.
+(gate_det / "T1" / "review-notes" / "round-1-sol.md").mkdir(parents=True, exist_ok=True)
+# Top-level run scratch/ holding a review-* folder is never treated as a task.
+write_text(gate_det / "scratch" / "review-tmp" / "round-1-sol.md", "tmp\n")
+
+write_json(gate_det / "T2" / "review" / "review.json", base_review())
+write_text(gate_det / "T2" / "review-2" / "round-1-sol.md", "# Round 1\n")
+write_text(gate_det / "T2" / "review-3" / "threads.txt", "thread-1\n")
+write_text(gate_det / "T2" / "review-4" / "wake.txt", "wake-1\n")
+write_text(gate_det / "T2" / "review-5" / "look-1-sonnet.md", "# Visual look\n")
+write_text(gate_det / "T2" / "review-6" / "reply-1-sol.md", "# Reply\n")
+
+write_json(gate_det / "computers" / "studio-mac" / "T3" / "review" / "review.json", base_review())
+write_text(gate_det / "computers" / "studio-mac" / "T3" / "review" / "captures" / "shot.png", "png")
+write_text(gate_det / "computers" / "studio-mac" / "T3" / "review-pictures" / "shot.png", "png")
+write_text(gate_det / "computers" / "studio-mac" / "T3" / "review-2" / "round-1-sol.md", "# Remote R1\n")
+
+res_gd = run_audit(gate_det, "--json")
+assert res_gd.returncode == 0, res_gd.stderr
+gd_data = json.loads(res_gd.stdout)
+missing_rjs = sorted(a["subject"] for a in gd_data["anomalies"] if a["details"].get("reason") == "missing_review_json")
+assert missing_rjs == [
+    "T2/review-2/review.json",
+    "T2/review-3/review.json",
+    "T2/review-4/review.json",
+    "T2/review-5/review.json",
+    "T2/review-6/review.json",
+    "computers/studio-mac/T3/review-2/review.json",
+], missing_rjs
+assert not any(a["details"].get("reason") == "post_gate_rework" for a in gd_data["anomalies"]), gd_data["anomalies"]
+assert not any("review-pictures" in a["subject"] or "review-notes" in a["subject"] or "captures" in a["subject"] or "scratch" in a["subject"]
+               for a in gd_data["anomalies"]), gd_data["anomalies"]
+assert gd_data["summary"]["gates"] == 3, gd_data["summary"]
+
+
+# 27. L-5P26: late-starting or missing subscription usage sampling in usage/providers.jsonl
+# and stray root providers.jsonl / machine.jsonl detection.
+usage_run = work / "usage-sampling-run"
+write_json(usage_run / "facts.json", {
+    "run": {"start": "2026-12-08 01:00", "end": "2026-12-08 10:00"},
+    "pauses": [
+        {"start": "2026-12-08 09:05", "end": "2026-12-08 09:40", "reason": "quota pause"},
+    ],
+    "rounds": [
+        {"n": 1, "title": "Clean round", "start": "2026-12-08 01:00", "end": "2026-12-08 02:00"},
+        {"n": 2, "title": "Late start 25m", "start": "2026-12-08 03:00", "end": "2026-12-08 04:00"},
+        {"n": 3, "title": "Final-only sample", "start": "2026-12-08 05:00", "end": "2026-12-08 05:45"},
+        {"n": 4, "title": "Short round 15m", "start": "2026-12-08 06:00", "end": "2026-12-08 06:15"},
+        {"n": 5, "title": "No valid samples", "start": "2026-12-08 07:00", "end": "2026-12-08 08:00"},
+        {"n": 6, "title": "Paused then sampled", "start": "2026-12-08 09:00", "end": "2026-12-08 10:00"},
+    ],
+    "tasks": [
+        {"id": f"R{i}-T1", "name": f"Task {i}", "round": i, "status": "merged",
+         "launched": f"2026-12-08 0{i if i < 6 else 9}:02", "ended": f"2026-12-08 0{i if i < 6 else 9}:12"}
+        for i in range(1, 7)
+    ],
+})
+for i in range(1, 7):
+    write_json(usage_run / f"R{i}-T1" / "review" / "review.json", base_review())
+
+def prov_line(ts, used=10):
+    return json.dumps({"t": ts, "kind": "cached", "providers": {"claude": {"windows": {"weekly": {"used": used}}}}})
+
+write_text(usage_run / "usage" / "providers.jsonl", "\n".join([
+    # Round 1: prompt start (01:02)
+    prov_line("2026-12-08T01:02:00+02:00", 10),
+    prov_line("2026-12-08T01:30:00+02:00", 12),
+    prov_line("2026-12-08T02:00:00+02:00", 14),
+    # Round 2: late start (03:25, +25m > 20m)
+    prov_line("2026-12-08T03:25:00+02:00", 20),
+    prov_line("2026-12-08T03:55:00+02:00", 22),
+    # Round 3: single --final sample at end of 45m round
+    prov_line("2026-12-08T05:45:00+02:00", 30),
+    # Round 4: short 15m round with single --final sample -> clean
+    prov_line("2026-12-08T06:15:00+02:00", 31),
+    # Round 5: only an empty providers reading + malformed line -> missing_usage_sampling
+    json.dumps({"t": "2026-12-08T07:05:00+02:00", "kind": "live", "providers": {}}),
+    "{broken json line",
+    # Round 6: paused 09:05-09:40 (35m), first sample 09:42 (net delay 7m <= 20m) -> clean
+    prov_line("2026-12-08T09:42:00+02:00", 40),
+    prov_line("2026-12-08T09:58:00+02:00", 42),
+]) + "\n")
+# Stray root JSONL files directly in run root!
+write_text(usage_run / "providers.jsonl", prov_line("2026-12-08T03:05:00+02:00", 18) + "\n")
+write_text(usage_run / "machine.jsonl", json.dumps({"t": "2026-12-08T03:05:00+02:00", "cpu": 25.0}) + "\n")
+
+res_u = run_audit(usage_run, "--json")
+assert res_u.returncode == 0, res_u.stderr
+u_anoms = json.loads(res_u.stdout)["anomalies"]
+usage_flags = {a["round"]: a for a in u_anoms if a["details"].get("reason") in ("late_usage_sampling", "missing_usage_sampling")}
+assert set(usage_flags) == {2, 3, 5}, usage_flags
+assert usage_flags[2]["details"]["reason"] == "late_usage_sampling" and usage_flags[2]["details"]["delay_minutes"] == 25.0, usage_flags[2]
+assert "03:25" in usage_flags[2]["message"] and "03:00" in usage_flags[2]["message"], usage_flags[2]["message"]
+assert usage_flags[3]["details"]["reason"] == "late_usage_sampling" and "only 1 sample" in usage_flags[3]["message"], usage_flags[3]
+assert usage_flags[5]["details"]["reason"] == "missing_usage_sampling", usage_flags[5]
+stray_flags = [a for a in u_anoms if a["details"].get("reason") == "stray_root_usage_files"]
+assert len(stray_flags) == 1 and stray_flags[0]["details"]["files"] == ["providers.jsonl", "machine.jsonl"] and stray_flags[0]["round"] is None, stray_flags
+
+# --round 2 shows Round 2 late sampling + run-wide stray root files, and hides Round 3 and Round 5.
+res_u2 = run_audit(usage_run, "--round", "2", "--json")
+assert res_u2.returncode == 0, res_u2.stderr
+u2_reasons = [(a["round"], a["details"].get("reason")) for a in json.loads(res_u2.stdout)["anomalies"]
+              if a["details"].get("reason") in ("late_usage_sampling", "missing_usage_sampling", "stray_root_usage_files")]
+assert (2, "late_usage_sampling") in u2_reasons and (None, "stray_root_usage_files") in u2_reasons, u2_reasons
+assert not any(r in (3, 5) for r, _ in u2_reasons), u2_reasons
+
+# Boundary: exactly 20m delay with multiple samples -> NOT flagged; 21m delay -> FLAGGED.
+usage_edge = work / "usage-edge-run"
+write_json(usage_edge / "facts.json", {
+    "run": {"start": "2026-12-08 01:00", "end": "2026-12-08 02:00"},
+    "tasks": [{"id": "T1", "name": "Edge", "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:58"}],
+})
+write_json(usage_edge / "T1" / "review" / "review.json", base_review())
+write_text(usage_edge / "usage" / "providers.jsonl",
+           prov_line("2026-12-08T01:20:00+02:00", 10) + "\n" + prov_line("2026-12-08T01:55:00+02:00", 12) + "\n")
+edge_ok = json.loads(run_audit(usage_edge, "--json").stdout)["anomalies"]
+assert not any(a["details"].get("reason") == "late_usage_sampling" for a in edge_ok), edge_ok
+write_text(usage_edge / "usage" / "providers.jsonl",
+           prov_line("2026-12-08T01:21:00+02:00", 10) + "\n" + prov_line("2026-12-08T01:55:00+02:00", 12) + "\n")
+edge_late = json.loads(run_audit(usage_edge, "--json").stdout)["anomalies"]
+assert any(a["details"].get("reason") == "late_usage_sampling" and a["details"]["delay_minutes"] == 21.0 for a in edge_late), edge_late
+
+
+# 28. L-XN2B & L-JDMU: cost-share alignment for included threads, minor unplaced malformed records,
+# round-scoped costs, while still skipping genuinely missing priced threads.
+# Case A: included Claude Code subagent thread -> complete (0 gaps), review share evaluated normally.
+inc_sub = work / "cost-included-subagent-run"
+write_json(inc_sub / "facts.json", {
+    "run": {"start": "2026-12-08 01:00", "end": "2026-12-08 01:30"},
+    "tasks": [{"id": "T1", "name": "A", "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:26"}],
+})
+write_json(inc_sub / "T1" / "review" / "review.json", base_review())
+write_json(inc_sub / "report" / "costs.json", {
+    "lines": [
+        {"thread": "t-orch", "owner": "orchestrator", "role": "orchestrator", "harness": "claude", "model": "claude-opus-5-5", "usd": 10.0},
+        {"thread": "thread:subagent:fable-1", "owner": "orchestrator", "role": "helper", "harness": "claude",
+         "model": "claude-fable-5-2", "tokens": None, "usd": None, "included": True,
+         "basis": "in its parent's Claude figures (a Claude Code subagent)", "billed": False},
+        {"thread": "t-1", "owner": "T1", "role": "task", "harness": "claude", "model": "claude-opus-5-5", "usd": 50.0},
+        {"thread": "t-r1", "owner": "T1", "role": "reviewer", "harness": "codex", "model": "gpt-6.2-sol", "usd": 40.0},
+    ],
+    "totals": {
+        "total": 100.0,
+        "by_role": {"orchestrator": 10.0, "task": 50.0, "reviewer": 40.0},
+        "owners": {
+            "orchestrator": {"total": 10.0, "roles": {"orchestrator": 10.0}, "incomplete": []},
+            "T1": {"total": 90.0, "roles": {"task": 50.0, "reviewer": 40.0}, "incomplete": []},
+        },
+        "incomplete": {},
+        "computers_missing": {},
+        "malformed": 0,
+        "orchestrator_counted": True,
+        "threads_not_counted": {},
+        "threads_included": {"claude": 1},
+    },
+})
+sub_data = json.loads(run_audit(inc_sub, "--json").stdout)
+assert any(a["details"].get("reason") == "review_cost_share" for a in sub_data["anomalies"]), sub_data["anomalies"]
+assert not any(a["details"].get("reason") == "costs_incomplete_denominator" for a in sub_data["anomalies"]), sub_data["anomalies"]
+
+# Case B: minor unplaced malformed record (malformed=1, 0 missing threads) -> does NOT skip review share, notes "(1 record skipped)".
+mal_cost = work / "cost-minor-malformed-run"
+write_json(mal_cost / "facts.json", {
+    "run": {"start": "2026-12-08 01:00", "end": "2026-12-08 01:30"},
+    "tasks": [{"id": "T1", "name": "A", "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:26"}],
+})
+write_json(mal_cost / "T1" / "review" / "review.json", base_review())
+write_json(mal_cost / "report" / "costs.json", {
+    "totals": {
+        "total": 100.0,
+        "by_role": {"orchestrator": 10.0, "task": 50.0, "reviewer": 40.0},
+        "owners": {"T1": {"total": 90.0, "roles": {"task": 50.0, "reviewer": 40.0}, "incomplete": []}},
+        "incomplete": {},
+        "computers_missing": {},
+        "malformed": 1,
+        "orchestrator_counted": True,
+        "threads_not_counted": {},
+    },
+})
+mal_data = json.loads(run_audit(mal_cost, "--json").stdout)
+rev_shares = [a for a in mal_data["anomalies"] if a["details"].get("reason") == "review_cost_share"]
+assert len(rev_shares) == 1 and "(1 record skipped)" in rev_shares[0]["message"] and rev_shares[0]["details"]["skipped_records"] == 1, rev_shares
+assert not any(a["details"].get("reason") == "costs_incomplete_denominator" for a in mal_data["anomalies"]), mal_data["anomalies"]
+
+# Healthy review share (20%) with malformed=2 -> 0 cost anomalies, no incomplete denominator.
+write_json(mal_cost / "report" / "costs.json", {
+    "totals": {
+        "total": 100.0,
+        "by_role": {"orchestrator": 10.0, "task": 70.0, "reviewer": 20.0},
+        "owners": {"T1": {"total": 90.0, "roles": {"task": 70.0, "reviewer": 20.0}, "incomplete": []}},
+        "incomplete": {},
+        "computers_missing": {},
+        "malformed": 2,
+        "orchestrator_counted": True,
+        "threads_not_counted": {},
+    },
+})
+mal_ok = json.loads(run_audit(mal_cost, "--json").stdout)
+assert not any(a["details"].get("reason") in ("review_cost_share", "costs_incomplete_denominator") for a in mal_ok["anomalies"]), mal_ok["anomalies"]
+
+# Case C: round-scoped costs.json (round 2 has 0 malformed & 0 missing threads while whole run had missing computer from round 1).
+rnd_cost = work / "cost-round-scoped-run"
+write_json(rnd_cost / "facts.json", {
+    "run": {"start": "2026-12-08 01:00", "end": "2026-12-08 04:00"},
+    "rounds": [
+        {"n": 1, "title": "R1", "start": "2026-12-08 01:00", "end": "2026-12-08 02:00"},
+        {"n": 2, "title": "R2", "start": "2026-12-08 03:00", "end": "2026-12-08 04:00"},
+    ],
+    "tasks": [
+        {"id": "R1-T1", "name": "R1", "round": 1, "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:58"},
+        {"id": "R2-T1", "name": "R2", "round": 2, "status": "merged", "launched": "2026-12-08 03:02", "ended": "2026-12-08 03:58"},
+    ],
+})
+write_json(rnd_cost / "R1-T1" / "review" / "review.json", base_review())
+write_json(rnd_cost / "R2-T1" / "review" / "review.json", base_review())
+write_json(rnd_cost / "report" / "costs.json", {
+    "totals": {
+        "total": 200.0,
+        "by_role": {"orchestrator": 20.0, "task": 100.0, "reviewer": 80.0},
+        "owners": {},
+        "incomplete": {"ran on den-mac, whose costs didn't arrive": 1},
+        "computers_missing": {"den-mac": ["R1-T1"]},
+        "malformed": 1,
+        "orchestrator_counted": True,
+        "threads_not_counted": {"claude": 1},
+    },
+    "round": {
+        "n": 2,
+        "totals": {
+            "total": 100.0,
+            "by_role": {"orchestrator": 10.0, "task": 50.0, "reviewer": 40.0},
+            "owners": {"R2-T1": {"total": 90.0, "roles": {"task": 50.0, "reviewer": 40.0}, "incomplete": []}},
+            "incomplete": {},
+            "computers_missing": {},
+            "malformed": 0,
+            "orchestrator_counted": True,
+            "threads_not_counted": {},
+        },
+    },
+})
+rc2 = json.loads(run_audit(rnd_cost, "--round", "2", "--json").stdout)
+assert rc2["round_anomalies"] == 1 and rc2["run_wide_anomalies"] == 0, rc2
+assert rc2["anomalies"][0]["details"]["reason"] == "review_cost_share" and rc2["anomalies"][0]["round"] == 2, rc2["anomalies"]
+assert "skipped" not in rc2["anomalies"][0]["message"], rc2["anomalies"]
+
+# Case D: genuinely missing priced thread (threads_not_counted non-zero) STILL skips review-share check.
+write_json(mal_cost / "report" / "costs.json", {
+    "totals": {
+        "total": 100.0,
+        "by_role": {"orchestrator": 10.0, "task": 50.0, "reviewer": 40.0},
+        "owners": {"T1": {"total": 90.0, "roles": {"task": 50.0, "reviewer": 40.0}, "incomplete": []}},
+        "incomplete": {},
+        "computers_missing": {},
+        "malformed": 0,
+        "orchestrator_counted": True,
+        "threads_not_counted": {"copilot": 1},
+    },
+})
+uncounted_data = json.loads(run_audit(mal_cost, "--json").stdout)
+assert not any(a["details"].get("reason") == "review_cost_share" for a in uncounted_data["anomalies"]), uncounted_data["anomalies"]
+assert any(a["details"].get("reason") == "costs_incomplete_denominator" for a in uncounted_data["anomalies"]), uncounted_data["anomalies"]
+
+
+# 29. L-MKLQ: leftover >100 MB scratch/ on merged tasks without KEEP (safe bounded walk, hardlink dedup,
+# symlink/FIFO/unreadable safety, top-level run scratch/ ignored, --round scoping).
+scratch_run = work / "merged-scratch-run"
+MB = 1024 * 1024
+
+def make_sparse(path: Path, size: int):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.truncate(size)
+
+write_json(scratch_run / "facts.json", {
+    "run": {"start": "2026-12-08 01:00", "end": "2026-12-08 04:00"},
+    "rounds": [
+        {"n": 1, "title": "R1", "start": "2026-12-08 01:00", "end": "2026-12-08 02:00"},
+        {"n": 2, "title": "R2", "start": "2026-12-08 03:00", "end": "2026-12-08 04:00"},
+    ],
+    "tasks": [
+        {"id": "T1", "name": "Merged 105MB", "round": 1, "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:58"},
+        {"id": "T2", "name": "Merged exact 100MB", "round": 1, "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:58"},
+        {"id": "T3", "name": "Merged hardlinked 60MBx2", "round": 1, "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:58"},
+        {"id": "T4", "name": "Merged with task KEEP", "round": 1, "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:58"},
+        {"id": "T5", "name": "Merged with scratch KEEP", "round": 1, "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:58"},
+        {"id": "T6", "name": "Unmerged ready 200MB", "round": 2, "status": "ready", "launched": "2026-12-08 03:02", "ended": "2026-12-08 03:58"},
+        {"id": "T7", "name": "Merged symlink+FIFO", "round": 2, "status": "merged", "launched": "2026-12-08 03:02", "ended": "2026-12-08 03:58"},
+        {"id": "T8", "name": "Merged unreadable+150MB", "round": 2, "status": "merged", "launched": "2026-12-08 03:02", "ended": "2026-12-08 03:58"},
+        {"id": "T9", "name": "Merged symlinked scratch", "round": 2, "status": "merged", "launched": "2026-12-08 03:02", "ended": "2026-12-08 03:58"},
+    ],
+})
+write_json(scratch_run / "watch.json", {
+    "started": "2026-12-08T01:00:00+02:00",
+    "tasks": {
+        "T1": {"status": "merged"},
+        "T2": {"status": "merged"},
+        "T3": {"status": "merged"},
+        "T4": {"status": "merged"},
+        "T5": {"status": "merged"},
+        "T6": {"status": "ready"},
+        "T7": {"status": "merged"},
+        "T8": {"status": "merged"},
+        "T9": {"status": "merged"},
+    },
+})
+for i in range(1, 10):
+    write_json(scratch_run / f"T{i}" / "review" / "review.json", base_review())
+
+make_sparse(scratch_run / "T1" / "scratch" / "models" / "weights.bin", 105 * MB)
+make_sparse(scratch_run / "T2" / "scratch" / "exact.bin", 100 * MB)
+make_sparse(scratch_run / "T3" / "scratch" / "a.bin", 60 * MB)
+os.link(scratch_run / "T3" / "scratch" / "a.bin", scratch_run / "T3" / "scratch" / "b.bin")
+write_text(scratch_run / "T4" / "KEEP", "keep\n")
+make_sparse(scratch_run / "T4" / "scratch" / "huge.bin", 200 * MB)
+write_text(scratch_run / "T5" / "scratch" / "KEEP", "keep\n")
+make_sparse(scratch_run / "T5" / "scratch" / "huge.bin", 200 * MB)
+make_sparse(scratch_run / "T6" / "scratch" / "huge.bin", 200 * MB)
+
+outside_big = work / "outside-big"
+make_sparse(outside_big / "huge.bin", 200 * MB)
+(scratch_run / "T7" / "scratch").mkdir(parents=True, exist_ok=True)
+os.symlink(outside_big, scratch_run / "T7" / "scratch" / "link")
+os.mkfifo(scratch_run / "T7" / "scratch" / "pipe")
+
+make_sparse(scratch_run / "T8" / "scratch" / "big.bin", 150 * MB)
+locked_dir = scratch_run / "T8" / "scratch" / "locked"
+locked_dir.mkdir(parents=True, exist_ok=True)
+os.chmod(locked_dir, 0)
+
+os.symlink(outside_big, scratch_run / "T9" / "scratch")
+
+# Run's own top-level scratch/ (>100 MB) must NEVER be flagged.
+make_sparse(scratch_run / "scratch" / "run-level.bin", 250 * MB)
+
+try:
+    res_sc = run_audit(scratch_run, "--json")
+    assert res_sc.returncode == 0, res_sc.stderr
+    sc_anoms = json.loads(res_sc.stdout)["anomalies"]
+    sc_hits = {a["details"]["task"]: a for a in sc_anoms if a["details"].get("reason") == "leftover_merged_scratch"}
+    assert set(sc_hits) == {"T1", "T8"}, sc_hits
+    assert sc_hits["T1"]["round"] == 1 and sc_hits["T1"]["details"]["bytes"] == 105 * MB and "105.0 MB" in sc_hits["T1"]["message"], sc_hits["T1"]
+    assert sc_hits["T8"]["round"] == 2 and sc_hits["T8"]["details"]["bytes"] == 150 * MB and "150.0 MB" in sc_hits["T8"]["message"], sc_hits["T8"]
+    if os.geteuid() != 0:
+        assert sc_hits["T8"]["details"]["truncated"] is True and ">= 150.0 MB" in sc_hits["T8"]["message"], sc_hits["T8"]
+    assert any(a["subject"] == "T9/scratch" and "symlinked folder skipped" in a["message"] for a in sc_anoms), sc_anoms
+
+    # --round scoping isolates T1 (round 1) vs T8 (round 2).
+    sc_r1 = json.loads(run_audit(scratch_run, "--round", "1", "--json").stdout)["anomalies"]
+    assert [a["details"]["task"] for a in sc_r1 if a["details"].get("reason") == "leftover_merged_scratch"] == ["T1"], sc_r1
+    sc_r2 = json.loads(run_audit(scratch_run, "--round", "2", "--json").stdout)["anomalies"]
+    assert [a["details"]["task"] for a in sc_r2 if a["details"].get("reason") == "leftover_merged_scratch"] == ["T8"], sc_r2
+finally:
+    os.chmod(locked_dir, 0o700)
 EOF
 echo "skill-evolution: ok"

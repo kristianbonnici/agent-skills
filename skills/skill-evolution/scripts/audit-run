@@ -11,10 +11,12 @@ Usage:
 
 Inputs inspected (missing optional files are recorded as coverage gaps, never fatal):
   - <run directory>/facts.json
+  - <run directory>/watch.json (when present, for merged-task leftover scratch/ checks)
   - <run directory>/report/costs.json (or facts.costs.file if inside the run directory)
   - <run directory>/report/summary.txt
   - <run directory>/times.log
-  - Every local <run directory>/<task>/review*/review.json
+  - <run directory>/usage/providers.jsonl (when present, plus stray root providers.jsonl/machine.jsonl)
+  - Every local <run directory>/<task>/review*/review.json (only gate folders with gate artifacts)
   - Every collected remote <run directory>/computers/<computer>/**/review*/review.json
 
 Anomaly categories:
@@ -27,14 +29,16 @@ Anomaly categories:
                         follow-ups fixed mid-gate), non-blocker cap
                         breach (gate >= 8.16.0, matching review-records), historical extra
                         zero-blocker round, or post-gate rework folder (review-fixup*, review-split*)
-  - cost-or-task-outlier  review share >= 35% of complete run cost, review > task cost on >= 2
-                        tasks, single task > 40% of complete run cost (>= 3 tasks, relaunch
+  - cost-or-task-outlier  review share >= 35% of complete run/round cost, review > task cost on >= 2
+                        tasks, single task > 40% of complete run/round cost (>= 3 tasks, relaunch
                         attempts merged), or single-task wall-clock outlier (> 40% of round/run
                         active span and > 40% of combined task time or >= 2x peer median, >= 3 tasks)
   - finish-phase-tail   finish phase (last task end -> round/run end, net of pauses/sleeps) > 5.0m
   - report-sanity       summary.txt longest wait exceeds max single-round span or > 60m without
-                        matching a known within-round pause/sleep, or missing/malformed/incomplete
-                        review.json / costs.json / symlink / traversal coverage gaps
+                        matching a known within-round pause/sleep, late/missing usage sampling or
+                        stray root usage files, leftover >100 MB scratch/ on merged tasks, or
+                        missing/malformed/incomplete review.json / costs.json / watch.json /
+                        symlink / traversal coverage gaps
 
 Exit codes:
   0: audit completed (whether 0 or more anomalies were flagged)
@@ -62,6 +66,10 @@ CAP_SINCE = (8, 16, 0)
 
 REVIEW_FOLDER = re.compile(r"^review(-[A-Za-z0-9][A-Za-z0-9._-]*)?$")
 REWORK_FOLDER = re.compile(r"^review-(?:fixup|split)", re.I)
+GATE_ARTIFACT_FILES = frozenset({"review.json", "threads.txt", "wake.txt"})
+GATE_REPORT_FILE = re.compile(r"^(?:round|look|reply)-[A-Za-z0-9][A-Za-z0-9._-]*\.md$", re.I)
+STRAY_ROOT_USAGE_FILES = ("providers.jsonl", "machine.jsonl")
+RUN_OWN_FOLDERS = frozenset({"report", "stopped", "scratch", "evidence", "usage", "computers", "pictures", "bin", "locks"})
 MAX_PREV_CHAIN = 8
 _ASCII_LOWER_TRANS = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _PREV_SUFFIX_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
@@ -102,6 +110,10 @@ REVIEW_COST_SHARE_THRESHOLD = 0.35
 SINGLE_TASK_SHARE_THRESHOLD = 0.40
 FINISH_PHASE_THRESHOLD_MIN = 5.0
 LONGEST_WAIT_UNEXPLAINED_MIN = 60
+USAGE_LATE_THRESHOLD_MIN = 20.0
+SCRATCH_SIZE_THRESHOLD_BYTES = 100 * 1024 * 1024
+SCRATCH_MAX_DEPTH = 64
+SCRATCH_MAX_ENTRIES = 200_000
 
 DIR_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 FILE_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -154,6 +166,29 @@ def fmt_span(minutes: int) -> str:
 
 def fmt_usd(value: float) -> str:
     return f"${value:,.0f}" if value >= 100 else f"${value:,.2f}"
+
+
+def fmt_bytes(n: int) -> str:
+    for unit, size in (("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10)):
+        if n >= size:
+            return f"{n / size:.1f} {unit}"
+    return f"{n} B"
+
+
+def fmt_epoch_hhmm(ep: int, tz_marks: list[datetime]) -> str:
+    aware = sorted(
+        (m for m in tz_marks if m.tzinfo is not None and m.utcoffset() is not None),
+        key=lambda m: m.timestamp(),
+    )
+    if not aware:
+        return datetime.fromtimestamp(ep).astimezone().strftime("%H:%M")
+    tz = aware[0].tzinfo
+    for m in aware:
+        if m.timestamp() <= ep:
+            tz = m.tzinfo
+        else:
+            break
+    return datetime.fromtimestamp(ep, tz=tz).strftime("%H:%M")
 
 
 def parse_round_arg(raw: str | None) -> int | str | None:
@@ -284,22 +319,29 @@ def read_json_rel(rel_parts: tuple[str, ...], root_fd: int) -> tuple[object | No
         return None, "malformed", f"invalid JSON ({one_line(str(err))[:80]})"
 
 
-def _list_dir_names(dir_fd: int) -> tuple[list[tuple[str, bool]] | None, OSError | None]:
-    """Return sorted [(name, is_symlink)] from a dup'd descriptor so dir_fd stays untouched."""
+def _list_dir_entries(dir_fd: int) -> tuple[list[tuple[str, bool, bool]] | None, OSError | None]:
+    """Return sorted [(name, is_symlink, is_dir)] from a dup'd descriptor so dir_fd stays untouched."""
     try:
         scan_fd = os.dup(dir_fd)
     except OSError as err:
         return None, err
     try:
-        out: list[tuple[str, bool]] = []
+        out: list[tuple[str, bool, bool]] = []
         with os.scandir(scan_fd) as it:
             for entry in it:
                 try:
                     is_link = entry.is_symlink()
                 except OSError:
                     is_link = False
-                out.append((entry.name, is_link))
-        out.sort(key=lambda pair: pair[0])
+                if is_link:
+                    is_dir = False
+                else:
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        is_dir = False
+                out.append((entry.name, is_link, is_dir))
+        out.sort(key=lambda triple: triple[0])
         return out, None
     except OSError as err:
         return None, err
@@ -310,21 +352,46 @@ def _list_dir_names(dir_fd: int) -> tuple[list[tuple[str, bool]] | None, OSError
             pass
 
 
+def _is_gate_artifact_name(name: str) -> bool:
+    """Single classifier for files that prove a review* folder is an actual review gate."""
+    return name in GATE_ARTIFACT_FILES or bool(GATE_REPORT_FILE.match(name))
+
+
+def _inspect_review_folder(dir_fd: int) -> tuple[bool, bool, OSError | None]:
+    """Check whether a candidate review* directory holds gate artifacts (review.json, threads.txt,
+    wake.txt, or round-/look-/reply-*.md files) and whether it has non-capture subdirectories."""
+    listing, err = _list_dir_entries(dir_fd)
+    if err is not None or listing is None:
+        return False, False, err
+    has_evidence = False
+    has_subdirs = False
+    for name, _is_link, is_dir in listing:
+        if is_dir:
+            if not name.startswith(".") and name.lower() != "captures":
+                has_subdirs = True
+            continue
+        if _is_gate_artifact_name(name):
+            has_evidence = True
+    return has_evidence, has_subdirs, None
+
+
 def discover_review_folders(root_fd: int) -> tuple[list[dict], list[dict]]:
-    """Locate local <task>/review* and remote computers/<computer>/**/review* anchored to root_fd
-    using O_DIRECTORY | O_NOFOLLOW on every step. Never follows symlinks; reports symlinks,
-    unreadable directories, and depth-limit truncations."""
+    """Locate local <task>/review* and remote computers/<computer>/**/review* gate folders anchored
+    to root_fd using O_DIRECTORY | O_NOFOLLOW on every step. Requires gate-artifact evidence before
+    treating a review* folder as a review gate (ignoring pure asset/capture folders such as
+    review-pictures/ or review-notes/ and captures/ subdirectories). Never follows symlinks; reports
+    symlinks, unreadable directories, and depth-limit truncations."""
     entries: list[dict] = []
     issues: list[dict] = []
 
     def scan_dir(dir_fd: int, rel_parts: tuple[str, ...], computer: str | None, depth: int) -> None:
-        listing, err = _list_dir_names(dir_fd)
+        listing, err = _list_dir_entries(dir_fd)
         if err is not None or listing is None:
             rel_str = "/".join(rel_parts) or "."
             issues.append({"rel": rel_str, "reason": f"unreadable directory ({err.strerror if err else 'error'})"})
             return
 
-        for name, is_link in listing:
+        for name, is_link, _is_dir in listing:
             if name.startswith("."):
                 continue
             child_rel = rel_parts + (name,)
@@ -333,6 +400,9 @@ def discover_review_folders(root_fd: int) -> tuple[list[dict], list[dict]]:
             if is_link:
                 if REVIEW_FOLDER.match(name) or computer is not None or depth == 0:
                     issues.append({"rel": child_rel_str, "reason": "symlinked folder skipped"})
+                continue
+
+            if computer is not None and name.lower() == "captures":
                 continue
 
             try:
@@ -349,11 +419,11 @@ def discover_review_folders(root_fd: int) -> tuple[list[dict], list[dict]]:
             try:
                 if depth == 0 and computer is None:
                     if name == "computers":
-                        comp_listing, comp_err = _list_dir_names(child_fd)
+                        comp_listing, comp_err = _list_dir_entries(child_fd)
                         if comp_err is not None or comp_listing is None:
                             issues.append({"rel": child_rel_str, "reason": f"unreadable directory ({comp_err.strerror if comp_err else 'error'})"})
                             continue
-                        for comp_name, comp_link in comp_listing:
+                        for comp_name, comp_link, _comp_is_dir in comp_listing:
                             if comp_name.startswith("."):
                                 continue
                             comp_rel = ("computers", comp_name)
@@ -374,21 +444,36 @@ def discover_review_folders(root_fd: int) -> tuple[list[dict], list[dict]]:
                                 scan_dir(comp_fd, comp_rel, comp_name, 0)
                             finally:
                                 os.close(comp_fd)
+                    elif name.lower() in RUN_OWN_FOLDERS:
+                        # Skip the run's own non-task folders (report/, scratch/, usage/, etc.).
+                        continue
                     else:
-                        # Top-level task folder: inspect immediate children for review* folders.
+                        # Top-level task folder: inspect immediate children for review* gate folders.
                         scan_dir(child_fd, child_rel, None, 1)
                 elif REVIEW_FOLDER.match(name):
-                    task_name = rel_parts[-1] if rel_parts else name
-                    if computer is not None and rel_parts == ("computers", computer):
-                        task_name = computer
-                    entries.append({
-                        "task": task_name,
-                        "gate_folder": name,
-                        "computer": computer,
-                        "task_dir_rel": "/".join(rel_parts),
-                        "json_rel_parts": child_rel + ("review.json",),
-                        "json_rel": child_rel_str + "/review.json",
-                    })
+                    has_evidence, has_subdirs, inspect_err = _inspect_review_folder(child_fd)
+                    if inspect_err is not None:
+                        issues.append({"rel": child_rel_str, "reason": f"unreadable directory ({inspect_err.strerror})"})
+                    elif has_evidence:
+                        task_name = rel_parts[-1] if rel_parts else name
+                        if computer is not None and rel_parts == ("computers", computer):
+                            task_name = computer
+                        entries.append({
+                            "task": task_name,
+                            "gate_folder": name,
+                            "computer": computer,
+                            "task_dir_rel": "/".join(rel_parts),
+                            "json_rel_parts": child_rel + ("review.json",),
+                            "json_rel": child_rel_str + "/review.json",
+                        })
+                    elif computer is not None and has_subdirs:
+                        if depth >= MAX_REMOTE_DEPTH:
+                            issues.append({
+                                "rel": child_rel_str,
+                                "reason": f"remote traversal depth limit ({MAX_REMOTE_DEPTH}) reached; subtree not inspected",
+                            })
+                        else:
+                            scan_dir(child_fd, child_rel, computer, depth + 1)
                 elif computer is not None:
                     if depth >= MAX_REMOTE_DEPTH:
                         issues.append({
@@ -1259,11 +1344,30 @@ def subtract_intervals(start: int, end: int, blocked: list[tuple[int, int]]) -> 
 
 # --- costs.json audit ----------------------------------------------------------------------------
 
-def check_costs_completeness(costs: dict) -> tuple[bool, list[str]]:
-    """Apply skill-evolution §2 complete-denominator guard on costs.json totals."""
-    t = costs.get("totals")
+def resolve_run_rel_path(raw_path: str, run_dir: Path) -> tuple[tuple[str, ...] | None, str | None]:
+    """Resolve a path from facts.json relative to run_dir; returns (rel_parts, None) if inside
+    run_dir, or (None, raw_path) if it lies outside run_dir."""
+    given = Path(raw_path)
+    cand = given if given.is_absolute() else (run_dir / given)
+    resolved_run = run_dir.resolve()
+    for base in (run_dir, resolved_run):
+        try:
+            matched_rel = cand.relative_to(base)
+            if matched_rel.parts:
+                return matched_rel.parts, None
+        except ValueError:
+            pass
+    return None, raw_path
+
+
+def check_costs_completeness(t: object) -> tuple[bool, list[str], int]:
+    """Apply skill-evolution §2 complete-denominator guard on a costs.json totals object.
+    Returns (is_complete, incomplete_reasons, skipped_malformed_records).
+    Included threads (e.g. Claude Code subagents counted in their parent's figures) are never a gap,
+    and unplaced malformed log records (malformed > 0 while all priced threads are counted) do not
+    skip cost-share checks; instead their count is returned so checks can note (N record(s) skipped)."""
     if not isinstance(t, dict):
-        return False, ['missing "totals" object']
+        return False, ['missing "totals" object'], 0
     reasons: list[str] = []
     inc = t.get("incomplete")
     if inc is not None and (not isinstance(inc, (dict, list)) or len(inc) > 0):
@@ -1272,8 +1376,13 @@ def check_costs_completeness(costs: dict) -> tuple[bool, list[str]]:
     if cm is not None and (not isinstance(cm, (dict, list)) or len(cm) > 0):
         reasons.append("totals.computers_missing non-empty")
     mal = t.get("malformed", 0)
-    if not (isinstance(mal, int) and not isinstance(mal, bool) and mal == 0):
+    mal_valid = isinstance(mal, int) and not isinstance(mal, bool) and mal >= 0
+    if not mal_valid:
         reasons.append(f"totals.malformed={mal!r}")
+    mal_unplaced = t.get("malformed_unplaced", 0)
+    unplaced_valid = isinstance(mal_unplaced, int) and not isinstance(mal_unplaced, bool) and mal_unplaced >= 0
+    if not unplaced_valid:
+        reasons.append(f"totals.malformed_unplaced={mal_unplaced!r}")
     if t.get("orchestrator_counted") is not True:
         reasons.append("totals.orchestrator_counted is not true")
     tnc = t.get("threads_not_counted")
@@ -1284,7 +1393,8 @@ def check_costs_completeness(costs: dict) -> tuple[bool, list[str]]:
         reasons.append(f"totals.total={total!r} (not positive)")
     if not isinstance(t.get("by_role"), dict):
         reasons.append('missing "totals.by_role"')
-    return (len(reasons) == 0), reasons
+    skipped_records = max(mal if mal_valid else 0, mal_unplaced if unplaced_valid else 0)
+    return (len(reasons) == 0), reasons, skipped_records
 
 
 def _is_valid_prev_suffix(s: str, start: int, end: int) -> bool:
@@ -1477,27 +1587,223 @@ def build_round_context(facts: dict | None, to_epoch, extra_task_ids: set[str] |
     }
 
 
+def _audit_cost_totals(
+    t: object,
+    rel_costs: str,
+    facts: dict | None,
+    round_ctx: dict,
+    scope_round: int | None,
+    scope_label: str,
+    anomalies: list[dict],
+    coverage_gaps: list[tuple[int | None, str]],
+    seen_exceeded: set[tuple[str, ...]],
+) -> None:
+    complete, inc_reasons, skipped_records = check_costs_completeness(t)
+    t_dict = t if isinstance(t, dict) else {}
+    owners = t_dict.get("owners") if isinstance(t_dict.get("owners"), dict) else {}
+    by_owner = t_dict.get("by_owner") if isinstance(t_dict.get("by_owner"), dict) else {}
+
+    # Merge relaunched attempt owners (e.g. T1-prev -> T1) into logical tasks.
+    raw_owner_keys = {k for k in owners.keys() if k != "orchestrator"} | {k for k in by_owner.keys() if k != "orchestrator"}
+    resolve_owner = build_task_owner_resolver(facts, raw_owner_keys | round_ctx["known_tasks"])
+    lookup_task_round = round_ctx["lookup_task_round"]
+
+    merged_owners: dict[str, dict] = {}
+    for oid, odata in owners.items():
+        if oid == "orchestrator" or not isinstance(odata, dict):
+            continue
+        canon_tid = resolve_owner(oid)
+        slot = merged_owners.setdefault(canon_tid, {"total": 0.0, "has_total": False, "roles": {}, "incomplete": [], "rounds": set()})
+        oid_round = scope_round if scope_round is not None else lookup_task_round(oid)
+        if oid_round is not None:
+            slot["rounds"].add(oid_round)
+        if is_number(odata.get("total")):
+            slot["total"] += float(odata["total"])
+            slot["has_total"] = True
+        o_inc = odata.get("incomplete")
+        if isinstance(o_inc, list):
+            for item in o_inc:
+                if item not in slot["incomplete"]:
+                    slot["incomplete"].append(item)
+        elif isinstance(o_inc, dict) and o_inc:
+            for item in o_inc:
+                if item not in slot["incomplete"]:
+                    slot["incomplete"].append(item)
+        elif o_inc:
+            slot["incomplete"].append(str(o_inc))
+        roles = odata.get("roles")
+        if isinstance(roles, dict):
+            for rk, rv in roles.items():
+                if is_number(rv):
+                    slot["roles"][rk] = slot["roles"].get(rk, 0.0) + float(rv)
+
+    if not merged_owners and by_owner:
+        for oid, val in by_owner.items():
+            if oid == "orchestrator" or not is_number(val):
+                continue
+            canon_tid = resolve_owner(oid)
+            slot = merged_owners.setdefault(canon_tid, {"total": 0.0, "has_total": False, "roles": {}, "incomplete": [], "rounds": set()})
+            oid_round = scope_round if scope_round is not None else lookup_task_round(oid)
+            if oid_round is not None:
+                slot["rounds"].add(oid_round)
+            slot["total"] += float(val)
+            slot["has_total"] = True
+
+    is_round_scope = scope_round is not None
+    skip_note = (
+        f" ({skipped_records} record{'s' if skipped_records != 1 else ''} skipped)"
+        if skipped_records > 0
+        else ""
+    )
+
+    if not complete:
+        reason_str = ", ".join(inc_reasons)
+        scope_tag = f" ({scope_label})" if is_round_scope else ""
+        check_scope = scope_label if is_round_scope else "run-wide"
+        gap = f"{rel_costs}{scope_tag} incomplete denominator ({reason_str}); {check_scope} cost-share checks skipped"
+        coverage_gaps.append((scope_round, gap))
+        anomalies.append({
+            "category": "report-sanity",
+            "severity": "info",
+            "round": scope_round,
+            "subject": f"{rel_costs}{scope_tag}",
+            "source": rel_costs,
+            "message": gap,
+            "details": {"reason": "costs_incomplete_denominator", "source": rel_costs, "reasons": inc_reasons},
+        })
+    else:
+        total_usd = float(t_dict["total"])
+        by_role = t_dict["by_role"]
+        rev_raw = by_role.get("reviewer", 0.0)
+        if is_number(rev_raw) and float(rev_raw) >= 0:
+            rev_usd = float(rev_raw)
+            share = rev_usd / total_usd
+            if share >= REVIEW_COST_SHARE_THRESHOLD:
+                det = {
+                    "reason": "review_cost_share",
+                    "source": rel_costs,
+                    "reviewer_usd": round(rev_usd, 2),
+                    "total_usd": round(total_usd, 2),
+                    "share_pct": round(share * 100, 1),
+                }
+                if is_round_scope:
+                    det["scope"] = scope_label
+                if skipped_records > 0:
+                    det["skipped_records"] = skipped_records
+                anomalies.append({
+                    "category": "cost-or-task-outlier",
+                    "severity": "warning",
+                    "round": scope_round,
+                    "subject": f"{scope_label} review cost share",
+                    "source": rel_costs,
+                    "message": (
+                        f"review spend is {fmt_usd(rev_usd)} of {fmt_usd(total_usd)} "
+                        f"({share * 100:.1f}% >= 35% threshold){skip_note}"
+                    ),
+                    "details": det,
+                })
+
+        task_totals = {tid: slot["total"] for tid, slot in merged_owners.items() if slot["has_total"]}
+        if len(task_totals) >= 3:
+            for tid, t_usd in sorted(task_totals.items()):
+                share = t_usd / total_usd
+                if share > SINGLE_TASK_SHARE_THRESHOLD:
+                    tid_rounds = sorted(merged_owners[tid]["rounds"])
+                    anom_round = scope_round if is_round_scope else (
+                        tid_rounds[0] if len(tid_rounds) == 1 else (
+                            None if tid_rounds else lookup_task_round(tid)
+                        )
+                    )
+                    det = {
+                        "reason": "single_task_cost_outlier",
+                        "source": rel_costs,
+                        "task": tid,
+                        "task_usd": round(t_usd, 2),
+                        "total_usd": round(total_usd, 2),
+                        "share_pct": round(share * 100, 1),
+                        "task_count": len(task_totals),
+                    }
+                    if is_round_scope:
+                        det["scope"] = scope_label
+                    elif len(tid_rounds) > 1:
+                        det["task_rounds"] = tid_rounds
+                    if skipped_records > 0:
+                        det["skipped_records"] = skipped_records
+                    subj = f"task {tid} cost ({scope_label})" if is_round_scope else f"task {tid} cost"
+                    anomalies.append({
+                        "category": "cost-or-task-outlier",
+                        "severity": "warning",
+                        "round": anom_round,
+                        "subject": subj,
+                        "source": rel_costs,
+                        "message": (
+                            f"task {tid} took {fmt_usd(t_usd)} of {fmt_usd(total_usd)} "
+                            f"({share * 100:.1f}% > 40% across {len(task_totals)} tasks){skip_note}"
+                        ),
+                        "details": det,
+                    })
+
+    # Task-level review > task cost pairs (merged attempts; falls back to complete pairs when incomplete).
+    exceeded: list[dict] = []
+    for tid, slot in sorted(merged_owners.items()):
+        if slot["incomplete"]:
+            continue
+        roles = slot["roles"]
+        t_usd = roles.get("task")
+        r_usd = roles.get("reviewer")
+        if t_usd is not None and r_usd is not None and t_usd >= 0 and r_usd > t_usd:
+            exceeded.append({
+                "task": tid,
+                "reviewer_usd": round(r_usd, 2),
+                "task_usd": round(t_usd, 2),
+            })
+    if len(exceeded) >= 2:
+        ex_key = tuple(x["task"] for x in exceeded)
+        if ex_key in seen_exceeded:
+            return
+        seen_exceeded.add(ex_key)
+        pairs_str = ", ".join(
+            f"{x['task']} (review {fmt_usd(x['reviewer_usd'])} > task {fmt_usd(x['task_usd'])})"
+            for x in exceeded
+        )
+        exceeded_rounds = [scope_round] if is_round_scope else sorted({
+            r for x in exceeded
+            for r in (merged_owners[x["task"]]["rounds"] or ({lookup_task_round(x["task"])} - {None}))
+        })
+        anom_round = scope_round if is_round_scope else (
+            exceeded_rounds[0] if len(exceeded_rounds) == 1 else None
+        )
+        det = {
+            "reason": "review_exceeds_task_cost",
+            "source": rel_costs,
+            "tasks": exceeded,
+        }
+        if exceeded_rounds:
+            det["task_rounds"] = exceeded_rounds
+        anomalies.append({
+            "category": "cost-or-task-outlier",
+            "severity": "warning",
+            "round": anom_round,
+            "subject": "review cost > task cost",
+            "source": rel_costs,
+            "message": f"review cost exceeded task cost on {len(exceeded)} tasks: {pairs_str}",
+            "details": det,
+        })
+
+
 def audit_costs(run_dir: Path, root_fd: int, facts: dict | None, round_ctx: dict,
+                target_round: int | None,
                 anomalies: list[dict], coverage_gaps: list[tuple[int | None, str]]) -> None:
     rel_parts: tuple[str, ...] = ("report", "costs.json")
     explicit_ref = False
     outside_ref: str | None = None
     if isinstance(facts, dict) and isinstance(facts.get("costs"), dict) and non_empty_text(facts["costs"].get("file")):
-        given = Path(facts["costs"]["file"])
-        cand = given if given.is_absolute() else (run_dir / given)
-        resolved_run = run_dir.resolve()
-        matched_rel: Path | None = None
-        for base in (run_dir, resolved_run):
-            try:
-                matched_rel = cand.relative_to(base)
-                break
-            except ValueError:
-                pass
-        if matched_rel is not None and matched_rel.parts:
-            rel_parts = matched_rel.parts
+        matched_parts, out_raw = resolve_run_rel_path(facts["costs"]["file"], run_dir)
+        if matched_parts is not None:
+            rel_parts = matched_parts
             explicit_ref = True
         else:
-            outside_ref = facts["costs"]["file"]
+            outside_ref = out_raw
 
     rel_costs = "/".join(rel_parts)
     data, status, detail = read_json_rel(rel_parts, root_fd)
@@ -1541,170 +1847,31 @@ def audit_costs(run_dir: Path, root_fd: int, facts: dict | None, round_ctx: dict
         })
         return
 
-    complete, inc_reasons = check_costs_completeness(data)
-    t = data.get("totals") if isinstance(data.get("totals"), dict) else {}
-    owners = t.get("owners") if isinstance(t.get("owners"), dict) else {}
-    by_owner = t.get("by_owner") if isinstance(t.get("by_owner"), dict) else {}
+    round_block = data.get("round")
+    has_valid_round_block = (
+        isinstance(round_block, dict)
+        and is_pos_int(round_block.get("n"))
+        and isinstance(round_block.get("totals"), dict)
+    )
+    seen_exceeded: set[tuple[str, ...]] = set()
 
-    # Merge relaunched attempt owners (e.g. T1-prev -> T1) into logical tasks.
-    raw_owner_keys = {k for k in owners.keys() if k != "orchestrator"} | {k for k in by_owner.keys() if k != "orchestrator"}
-    resolve_owner = build_task_owner_resolver(facts, raw_owner_keys | round_ctx["known_tasks"])
-    lookup_task_round = round_ctx["lookup_task_round"]
-
-    merged_owners: dict[str, dict] = {}
-    for oid, odata in owners.items():
-        if oid == "orchestrator" or not isinstance(odata, dict):
-            continue
-        canon_tid = resolve_owner(oid)
-        slot = merged_owners.setdefault(canon_tid, {"total": 0.0, "has_total": False, "roles": {}, "incomplete": [], "rounds": set()})
-        oid_round = lookup_task_round(oid)
-        if oid_round is not None:
-            slot["rounds"].add(oid_round)
-        if is_number(odata.get("total")):
-            slot["total"] += float(odata["total"])
-            slot["has_total"] = True
-        o_inc = odata.get("incomplete")
-        if isinstance(o_inc, list):
-            for item in o_inc:
-                if item not in slot["incomplete"]:
-                    slot["incomplete"].append(item)
-        elif isinstance(o_inc, dict) and o_inc:
-            for item in o_inc:
-                if item not in slot["incomplete"]:
-                    slot["incomplete"].append(item)
-        elif o_inc:
-            slot["incomplete"].append(str(o_inc))
-        roles = odata.get("roles")
-        if isinstance(roles, dict):
-            for rk, rv in roles.items():
-                if is_number(rv):
-                    slot["roles"][rk] = slot["roles"].get(rk, 0.0) + float(rv)
-
-    if not merged_owners and by_owner:
-        for oid, val in by_owner.items():
-            if oid == "orchestrator" or not is_number(val):
-                continue
-            canon_tid = resolve_owner(oid)
-            slot = merged_owners.setdefault(canon_tid, {"total": 0.0, "has_total": False, "roles": {}, "incomplete": [], "rounds": set()})
-            oid_round = lookup_task_round(oid)
-            if oid_round is not None:
-                slot["rounds"].add(oid_round)
-            slot["total"] += float(val)
-            slot["has_total"] = True
-
-    if not complete:
-        reason_str = ", ".join(inc_reasons)
-        gap = f"{rel_costs} incomplete denominator ({reason_str}); run-wide cost-share checks skipped"
-        coverage_gaps.append((None, gap))
-        anomalies.append({
-            "category": "report-sanity",
-            "severity": "info",
-            "round": None,
-            "subject": rel_costs,
-            "source": rel_costs,
-            "message": gap,
-            "details": {"reason": "costs_incomplete_denominator", "source": rel_costs, "reasons": inc_reasons},
-        })
-    else:
-        total_usd = float(t["total"])
-        by_role = t["by_role"]
-        rev_raw = by_role.get("reviewer", 0.0)
-        if is_number(rev_raw) and float(rev_raw) >= 0:
-            rev_usd = float(rev_raw)
-            share = rev_usd / total_usd
-            if share >= REVIEW_COST_SHARE_THRESHOLD:
-                anomalies.append({
-                    "category": "cost-or-task-outlier",
-                    "severity": "warning",
-                    "round": None,
-                    "subject": "run review cost share",
-                    "source": rel_costs,
-                    "message": (
-                        f"review spend is {fmt_usd(rev_usd)} of {fmt_usd(total_usd)} "
-                        f"({share * 100:.1f}% >= 35% threshold)"
-                    ),
-                    "details": {
-                        "reason": "review_cost_share",
-                        "source": rel_costs,
-                        "reviewer_usd": round(rev_usd, 2),
-                        "total_usd": round(total_usd, 2),
-                        "share_pct": round(share * 100, 1),
-                    },
-                })
-
-        task_totals = {tid: slot["total"] for tid, slot in merged_owners.items() if slot["has_total"]}
-        if len(task_totals) >= 3:
-            for tid, t_usd in sorted(task_totals.items()):
-                share = t_usd / total_usd
-                if share > SINGLE_TASK_SHARE_THRESHOLD:
-                    tid_rounds = sorted(merged_owners[tid]["rounds"])
-                    anom_round = tid_rounds[0] if len(tid_rounds) == 1 else (
-                        None if tid_rounds else lookup_task_round(tid)
-                    )
-                    det = {
-                        "reason": "single_task_cost_outlier",
-                        "source": rel_costs,
-                        "task": tid,
-                        "task_usd": round(t_usd, 2),
-                        "total_usd": round(total_usd, 2),
-                        "share_pct": round(share * 100, 1),
-                        "task_count": len(task_totals),
-                    }
-                    if len(tid_rounds) > 1:
-                        det["task_rounds"] = tid_rounds
-                    anomalies.append({
-                        "category": "cost-or-task-outlier",
-                        "severity": "warning",
-                        "round": anom_round,
-                        "subject": f"task {tid} cost",
-                        "source": rel_costs,
-                        "message": (
-                            f"task {tid} took {fmt_usd(t_usd)} of {fmt_usd(total_usd)} "
-                            f"({share * 100:.1f}% > 40% across {len(task_totals)} tasks)"
-                        ),
-                        "details": det,
-                    })
-
-    # Task-level review > task cost pairs (merged attempts; falls back to complete pairs when incomplete).
-    exceeded: list[dict] = []
-    for tid, slot in sorted(merged_owners.items()):
-        if slot["incomplete"]:
-            continue
-        roles = slot["roles"]
-        t_usd = roles.get("task")
-        r_usd = roles.get("reviewer")
-        if t_usd is not None and r_usd is not None and t_usd >= 0 and r_usd > t_usd:
-            exceeded.append({
-                "task": tid,
-                "reviewer_usd": round(r_usd, 2),
-                "task_usd": round(t_usd, 2),
-            })
-    if len(exceeded) >= 2:
-        pairs_str = ", ".join(
-            f"{x['task']} (review {fmt_usd(x['reviewer_usd'])} > task {fmt_usd(x['task_usd'])})"
-            for x in exceeded
+    if target_round is not None and has_valid_round_block and round_block["n"] == target_round:
+        _audit_cost_totals(
+            round_block["totals"], rel_costs, facts, round_ctx,
+            target_round, f"round {target_round}", anomalies, coverage_gaps, seen_exceeded,
         )
-        exceeded_rounds = sorted({
-            r for x in exceeded
-            for r in (merged_owners[x["task"]]["rounds"] or ({lookup_task_round(x["task"])} - {None}))
-        })
-        anom_round = exceeded_rounds[0] if len(exceeded_rounds) == 1 else None
-        det = {
-            "reason": "review_exceeds_task_cost",
-            "source": rel_costs,
-            "tasks": exceeded,
-        }
-        if exceeded_rounds:
-            det["task_rounds"] = exceeded_rounds
-        anomalies.append({
-            "category": "cost-or-task-outlier",
-            "severity": "warning",
-            "round": anom_round,
-            "subject": "review cost > task cost",
-            "source": rel_costs,
-            "message": f"review cost exceeded task cost on {len(exceeded)} tasks: {pairs_str}",
-            "details": det,
-        })
+        return
+
+    _audit_cost_totals(
+        data.get("totals"), rel_costs, facts, round_ctx,
+        None, "run", anomalies, coverage_gaps, seen_exceeded,
+    )
+    if target_round is None and has_valid_round_block:
+        rn = int(round_block["n"])
+        _audit_cost_totals(
+            round_block["totals"], rel_costs, facts, round_ctx,
+            rn, f"round {rn}", anomalies, coverage_gaps, seen_exceeded,
+        )
 
 
 # --- facts.json, times.log & summary.txt audit ---------------------------------------------------
@@ -1720,7 +1887,7 @@ def audit_timing_and_report(
     round_ctx: dict,
     anomalies: list[dict],
     coverage_gaps: list[tuple[int | None, str]],
-) -> None:
+) -> tuple[list[tuple[int, int]], int | None, int | None]:
     """Audit wall-clock task outliers, finish-phase tails, and report/summary.txt sanity."""
     if log_err:
         coverage_gaps.append((None, log_err))
@@ -1761,6 +1928,7 @@ def audit_timing_and_report(
 
     run_start: int | None = None
     run_end: int | None = None
+    merged_whole = merge_intervals(whole_run_blocks)
 
     if facts is not None:
         tasks_raw = facts.get("tasks") if isinstance(facts.get("tasks"), list) else []
@@ -2016,6 +2184,513 @@ def audit_timing_and_report(
                     },
                 })
 
+    return merged_whole, run_start, run_end
+
+
+# --- usage sampling & leftover merged scratch/ audits --------------------------------------------
+
+def load_usage_providers(run_dir: Path, root_fd: int, facts: dict | None) -> dict:
+    """Read <run directory>/usage/providers.jsonl (or facts.usage.folder/providers.jsonl if inside
+    run_dir) without following symlinks, returning parsed subscription sample datetimes and tz marks."""
+    folder_parts: tuple[str, ...] = ("usage",)
+    explicit_ref = False
+    outside_ref: str | None = None
+    if isinstance(facts, dict) and isinstance(facts.get("usage"), dict) and non_empty_text(facts["usage"].get("folder")):
+        matched_parts, out_raw = resolve_run_rel_path(facts["usage"]["folder"], run_dir)
+        if matched_parts is not None:
+            folder_parts = matched_parts
+            explicit_ref = True
+        else:
+            outside_ref = facts["usage"]["folder"]
+
+    rel_parts = folder_parts + ("providers.jsonl",)
+    rel_str = "/".join(rel_parts)
+    if outside_ref is not None:
+        return {
+            "rel": rel_str,
+            "status": "outside",
+            "explicit": True,
+            "outside": outside_ref,
+            "samples": [],
+            "tz_marks": [],
+        }
+
+    raw, status = safe_read_rel_status(rel_parts, root_fd)
+    if status != "ok" or raw is None:
+        return {
+            "rel": rel_str,
+            "status": status,
+            "explicit": explicit_ref,
+            "outside": None,
+            "samples": [],
+            "tz_marks": [],
+        }
+
+    samples: list[datetime] = []
+    tz_marks: list[datetime] = []
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        t_raw = rec.get("t")
+        if not isinstance(t_raw, str):
+            continue
+        dt = parse_iso_dt(t_raw)
+        if dt is None:
+            continue
+        if dt.tzinfo is not None:
+            tz_marks.append(dt)
+        providers = rec.get("providers")
+        if isinstance(providers, dict) and len(providers) > 0:
+            samples.append(dt)
+
+    return {
+        "rel": rel_str,
+        "status": "ok",
+        "explicit": explicit_ref,
+        "outside": None,
+        "samples": samples,
+        "tz_marks": tz_marks,
+    }
+
+
+def audit_usage_sampling(
+    root_fd: int,
+    usage_info: dict,
+    merged_whole: list[tuple[int, int]],
+    run_start: int | None,
+    run_end: int | None,
+    round_ctx: dict,
+    resolve_epoch,
+    tz_marks: list[datetime],
+    anomalies: list[dict],
+    coverage_gaps: list[tuple[int | None, str]],
+) -> None:
+    """Flag stray root providers.jsonl/machine.jsonl and late/missing subscription usage sampling."""
+    # 1. Check for stray usage JSONL files written directly to the run root instead of usage/.
+    stray: list[str] = []
+    for fname in STRAY_ROOT_USAGE_FILES:
+        try:
+            st = os.lstat(fname, dir_fd=root_fd)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            stray.append(fname)
+    if stray:
+        anomalies.append({
+            "category": "report-sanity",
+            "severity": "warning",
+            "round": None,
+            "subject": ", ".join(stray),
+            "source": stray[0],
+            "message": (
+                f"stray usage file(s) in run root instead of usage/: {', '.join(stray)} "
+                f"(usage-sampler was likely pointed at the run root instead of usage/)"
+            ),
+            "details": {
+                "reason": "stray_root_usage_files",
+                "files": stray,
+                "source": stray[0],
+            },
+        })
+
+    # 2. Check usage/providers.jsonl coverage per round (or whole run).
+    rel_providers = usage_info["rel"]
+    status = usage_info["status"]
+    if status == "outside":
+        gap = f"usage folder in facts.json lies outside run directory ({usage_info['outside']})"
+        coverage_gaps.append((None, gap))
+        anomalies.append({
+            "category": "report-sanity",
+            "severity": "warning",
+            "round": None,
+            "subject": rel_providers,
+            "source": "facts.json",
+            "message": gap,
+            "details": {"reason": "usage_outside_run_dir", "source": "facts.json"},
+        })
+        return
+    if status == "missing":
+        if usage_info["explicit"]:
+            msg = f"{rel_providers} referenced by facts.json is missing"
+            coverage_gaps.append((None, msg))
+            anomalies.append({
+                "category": "report-sanity",
+                "severity": "warning",
+                "round": None,
+                "subject": rel_providers,
+                "source": "facts.json",
+                "message": msg,
+                "details": {"reason": "usage_providers_missing", "source": rel_providers},
+            })
+        return
+    if status != "ok":
+        msg = f"{rel_providers} unreadable or symlinked"
+        coverage_gaps.append((None, msg))
+        anomalies.append({
+            "category": "report-sanity",
+            "severity": "warning",
+            "round": None,
+            "subject": rel_providers,
+            "source": rel_providers,
+            "message": msg,
+            "details": {"reason": "usage_providers_unreadable", "source": rel_providers},
+        })
+        return
+
+    sample_epochs = sorted(
+        int(dt.timestamp()) if dt.tzinfo is not None else resolve_epoch(dt)
+        for dt in usage_info["samples"]
+    )
+
+    rounds: list[dict] = round_ctx["rounds"]
+    windows: list[tuple[str, int | None, int | None, int | None, int | None, int | None]] = []
+    if rounds:
+        for rd in rounds:
+            ws = rd["start"]
+            next_starts = [r["start"] for r in rounds if r["start"] is not None and ws is not None and r["start"] > ws]
+            next_start = min(next_starts) if next_starts else None
+            we = rd["end"] if rd["end"] is not None else (next_start if next_start is not None else run_end)
+            prev_ends = [r["end"] for r in rounds if r["end"] is not None and ws is not None and r["end"] <= ws]
+            prev_end = max(prev_ends) if prev_ends else None
+            windows.append((f"round {rd['n']}", rd["n"], ws, we, prev_end, next_start))
+    else:
+        windows.append((
+            "run",
+            1 if round_ctx["implicit_single_round"] else None,
+            run_start,
+            run_end,
+            None,
+            None,
+        ))
+
+    for scope_label, scope_round, win_start, win_end, prev_end, next_start in windows:
+        if win_start is None or win_end is None or win_end <= win_start:
+            continue
+        active_span_min = max(0.0, ((win_end - win_start) - overlap_seconds(win_start, win_end, merged_whole)) / 60.0)
+        if active_span_min <= USAGE_LATE_THRESHOLD_MIN + MINUTES_EPS:
+            continue
+
+        lo = win_start - 300
+        if prev_end is not None:
+            lo = max(lo, min(win_start, prev_end + 60))
+        hi = win_end + 600
+        if next_start is not None:
+            hi = min(hi, next_start - 1 if next_start > win_end else win_end + 60)
+
+        in_win = [ep for ep in sample_epochs if lo <= ep <= hi]
+        start_hhmm = fmt_epoch_hhmm(win_start, tz_marks)
+        end_hhmm = fmt_epoch_hhmm(win_end, tz_marks)
+
+        if not in_win:
+            anomalies.append({
+                "category": "report-sanity",
+                "severity": "warning",
+                "round": scope_round,
+                "subject": f"{scope_label} usage sampling",
+                "source": rel_providers,
+                "message": (
+                    f"{scope_label} ({start_hhmm}–{end_hhmm}, {fmt_min(active_span_min)} active) "
+                    f"has no subscription usage samples in {rel_providers}"
+                ),
+                "details": {
+                    "reason": "missing_usage_sampling",
+                    "source": rel_providers,
+                    "scope": scope_label,
+                    "scope_start": start_hhmm,
+                    "scope_end": end_hhmm,
+                    "first_sample": None,
+                    "delay_minutes": None,
+                    "samples_in_window": 0,
+                    "active_span_minutes": round(active_span_min, 1),
+                },
+            })
+            continue
+
+        first_ep = in_win[0]
+        net_delay_min = max(0.0, ((first_ep - win_start) - overlap_seconds(win_start, first_ep, merged_whole)) / 60.0)
+        too_late = net_delay_min > USAGE_LATE_THRESHOLD_MIN + MINUTES_EPS
+        final_only = (len(in_win) == 1 and net_delay_min >= max(5.0, active_span_min - 5.0) - MINUTES_EPS)
+        if too_late or final_only:
+            first_hhmm = fmt_epoch_hhmm(first_ep, tz_marks)
+            single_note = " (only 1 sample in window, likely --final only)" if len(in_win) == 1 else ""
+            anomalies.append({
+                "category": "report-sanity",
+                "severity": "warning",
+                "round": scope_round,
+                "subject": f"{scope_label} usage sampling",
+                "source": rel_providers,
+                "message": (
+                    f"{scope_label} subscription usage sampling began late at {first_hhmm} "
+                    f"({fmt_min(net_delay_min)} after {scope_label} start {start_hhmm}){single_note}"
+                ),
+                "details": {
+                    "reason": "late_usage_sampling",
+                    "source": rel_providers,
+                    "scope": scope_label,
+                    "scope_start": start_hhmm,
+                    "scope_end": end_hhmm,
+                    "first_sample": first_hhmm,
+                    "delay_minutes": round(net_delay_min, 1),
+                    "samples_in_window": len(in_win),
+                    "active_span_minutes": round(active_span_min, 1),
+                },
+            })
+
+
+def measure_dir_bytes(
+    start_fd: int,
+    max_depth: int = SCRATCH_MAX_DEPTH,
+    max_entries: int = SCRATCH_MAX_ENTRIES,
+) -> tuple[int, bool, bool, bool]:
+    """Bounded, symlink-safe byte-size sum of regular files under start_fd.
+    Returns (total_bytes, has_keep, truncated, had_unreadable). Deduplicates hardlinks by
+    (st_dev, st_ino) and keeps open descriptors bounded by max_depth + 2."""
+    total_bytes = 0
+    seen_inodes: set[tuple[int, int]] = set()
+    entries_seen = 0
+    has_keep = False
+    truncated = False
+    had_unreadable = False
+
+    try:
+        os.lstat("KEEP", dir_fd=start_fd)
+        return 0, True, False, False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+    def walk(cur_fd: int, depth: int) -> None:
+        nonlocal total_bytes, entries_seen, has_keep, truncated, had_unreadable
+        if truncated or has_keep:
+            return
+        try:
+            scan_fd = os.dup(cur_fd)
+        except OSError:
+            had_unreadable = True
+            return
+
+        subdirs: list[str] = []
+        try:
+            with os.scandir(scan_fd) as it:
+                for entry in it:
+                    entries_seen += 1
+                    if entries_seen > max_entries:
+                        truncated = True
+                        break
+                    name = entry.name
+                    if depth == 0 and name == "KEEP":
+                        has_keep = True
+                        break
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        had_unreadable = True
+                        continue
+                    mode = st.st_mode
+                    if stat.S_ISDIR(mode):
+                        subdirs.append(name)
+                    elif stat.S_ISREG(mode):
+                        if st.st_nlink > 1:
+                            ino_key = (st.st_dev, st.st_ino)
+                            if ino_key in seen_inodes:
+                                continue
+                            seen_inodes.add(ino_key)
+                        total_bytes += max(0, st.st_size)
+        except OSError:
+            had_unreadable = True
+        finally:
+            try:
+                os.close(scan_fd)
+            except OSError:
+                pass
+
+        if has_keep or truncated:
+            return
+
+        subdirs.sort()
+        for name in subdirs:
+            if truncated or has_keep:
+                break
+            if depth >= max_depth:
+                truncated = True
+                break
+            try:
+                child_fd = os.open(name, DIR_NOFOLLOW_FLAGS, dir_fd=cur_fd)
+            except OSError as err:
+                if err.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    had_unreadable = True
+                continue
+            try:
+                walk(child_fd, depth + 1)
+            finally:
+                os.close(child_fd)
+
+    walk(start_fd, 0)
+    return total_bytes, has_keep, truncated, had_unreadable
+
+
+def audit_merged_scratch(
+    root_fd: int,
+    watch: dict | None,
+    facts: dict | None,
+    to_epoch,
+    round_ctx: dict,
+    anomalies: list[dict],
+    coverage_gaps: list[tuple[int | None, str]],
+) -> None:
+    """Flag leftover >100 MB <task>/scratch/ directories on merged tasks without KEEP."""
+    watch_tasks = watch.get("tasks") if isinstance(watch, dict) and isinstance(watch.get("tasks"), dict) else {}
+    merged_tasks: set[str] = set()
+    watch_known: set[str] = set()
+    for raw_tid, info in watch_tasks.items():
+        if not non_empty_text(raw_tid) or not isinstance(info, dict):
+            continue
+        tid = raw_tid.strip()
+        watch_known.add(tid)
+        if info.get("status") == "merged":
+            merged_tasks.add(tid)
+
+    if isinstance(facts, dict) and isinstance(facts.get("tasks"), list):
+        for t in facts["tasks"]:
+            if not isinstance(t, dict) or not non_empty_text(t.get("id")):
+                continue
+            tid = t["id"].strip()
+            if tid not in watch_known and t.get("status") == "merged":
+                merged_tasks.add(tid)
+
+    lookup_task_round = round_ctx["lookup_task_round"]
+    round_for_launch = round_ctx["round_for_launch"]
+
+    for tid in sorted(merged_tasks):
+        if (
+            tid in ("", ".", "..")
+            or "/" in tid
+            or "\x00" in tid
+            or tid.lower() in RUN_OWN_FOLDERS
+        ):
+            continue
+
+        task_round = lookup_task_round(tid)
+        if task_round is None and tid in watch_tasks and isinstance(watch_tasks[tid], dict):
+            task_round = round_for_launch(to_epoch(watch_tasks[tid].get("launched")))
+
+        try:
+            task_fd = os.open(tid, DIR_NOFOLLOW_FLAGS, dir_fd=root_fd)
+        except OSError:
+            continue
+
+        try:
+            task_entries, list_err = _list_dir_entries(task_fd)
+            if list_err is not None or task_entries is None:
+                continue
+            if any(name == "KEEP" for name, _, _ in task_entries):
+                continue
+            scratch_meta = next(((is_link, is_dir) for name, is_link, is_dir in task_entries if name == "scratch"), None)
+            if scratch_meta is None:
+                continue
+            if scratch_meta[0]:
+                msg = f"{tid}/scratch: symlinked folder skipped"
+                coverage_gaps.append((task_round, msg))
+                anomalies.append({
+                    "category": "report-sanity",
+                    "severity": "warning",
+                    "round": task_round,
+                    "subject": f"{tid}/scratch",
+                    "source": f"{tid}/scratch",
+                    "message": msg,
+                    "details": {"reason": "discovery_coverage_gap", "source": f"{tid}/scratch", "detail": "symlinked folder skipped"},
+                })
+                continue
+
+            try:
+                scratch_fd = os.open("scratch", DIR_NOFOLLOW_FLAGS, dir_fd=task_fd)
+            except OSError as s_err:
+                if s_err.errno == errno.ENOENT:
+                    continue
+                is_symlink_err = s_err.errno == errno.ELOOP
+                if not is_symlink_err and s_err.errno == errno.ENOTDIR:
+                    try:
+                        is_symlink_err = stat.S_ISLNK(os.lstat("scratch", dir_fd=task_fd).st_mode)
+                    except OSError:
+                        is_symlink_err = False
+                if is_symlink_err:
+                    msg = f"{tid}/scratch: symlinked folder skipped"
+                    coverage_gaps.append((task_round, msg))
+                    anomalies.append({
+                        "category": "report-sanity",
+                        "severity": "warning",
+                        "round": task_round,
+                        "subject": f"{tid}/scratch",
+                        "source": f"{tid}/scratch",
+                        "message": msg,
+                        "details": {"reason": "discovery_coverage_gap", "source": f"{tid}/scratch", "detail": "symlinked folder skipped"},
+                    })
+                elif s_err.errno == errno.ENOTDIR:
+                    continue
+                else:
+                    msg = f"{tid}/scratch: unreadable directory ({s_err.strerror})"
+                    coverage_gaps.append((task_round, msg))
+                    anomalies.append({
+                        "category": "report-sanity",
+                        "severity": "warning",
+                        "round": task_round,
+                        "subject": f"{tid}/scratch",
+                        "source": f"{tid}/scratch",
+                        "message": msg,
+                        "details": {"reason": "discovery_coverage_gap", "source": f"{tid}/scratch", "detail": f"unreadable directory ({s_err.strerror})"},
+                    })
+                continue
+
+            try:
+                total_bytes, has_keep, truncated, had_unreadable = measure_dir_bytes(scratch_fd)
+            finally:
+                os.close(scratch_fd)
+        finally:
+            os.close(task_fd)
+
+        if has_keep:
+            continue
+
+        if total_bytes > SCRATCH_SIZE_THRESHOLD_BYTES:
+            incomplete_walk = truncated or had_unreadable
+            prefix = ">= " if incomplete_walk else ""
+            size_str = fmt_bytes(total_bytes)
+            anomalies.append({
+                "category": "report-sanity",
+                "severity": "warning",
+                "round": task_round,
+                "subject": f"{tid}/scratch",
+                "source": f"{tid}/scratch",
+                "message": (
+                    f"merged task {tid} still has {prefix}{size_str} in {tid}/scratch "
+                    f"(> 100 MB; cleanup may have failed or been skipped)"
+                ),
+                "details": {
+                    "reason": "leftover_merged_scratch",
+                    "task": tid,
+                    "source": f"{tid}/scratch",
+                    "bytes": total_bytes,
+                    "size_human": size_str,
+                    "threshold_bytes": SCRATCH_SIZE_THRESHOLD_BYTES,
+                    "truncated": incomplete_walk,
+                },
+            })
+        elif truncated or had_unreadable:
+            coverage_gaps.append((
+                task_round,
+                f"{tid}/scratch: size walk incomplete (unreadable or bounded at {fmt_bytes(total_bytes)})",
+            ))
+
 
 # --- top-level orchestration & output ------------------------------------------------------------
 
@@ -2053,8 +2728,40 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
     else:
         facts = facts_data
 
-    raw_sleeps, tz_marks, has_times_log, log_err = parse_times_log(root_fd)
+    raw_sleeps, times_tz_marks, has_times_log, log_err = parse_times_log(root_fd)
+    usage_info = load_usage_providers(run_dir, root_fd, facts)
+    tz_marks = times_tz_marks + usage_info["tz_marks"]
     to_epoch, resolve_epoch = build_facts_time_parser(tz_marks)
+
+    watch: dict | None = None
+    watch_data, watch_status, watch_detail = read_json_rel(("watch.json",), root_fd)
+    if watch_status == "ok":
+        if isinstance(watch_data, dict):
+            watch = watch_data
+        else:
+            msg = "watch.json unreadable/malformed: root is not a JSON object"
+            raw_coverage_gaps.append((None, msg))
+            anomalies.append({
+                "category": "report-sanity",
+                "severity": "warning",
+                "round": None,
+                "subject": "watch.json",
+                "source": "watch.json",
+                "message": msg,
+                "details": {"reason": "watch_malformed", "source": "watch.json"},
+            })
+    elif watch_status != "missing":
+        msg = f"watch.json unreadable/malformed: {watch_detail}"
+        raw_coverage_gaps.append((None, msg))
+        anomalies.append({
+            "category": "report-sanity",
+            "severity": "warning",
+            "round": None,
+            "subject": "watch.json",
+            "source": "watch.json",
+            "message": msg,
+            "details": {"reason": "watch_malformed", "source": "watch.json"},
+        })
 
     # 2. Discover review folders first so round mapping knows all discovered task names too.
     review_entries, traversal_issues = discover_review_folders(root_fd)
@@ -2178,12 +2885,23 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
         })
 
     # 3. Audit costs.json.
-    audit_costs(run_dir, root_fd, facts, round_ctx, anomalies, raw_coverage_gaps)
+    audit_costs(run_dir, root_fd, facts, round_ctx, target_round, anomalies, raw_coverage_gaps)
 
     # 4. Audit facts.json wall-clock outliers, finish-phase tails, and report/summary.txt sanity.
-    audit_timing_and_report(
+    merged_whole, run_start, run_end = audit_timing_and_report(
         root_fd, facts, raw_sleeps, has_times_log, log_err,
         to_epoch, resolve_epoch, round_ctx, anomalies, raw_coverage_gaps,
+    )
+
+    # 5. Audit usage/providers.jsonl (late/missing sampling) and stray root usage files.
+    audit_usage_sampling(
+        root_fd, usage_info, merged_whole, run_start, run_end,
+        round_ctx, resolve_epoch, tz_marks, anomalies, raw_coverage_gaps,
+    )
+
+    # 6. Audit leftover >100 MB scratch/ folders on merged tasks (respecting KEEP).
+    audit_merged_scratch(
+        root_fd, watch, facts, to_epoch, round_ctx, anomalies, raw_coverage_gaps,
     )
 
     # Flag merged tasks in facts.json that have no review.json anywhere (local or remote).

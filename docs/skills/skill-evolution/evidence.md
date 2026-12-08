@@ -2,7 +2,7 @@
 
 The skill states its rules without their reasons, to keep the model's context for the work. The reasons and aggregate evidence are here.
 
-Last checked: new work 2026-12-07; sources 2026-11-14.
+Last checked: new work 2026-12-08; sources 2026-11-14.
 
 ## Our own runs
 
@@ -16,6 +16,7 @@ Last checked: new work 2026-12-07; sources 2026-11-14.
   → *mechanical read-only `scripts/audit-run` run before judgment, with explicit accounting for every flagged anomaly.*
 - **Budgeting `SKILL.md` size (`L-ZXPE`, 2026-12-05):** incremental rule additions grew long-lived skills past 20 KB and 3,000 words without a visible signal, adding context overhead on every invocation. Replacing prose checklists with mechanical scripts and tightening existing sections keeps `SKILL.md` lean.
 - **Self-grading bias and multi-round signal dilution in post-run audits (`L-NQ6U`, 2026-12-07):** even with deterministic `audit-run` anomalies on disk, an orchestrator auditing its own run inline still rationalized away a recurred `applied` lesson and missed its own ad-hoc workaround outside the skills' rules, returning zero proposals until asked; meanwhile, multi-round runs drowned current-round regressions in historical anomalies, digit-suffixed rework folders (`review-fixup1`, `review-fixup2`) escaped rework detection, and same-finding blocker mutation spirals across 3+ consecutive rounds blended into flat round lists. → *triggered bounded cross-family fresh-eye audit pass only on anomalous runs (`$0` on clean runs), `--round` scoping and Latest-vs-Earlier multi-round grouping in `scripts/audit-run`, and explicit `>= 3`-round same-finding blocker recurrence highlights.*
+- **Audit-run false positives and post-run blind spots (`L-947R`, `L-5P26`, `L-XN2B`, `L-JDMU`, `L-MKLQ`, 2026-12-08):** across subsequent multi-round runs, four recurring audit gaps appeared on disk: matching `review*` directories by name alone produced false missing-`review.json` warnings on non-gate capture folders (`review-pictures/`); pointing the usage sampler at a run root hid an entire round's usage curve behind stray root JSONL files and a single end-of-round `--final` sample; a single unplaced malformed log line or an included subagent thread caused `audit-run` to skip review cost-share checks on complete runs/rounds; and failed or skipped post-merge scratch cleanups left multi-GB temporary directories (8+ GB across two merged tasks) unnoticed. → *require gate-artifact evidence before classifying `review*` folders as review gates; flag late/missing subscription usage sampling (`> 20m`) and stray root usage JSONL files; align cost completeness to treat `included` subagents as complete, use matching round totals, and note minor unplaced malformed records instead of skipping review shares; and flag merged tasks without `KEEP` whose `scratch/` exceeds `100 MB` via a bounded symlink-safe walk.*
 
 ## Outside sources
 
