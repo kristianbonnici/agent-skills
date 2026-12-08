@@ -2,7 +2,7 @@
 name: long-horizon-orchestrator
 description: Run a set of long-running agent tasks to completion while the user is away. Launch each task as its own agent (T3 threads on any provider, Claude Code background subagents, or Codex subagents). Get woken automatically when a task finishes or blocks, launch dependent tasks once their prerequisites are merged, and have finished work reviewed, checked and merged into the branch the run started from. End with a plain-language report of what was built and what needs the user. Use whenever the user wants several tasks run in parallel or overnight, asks you to launch, coordinate, chain or babysit agents or follow-up tasks, says "launch everything and merge it", or wants work to continue while they sleep or step away, even if they never say "orchestrate". If no task list exists yet, plan one first and get a single approval.
 metadata:
-  version: 5.39.0
+  version: 5.40.0
 ---
 
 # Long-Horizon Orchestrator
@@ -78,7 +78,7 @@ After the approval and before the first launch, do every step of [references/pre
 Before each wave, run `scripts/provider-usage` and confirm the routing still fits (see [references/routing.md](references/routing.md)). Then, up to the contract's limit on tasks at once, for each task whose prerequisites are merged (under "leave on branch", `ready` because of that policy, not for a review that didn't converge or found no reviewer; for a prerequisite split into milestones, the milestone it needs), and then the next reserve task:
 1. Write its brief from [references/task-brief.md](references/task-brief.md), and save it in the run directory.
 2. Launch it as the host reference describes; for a task that may use the real screen, first check on its computer that the session isn't locked ([references/machine.md](references/machine.md#4-keeping-the-computer-awake)), here and for every later launch or relaunch.
-3. Record its IDs in the ledger, with the launch time taken from the host, and the model and reasoning level the host reports for it. Agents often don't know their own reasoning level. Update `watch.json` via `scripts/run-watch <run directory> --update-watch`: pass `{"tasks": {"<task ID>": {"worktree", "harness" ("claude-code", "codex" or provider name), "session"/"session_log" when host ref says, "thread", "branch", "launched", "model", "status": "running"}}}` (plus `"computer"` if elsewhere), updating `status` (`ready`, `merged`, `paused`, …) when it stops so `run-watch` stops judging it.
+3. Record its IDs in the ledger, with the launch time taken from the host, and the model and reasoning level the host reports for it. Agents often don't know their own reasoning level. Update `watch.json` via `scripts/run-watch <run directory> --update-watch`: pass `{"tasks": {"<task ID>": {"worktree", "harness" ("claude-code", "codex" or provider name), "session"/"session_log" when host ref says, "thread", "branch", "launched", "model", "status": "running"}}}` (plus `"computer"` if elsewhere), updating `status` (`ready` with `ready_reason`, `merged`, `paused`, …) when it stops.
 
 Launch a whole wave together, then set up the backup wake-up the host reference calls for (for example the heartbeat in T3), and confirm it is scheduled: in T3, `list_scheduled_tasks` shows it enabled, with its next run within the interval. On Claude Code (in T3 too), also start `scripts/watch-wait <run directory>` as a background command (`run_in_background`), set `"watcher": "background"` via `--update-watch`, and restart it on every wake where it isn't running.
 
@@ -133,7 +133,7 @@ Then do every step of [references/finish.md](references/finish.md), in its order
 
 ### 8. When the user comes back
 
-The user may answer open decisions, check something themselves, ask for changes, ask for a tour of the run, or pick a proposed skill change after reading the report. Keep the run's discipline for these, as [references/finish.md](references/finish.md#when-the-user-comes-back) says: a change goes to the task that owns the work, work started after the report is a new round in the ledger, and the whole updated report is posted again.
+The user may answer open decisions, check something themselves, ask for changes, ask for a tour of the run, or pick a proposed skill change after reading the report. Keep the run's discipline for these, as [references/finish.md](references/finish.md#when-the-user-comes-back) says: changes go to their owner, immediate follow-ups open a new round (new batches start a fresh run), and the updated report posts again.
 
 ## Ledger
 
