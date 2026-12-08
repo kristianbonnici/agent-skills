@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Every skill has a version in its SKILL.md front matter (metadata.version, MAJOR.MINOR.PATCH), and
 # its changelog in docs/skills/<skill>/CHANGELOG.md starts with an entry for that version
-# (docs/VERSIONING.md). Also enforces a committed SKILL.md size ratchet: skills not listed in
+# (docs/VERSIONING.md). Also enforces a strict committed SKILL.md size ratchet: skills not listed in
 # tests/skill-size-baselines.tsv must stay at or below 20,480 bytes (20 KB) and 3,000 words, while
-# grandfathered over-budget skills listed there must stay at or below their committed byte and word
-# baselines (never relying on git history, so it works identically in shallow clones and CI).
+# grandfathered over-budget skills listed there must match their committed byte and word baselines
+# exactly — growing above the baseline or shrinking below it (including dropping within standard
+# budget while still listed) fails until tests/skill-size-baselines.tsv is lowered or the row is
+# removed in the same commit (never relying on git history, so it works identically in shallow
+# clones and CI).
 #
 # Usage: skill-versions-test [--root DIR]
 # With --root DIR, checks only DIR. With no arguments, runs fixture unit tests first and then
@@ -169,8 +172,8 @@ def load_size_baselines(root):
 
 
 def check_skill_size(name, size_bytes, word_count, baselines):
-    """Enforce standard 20 KB / 3,000-word budget or grandfathered per-skill baseline ratchet.
-    Returns (problem_or_none, note_or_none)."""
+    """Enforce standard 20 KB / 3,000-word budget or strict grandfathered per-skill baseline ratchet.
+    Returns a problem string or None."""
     kb = size_bytes / 1024.0
     if name not in baselines:
         exceeded = []
@@ -181,12 +184,16 @@ def check_skill_size(name, size_bytes, word_count, baselines):
         if exceeded:
             return (
                 f"{name}: SKILL.md is {size_bytes:,} B ({kb:.1f} KB), {word_count:,} words "
-                f"(exceeds budget: {'; '.join(exceeded)})",
-                None,
+                f"(exceeds budget: {'; '.join(exceeded)})"
             )
-        return None, None
+        return None
 
     base_bytes, base_words = baselines[name]
+    if size_bytes <= MAX_BYTES and word_count <= MAX_WORDS:
+        return (
+            f"{name}: SKILL.md is now within standard budget ({size_bytes:,} B ({kb:.1f} KB), "
+            f"{word_count:,} words); remove {name} from {BASELINE_REL.as_posix()} in the same commit"
+        )
     exceeded = []
     if size_bytes > base_bytes:
         exceeded.append(f"+{size_bytes - base_bytes:,} B over baseline {base_bytes:,} B")
@@ -195,14 +202,7 @@ def check_skill_size(name, size_bytes, word_count, baselines):
     if exceeded:
         return (
             f"{name}: SKILL.md is {size_bytes:,} B ({kb:.1f} KB), {word_count:,} words "
-            f"(exceeds committed baseline: {'; '.join(exceeded)})",
-            None,
-        )
-    if size_bytes <= MAX_BYTES and word_count <= MAX_WORDS:
-        return (
-            None,
-            f"NOTE {name}: SKILL.md is now within standard budget ({size_bytes:,} B ({kb:.1f} KB), "
-            f"{word_count:,} words); remove {name} from {BASELINE_REL.as_posix()}",
+            f"(exceeds committed baseline: {'; '.join(exceeded)})"
         )
     if size_bytes < base_bytes or word_count < base_words:
         deltas = []
@@ -211,11 +211,11 @@ def check_skill_size(name, size_bytes, word_count, baselines):
         if word_count < base_words:
             deltas.append(f"{word_count - base_words:+,} words")
         return (
-            None,
-            f"NOTE {name}: SKILL.md shrunk ({', '.join(deltas)}) to {size_bytes:,} B ({kb:.1f} KB), "
-            f"{word_count:,} words; ratchet {BASELINE_REL.as_posix()} down to {size_bytes} B, {word_count} words",
+            f"{name}: SKILL.md shrunk below committed baseline ({', '.join(deltas)}) to "
+            f"{size_bytes:,} B ({kb:.1f} KB), {word_count:,} words; lower its row in "
+            f"{BASELINE_REL.as_posix()} to {size_bytes} B, {word_count} words in the same commit"
         )
-    return None, None
+    return None
 
 
 def check_repo(root):
@@ -223,7 +223,6 @@ def check_repo(root):
         print(f"{root}: not a directory", file=sys.stderr)
         return 1
     problems = []
-    notes = []
     baselines, baseline_problems = load_size_baselines(root)
     problems.extend(baseline_problems)
 
@@ -245,11 +244,9 @@ def check_repo(root):
         except UnicodeDecodeError:
             problems.append(f"{name}: SKILL.md is not valid UTF-8")
             continue
-        size_problem, size_note = check_skill_size(name, len(raw_bytes), len(text.split()), baselines)
+        size_problem = check_skill_size(name, len(raw_bytes), len(text.split()), baselines)
         if size_problem:
             problems.append(size_problem)
-        if size_note:
-            notes.append(size_note)
         head = re.match(r"---\n(.*?)\n---\n", text, re.S)
         if not head:
             problems.append(f"{name}: no front matter")
@@ -288,8 +285,6 @@ def check_repo(root):
                 f"{name}: the changelog's newest entry is "
                 f"{newest.group(1) if newest else 'missing'}, the skill says {version}"
             )
-    for note in notes:
-        print(note)
     if problems:
         print("\n".join(problems), file=sys.stderr)
         return 1
@@ -407,32 +402,64 @@ def run_self_tests(script_path):
         assert res.returncode == 0, (res.stdout, res.stderr)
         assert "NOTE" not in res.stdout and "skill versions: ok (1 skills)" in res.stdout, res.stdout
 
-        # 5. Grandfathered skill shrunk below baseline (still over budget) -> PASS with ratchet NOTE.
+        # 5. Grandfathered skill shrunk below baseline (still over budget) -> FAIL (exit 1) with actionable error.
         gf_shrunk = work / "grandfathered-shrunk"
         p_sh = write_skill(gf_shrunk, "big-skill", "2.0.0", " ".join(["word"] * 3_500) + "\n")
         sh_bytes = len(p_sh.read_bytes())
         sh_words = len(p_sh.read_text(encoding="utf-8").split())
+        # Both bytes and words shrunk.
         write_baselines(gf_shrunk, f"big-skill\t{sh_bytes + 500}\t{sh_words + 100}\n")
         res = invoke("--root", str(gf_shrunk))
-        assert res.returncode == 0, (res.stdout, res.stderr)
+        assert res.returncode == 1, (res.stdout, res.stderr)
+        assert res.stdout == "", res.stdout
         assert (
-            f"NOTE big-skill: SKILL.md shrunk (-500 B, -100 words)" in res.stdout
-            and f"ratchet tests/skill-size-baselines.tsv down to {sh_bytes} B, {sh_words} words" in res.stdout
-        ), res.stdout
-        # Single-dimension shrink (bytes shrunk, words unchanged) mentions only bytes.
+            "big-skill: SKILL.md shrunk below committed baseline (-500 B, -100 words)" in res.stderr
+            and f"lower its row in tests/skill-size-baselines.tsv to {sh_bytes} B, {sh_words} words in the same commit" in res.stderr
+        ), res.stderr
+        # Single-dimension shrink: bytes shrunk only, words unchanged.
         write_baselines(gf_shrunk, f"big-skill\t{sh_bytes + 40}\t{sh_words}\n")
         res = invoke("--root", str(gf_shrunk))
-        assert res.returncode == 0, (res.stdout, res.stderr)
-        assert "NOTE big-skill: SKILL.md shrunk (-40 B) to " in res.stdout, res.stdout
+        assert res.returncode == 1, (res.stdout, res.stderr)
+        assert (
+            "big-skill: SKILL.md shrunk below committed baseline (-40 B) to " in res.stderr
+            and f"lower its row in tests/skill-size-baselines.tsv to {sh_bytes} B, {sh_words} words in the same commit" in res.stderr
+        ), res.stderr
+        # Single-dimension shrink: words shrunk only, bytes unchanged.
+        write_baselines(gf_shrunk, f"big-skill\t{sh_bytes}\t{sh_words + 15}\n")
+        res = invoke("--root", str(gf_shrunk))
+        assert res.returncode == 1, (res.stdout, res.stderr)
+        assert (
+            "big-skill: SKILL.md shrunk below committed baseline (-15 words) to " in res.stderr
+            and f"lower its row in tests/skill-size-baselines.tsv to {sh_bytes} B, {sh_words} words in the same commit" in res.stderr
+        ), res.stderr
 
-        # 5b. Grandfathered skill shrunk all the way into standard budget -> PASS with remove NOTE.
+        # 5b. Grandfathered skill shrunk into standard budget while still listed -> FAIL (exit 1) asking to remove row.
         gf_under = work / "grandfathered-now-under"
-        write_skill(gf_under, "reformed", "2.0.0", "Compact body now.\n")
+        p_ref = write_skill(gf_under, "reformed", "2.0.0", "Compact body now.\n")
+        ref_bytes = len(p_ref.read_bytes())
+        ref_words = len(p_ref.read_text(encoding="utf-8").split())
         write_baselines(gf_under, "reformed\t25000\t4000\n")
         res = invoke("--root", str(gf_under))
-        assert res.returncode == 0, (res.stdout, res.stderr)
-        assert "NOTE reformed: SKILL.md is now within standard budget" in res.stdout, res.stdout
-        assert "remove reformed from tests/skill-size-baselines.tsv" in res.stdout, res.stdout
+        assert res.returncode == 1, (res.stdout, res.stderr)
+        assert res.stdout == "", res.stdout
+        assert (
+            f"reformed: SKILL.md is now within standard budget ({ref_bytes:,} B" in res.stderr
+            and f"{ref_words:,} words)" in res.stderr
+            and "remove reformed from tests/skill-size-baselines.tsv in the same commit" in res.stderr
+        ), res.stderr
+
+        # 5c. Graduating from a single-dimension over-budget baseline (bytes rose within cap while words dropped within cap)
+        # -> FAIL (exit 1) asking to remove row, NOT "exceeds committed baseline".
+        gf_grad = work / "grandfathered-graduated"
+        p_grad = write_skill(gf_grad, "graduated", "2.0.0", " ".join(["abcdef"] * 2_700) + "\n")
+        grad_bytes = len(p_grad.read_bytes())
+        grad_words = len(p_grad.read_text(encoding="utf-8").split())
+        assert 18_000 < grad_bytes <= MAX_BYTES and grad_words <= MAX_WORDS
+        write_baselines(gf_grad, "graduated\t18000\t3500\n")
+        res = invoke("--root", str(gf_grad))
+        assert res.returncode == 1, (res.stdout, res.stderr)
+        assert "now within standard budget" in res.stderr and "remove graduated from tests/skill-size-baselines.tsv" in res.stderr, res.stderr
+        assert "exceeds committed baseline" not in res.stderr, res.stderr
 
         # 6. Grandfathered skill exceeding baseline by +1 byte OR +1 word -> FAIL (exit 1).
         gf_plus_b = work / "grandfathered-plus-1b"
@@ -442,16 +469,18 @@ def run_self_tests(script_path):
         write_baselines(gf_plus_b, f"big-skill\t{pb_bytes - 1}\t{pb_words}\n")
         res = invoke("--root", str(gf_plus_b))
         assert res.returncode == 1, (res.stdout, res.stderr)
-        assert "+1 B over baseline" in res.stderr and "over baseline" in res.stderr, res.stderr
+        assert "+1 B over baseline" in res.stderr and "exceeds committed baseline" in res.stderr, res.stderr
 
         gf_plus_w = work / "grandfathered-plus-1w"
         p_pw = write_skill(gf_plus_w, "big-skill", "2.0.0", " ".join(["word"] * 3_501) + "\n")
         pw_bytes = len(p_pw.read_bytes())
         pw_words = len(p_pw.read_text(encoding="utf-8").split())
+        # Mixed case: bytes below baseline while words grew by +1 (still over standard budget) -> growth failure.
         write_baselines(gf_plus_w, f"big-skill\t{pw_bytes + 50}\t{pw_words - 1}\n")
         res = invoke("--root", str(gf_plus_w))
         assert res.returncode == 1, (res.stdout, res.stderr)
-        assert "+1 words over baseline" in res.stderr, res.stderr
+        assert "+1 words over baseline" in res.stderr and "exceeds committed baseline" in res.stderr, res.stderr
+        assert "shrunk below" not in res.stderr, res.stderr
 
         # 7. Invalid / malformed baselines -> FAIL (exit 1) with clear diagnostics.
         bad_cases = [
@@ -513,13 +542,15 @@ def run_self_tests(script_path):
         res = invoke("--root", str(utf8_dir))
         assert res.returncode == 1 and "not valid UTF-8" in res.stderr, (res.stdout, res.stderr)
 
-        # 8. Existing version/changelog failures still exit 1 (even on grandfathered skills).
+        # 8. Existing version/changelog failures still exit 1 (even on grandfathered skills at exact baseline).
         bad = work / "bad-version"
         p_bad = write_skill(bad, "mismatch", "1.2.0", "m" * 21_000 + "\n", changelog_version="1.1.0")
-        write_baselines(bad, f"mismatch\t{len(p_bad.read_bytes())}\t100\n")
+        bad_bytes = len(p_bad.read_bytes())
+        bad_words = len(p_bad.read_text(encoding="utf-8").split())
+        write_baselines(bad, f"mismatch\t{bad_bytes}\t{bad_words}\n")
         res = invoke("--root", str(bad))
         assert res.returncode == 1, (res.stdout, res.stderr)
-        assert "changelog's newest entry is 1.1.0, the skill says 1.2.0" in res.stderr, res.stderr
+        assert res.stderr.strip() == "mismatch: the changelog's newest entry is 1.1.0, the skill says 1.2.0", res.stderr
 
         missing_log = work / "missing-log"
         write_skill(missing_log, "nolog", "1.0.0", "body\n", changelog_version=False)
