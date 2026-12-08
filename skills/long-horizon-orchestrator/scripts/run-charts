@@ -164,9 +164,10 @@ reading, a darker orange line, since a chart can't dash it); then the Mac's CPU 
 peak behind it. In run-map.html hovering shows the values at that minute and the tasks working then.
 
 --render also draws each chart on a white and on a black background with the Mermaid command
-line (mmdc), when it is installed, so you can look at them before posting. Usage charts (and their renders)
-an earlier run left in the output folder that this run didn't write are removed, so a folder used again for
-another round or span never carries another span's charts.
+line (mmdc), when it is installed, so you can look at them before posting. run-charts records the files it
+writes in the output folder (.run-charts-files.json) and, on its next run there, removes those it doesn't write
+again (another span's usage charts, a render of a chart since rewritten), so a folder used again for another
+round or span carries only that run's files; a file it didn't write is never touched.
 """
 
 from __future__ import annotations
@@ -519,25 +520,40 @@ def task_rounds(facts: dict) -> dict[str, int]:
     return {t["id"]: int(t["round"]) if is_number(t.get("round")) else launched_in(t.get("launched")) for t in facts["tasks"]}
 
 
-def merged_later(facts: dict) -> dict[str, int]:
-    """The merged tasks that finished more than 5 minutes past their round's end, each with the round it finished
-    in (the latest that had started 15 minutes after its finish, else the first), from the run's own times: the
-    map gives them a "merged in round N" chip instead of a line into their round's commit. Empty without rounds."""
+def round_end(facts: dict, rd: dict) -> str | None:
+    """A round's end as every view of it counts it: its own "end", else the next round's start, else the run's end;
+    None while the last round is still open and the run gave no end."""
+    clock = facts_clock(facts)
+    at = lambda v: datetime.strptime(v, clock.format)
+    later = [r["start"] for r in facts.get("rounds") or [] if r.get("start") and at(r["start"]) > at(rd["start"])]
+    return rd.get("end") or (min(later, key=at) if later else None) or (facts.get("run") or {}).get("end")
+
+
+def round_merges(facts: dict) -> dict:
+    """Where the run's tasks merged, from its own times (a round's view clips them): "round_of", each task's round
+    (task_rounds); "later", the merged tasks that finished more than 5 minutes past their round's end (round_end),
+    each with the round it finished in (the latest that had started 15 minutes after its finish), which the map
+    shows as a "merged in round N" chip and no line into their round's commit; and "merged", how many tasks merged
+    into each round's commit. Empty dicts without rounds."""
     rounds = facts.get("rounds") or []
     if not rounds:
-        return {}
+        return {"round_of": {}, "later": {}, "merged": {}}
     clock = facts_clock(facts)
     at = lambda v: datetime.strptime(v, clock.format)
     numbered = [(int(rd.get("n") or i), rd) for i, rd in enumerate(rounds, 1)]
-    ends = {n: rd.get("end") for n, rd in numbered}
+    ends = {n: round_end(facts, rd) for n, rd in numbered}
     round_of = task_rounds(facts)
-    out = {}
+    later, merged = {}, {}
     for t in facts["tasks"]:
+        if t.get("status", "merged") != "merged":
+            continue
         end = ends.get(round_of.get(t["id"]))
-        if t.get("status", "merged") == "merged" and t.get("ended") and end and at(t["ended"]) > at(end) + timedelta(minutes=5):
-            started = [n for n, rd in numbered if rd.get("start") and at(t["ended"]) >= at(rd["start"]) - timedelta(minutes=15)]
-            out[t["id"]] = max(started) if started else numbered[0][0]
-    return out
+        if t.get("ended") and end and at(t["ended"]) > at(end) + timedelta(minutes=5):
+            started = [n for n, rd in numbered if at(t["ended"]) >= at(rd["start"]) - timedelta(minutes=15)]
+            later[t["id"]] = max(started) if started else numbered[0][0]
+        into = later.get(t["id"], round_of.get(t["id"]))
+        merged[into] = merged.get(into, 0) + 1
+    return {"round_of": round_of, "later": later, "merged": merged}
 
 
 def pick_round(facts: dict, which: str | None) -> dict | None:
@@ -575,7 +591,7 @@ def round_view(facts: dict, rd: dict) -> tuple[dict, set[str], bool]:
     start = rd["start"]
     later = [r["start"] for r in rounds if r.get("start") and at(r["start"]) > at(start)]
     known = times_of(facts) + [v for item in [run, *facts["tasks"]] for turn in item.get("turns") or [] for v in turn]
-    given = rd.get("end") or (min(later, key=at) if later else None) or run.get("end")
+    given = round_end(facts, rd)
     end = max(start, given or max(known, key=at), key=at)
     closing = not any(at(v) == at(end) for v in later)   # a turn on the last minute is this round's only when none starts then
     inside_turn = lambda a, b: at(start) <= at(a) < at(end) or (closing and at(a) == at(end)) or at(a) < at(start) < at(b)
@@ -683,35 +699,55 @@ def all_rounds_line(facts: dict, costs: dict | None, eff: dict | None) -> str:
     return text + "."
 
 
-USAGE_CHART = re.compile(r"(usage(?:-mac(?:-.+)?)?)(\.mmd|-white\.png|-black\.png)")
+OWNED = ".run-charts-files.json"   # in the output folder: the files run-charts wrote there last
 
 
-def retire_charts(folder: Path, kept: set[str]) -> None:
-    """Removes the usage charts (and their renders) an earlier run-charts wrote into this folder that this run
-    didn't write, so a folder used again (another round, --all-rounds, a run without samples) never carries
-    charts of another span; only names run-charts writes match."""
-    for path in sorted(folder.iterdir()):
-        own = USAGE_CHART.fullmatch(path.name)
-        if own and own.group(1) not in kept and (path.is_symlink() or path.is_file()):
+def owned_files(folder: Path) -> set[str]:
+    """The files the last run-charts wrote into this folder, from its record there: plain names in the folder,
+    never a path. None without a record (a folder an older run-charts wrote is left as it is)."""
+    try:
+        data = json.loads((folder / OWNED).read_text())
+    except (OSError, ValueError, RecursionError):
+        return set()
+    names = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(names, list):
+        return set()
+    return {n for n in names if isinstance(n, str) and n == Path(n).name and n not in ("", ".", "..", OWNED)}
+
+
+def settle_files(folder: Path, before: set[str], written: set[str]) -> None:
+    """Removes what the last run-charts wrote here and this run didn't (another span's usage charts, a render
+    of a chart since rewritten or not drawn again), so a folder used again carries only this run's files; then
+    records this run's. A file run-charts didn't write is never touched, whatever its name."""
+    for name in sorted(before - written):
+        path = folder / name
+        if path.is_symlink() or path.is_file():
             path.unlink()
-            print(f"run-charts: removed {path}, left from an earlier run of a different span")
+            print(f"run-charts: removed {path}, written by an earlier run and not by this one")
+    (folder / OWNED).write_text(json.dumps({"files": sorted(written)}, indent=1) + "\n")
 
 
-def render(folder: Path, names: list[str], puppeteer_config: str | None) -> None:
-    """Draws the charts this run wrote (names, without .mmd) on white and on black."""
+def render(folder: Path, names: list[str], puppeteer_config: str | None) -> set[str]:
+    """Draws the charts this run wrote (names, without .mmd) on white and on black; returns the pictures drawn."""
     mmdc = shutil.which("mmdc")
     if not mmdc:
         print("run-charts: mmdc isn't installed (npm i -g @mermaid-js/mermaid-cli); charts written, not rendered")
-        return
+        return set()
+    drawn = set()
     for name in names:
         for background in ("white", "black"):
-            command = [mmdc, "-i", str(folder / f"{name}.mmd"), "-o", str(folder / f"{name}-{background}.png"),
-                       "-b", background, "-s", "2", "-w", "1600"]
+            out = folder / f"{name}-{background}.png"
+            existed = out.exists() or out.is_symlink()
+            command = [mmdc, "-i", str(folder / f"{name}.mmd"), "-o", str(out), "-b", background, "-s", "2", "-w", "1600"]
             if puppeteer_config:
                 command += ["-p", puppeteer_config]
             result = subprocess.run(command, capture_output=True, text=True)
-            print(f"run-charts: {name}-{background}.png " + ("written" if result.returncode == 0 else
-                                                              f"failed: {result.stderr.strip()[:300]}"))
+            if result.returncode == 0:
+                drawn.add(out.name)
+            elif not existed and out.is_file():
+                out.unlink()   # a picture half drawn
+            print(f"run-charts: {out.name} " + ("written" if result.returncode == 0 else f"failed: {result.stderr.strip()[:300]}"))
+    return drawn
 
 
 # --- usage: the samples scripts/usage-sampler wrote, drawn under the timeline -------------------
@@ -2910,12 +2946,12 @@ def efficiency_line(eff: dict | None, label: str = "Efficiency") -> str:
 
 
 def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_span: tuple[str, str] | None = None,
-             round_of: dict[str, int] | None = None, later: dict[str, int] | None = None) -> tuple[dict, list[str], list[str]]:
+             merges: dict | None = None) -> tuple[dict, list[str], list[str]]:
     """The run map's data, with every time in minutes from the start of the run's first day, and
     the files it draws (marks, pictures) by index: once as the standalone page loads them, once as
-    absolute paths for html_render. round_of and later give every task's round and the round a late merge
-    landed in when the facts are one round's view (round_view), whose clipped times can't tell either, so a
-    "built on" names an earlier round's task the view doesn't hold and a late merge keeps its chip."""
+    absolute paths for html_render. merges is round_merges of the whole run when the facts are one round's view
+    (round_view), whose clipped times can't tell where its tasks merged: a "built on" then names an earlier round's
+    task the view doesn't hold, a late merge keeps its chip, and the round's commit counts what merged into it."""
     run = facts.get("run") or {}
     turn_times = [v for item in [run, *facts["tasks"]] for turn in item.get("turns") or [] for v in turn]
     values = times_of(facts) + turn_times
@@ -3051,8 +3087,8 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
                        "base": rd.get("base", ""), "head": rd.get("head", ""), "headNote": rd.get("head_note", ""),
                        "last": rd.get("last", n == len(facts["rounds"]))})
 
-    round_of = round_of or task_rounds(facts)
-    later = merged_later(facts) if later is None else later
+    merges = merges or round_merges(facts)
+    round_of, later = merges["round_of"], merges["later"]
     tasks = []
     for t in facts["tasks"]:
         launched, ended = minute(t.get("launched")), minute(t.get("ended"))
@@ -3090,7 +3126,7 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
             if picks:
                 tasks[-1]["built"] = picks[:3]
     for rd in rounds:   # the commit each round ended on, and what merged in it
-        merged = sum(1 for t in tasks if t.get("round") == rd["n"] and t["status"] == "merged")
+        merged = merges["merged"].get(rd["n"], 0)
         if not rd["headNote"]:
             rd["headNote"] = f"{'where the run ended' if rd['last'] else 'end of round ' + str(rd['n'])} · {merged} merged"
         del rd["last"]
@@ -3420,6 +3456,7 @@ def main(argv: list[str]) -> int:
                 t["built_on"] = found[t["id"]]
     folder = Path(args.output)
     folder.mkdir(parents=True, exist_ok=True)
+    before = owned_files(folder)
     eff = efficiency_data(facts, base, folder, costs)
     tail = ""
     if focus:   # one round alone: its own map, charts and lines, then one line for the whole run
@@ -3434,9 +3471,9 @@ def main(argv: list[str]) -> int:
         reff = efficiency_data(facts, base, None, rcosts, tasks=ids | {f"final-fix-{n}"}, only_round=n)
         # the cards' costs: the round's own figures, else each task's from the whole run's file (a task is one
         # round's), never the whole run's orchestrator or totals on the round's map
-        late = merged_later(facts)   # from the run's own times, which the view clips to the round
+        merges = round_merges(facts)   # from the run's own times, which the view clips to the round
         data, _, paths = map_data(view, base, costs=rcosts or costs, efficiency=reff,
-                                  usage_span=(view["run"]["start"], view["run"]["end"]), round_of=task_rounds(facts), later=late)
+                                  usage_span=(view["run"]["start"], view["run"]["end"]), merges=merges)
         if not rcosts:
             data.pop("cost", None)
             data["orch"].pop("cost", None)
@@ -3455,7 +3492,7 @@ def main(argv: list[str]) -> int:
             "cost": {"total": rcosts["totals"].get("total"), "incomplete": partial(rcosts["totals"])} if rcosts else None,
             "line": tail,
         }
-        drawn, scope, elsewhere = view, f"round {n}", {i for i, m in late.items() if i in ids and m != n}
+        drawn, scope, elsewhere = view, f"round {n}", {i for i, m in merges["later"].items() if i in ids and m != n}
     else:
         data, _, paths = map_data(facts, base, costs=costs, efficiency=eff)
         line = summary(facts)
@@ -3475,7 +3512,6 @@ def main(argv: list[str]) -> int:
     )
     print(f"run-charts: wrote {folder / 'graph.mmd'}, {folder / 'timeline.mmd'} and {folder / 'summary.txt'}")
     charts = usage_mermaid(usage, drawn) if usage else {}
-    retire_charts(folder, {Path(name).stem for name in charts})
     for name, text in charts.items():
         (folder / name).write_text(text)
     if charts:
@@ -3491,8 +3527,10 @@ def main(argv: list[str]) -> int:
         print(eff_line)
     if tail:
         print(tail)
+    written = {"graph.mmd", "timeline.mmd", "summary.txt", "run-map.html", "run-map.svg", "run-map-t3.html", *charts}
     if args.render:
-        render(folder, ["graph", "timeline", *(Path(name).stem for name in charts)], args.puppeteer_config)
+        written |= render(folder, ["graph", "timeline", *(Path(name).stem for name in charts)], args.puppeteer_config)
+    settle_files(folder, before, written)
     return 0
 
 
