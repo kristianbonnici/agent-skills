@@ -403,7 +403,12 @@ write_json(clean / "report" / "costs.json", {
 write_text(clean / "report" / "summary.txt",
            "Run time: 24m (01:00–01:24).\n"
            "Efficiency: reviews 20% of cost | gates 0 Deep, 3 Standard, 0 Light | avg 1.0 rounds/gate | 0 zero-blocker extra rounds | longest wait 0m\n")
-write_text(clean / "times.log", "report T3 2026-12-07T01:20:00+02:00\n")
+write_text(clean / "times.log", "\n".join([
+    "merged T1 2026-12-07T01:18:00+02:00 aaa1111111 into main",
+    "merged T2 2026-12-07T01:19:00+02:00 bbb2222222 into main",
+    "merged T3 2026-12-07T01:20:00+02:00 ccc3333333 into main",
+    "report T3 2026-12-07T01:20:00+02:00",
+]) + "\n")
 
 before_snap = {str(p.relative_to(clean)): (p.stat().st_mtime_ns, p.read_bytes()) for p in sorted(clean.rglob("*")) if p.is_file()}
 res = run_audit(clean)
@@ -1959,5 +1964,144 @@ try:
     assert any(a["details"].get("reason") == "leftover_merged_scratch" and a["details"]["task"] == "D1" for a in nw_anoms), nw_anoms
 finally:
     os.chmod(locked_dir, 0o700)
+
+
+# 30. L-9C23: audit-run reuses sibling review-records cap_diagnostics directly (8.23.0+ >3 R1
+# follow-up fixes flagged, 8.23.0 at 3 distinct IDs clean, 8.22.0 control with 4 R1 fixes clean,
+# and standalone copy without sibling review-records degrades gracefully with one coverage gap).
+r1_cap_run = work / "r1-cap-823-run"
+write_json(r1_cap_run / "facts.json", {
+    "run": {"start": "2026-12-08 01:00", "end": "2026-12-08 01:40"},
+    "tasks": [
+        {"id": "T823Over", "name": "8.23.0 with 4 R1 follow-ups", "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:30"},
+        {"id": "T823Limit", "name": "8.23.0 with 3 distinct R1 follow-ups", "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:30"},
+        {"id": "T822Ctrl", "name": "8.22.0 control with 4 R1 follow-ups", "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:30"},
+    ],
+})
+two_rev = [
+    {"name": SOL, "provider_instance": "codex", "minutes": 6.0, "round_minutes": {"1": 3.0, "2": 3.0}, "rounds": [1, 2], "reports": ["r1.md", "r2.md"]},
+    {"name": NEON, "provider_instance": "antigravity", "minutes": 3.0, "rounds": [1], "reports": ["r1-n.md"]},
+]
+four_r1_findings = [
+    blk(1, 1, "Real blocker"),
+    fu(2, 1, "Follow-up A"),
+    fu(3, 1, "Follow-up B"),
+    fu(4, 1, "Follow-up C"),
+    fu(5, 1, "Follow-up D"),
+]
+three_distinct_findings = [
+    blk(1, 1, "Real blocker"),
+    fu(2, 1, "Follow-up A"),
+    {"id": 2, "round": 1, "reviewer": NEON, "reviewer_tag": "follow-up", "tag": "follow-up", "checked": "read", "commit": "ddd0000", "title": "Follow-up A (second reviewer)"},
+    fu(3, 1, "Follow-up B"),
+    fu(4, 1, "Follow-up C"),
+]
+rec_823_over = base_review(round_minutes={"1": 3.5, "2": 3.0}, reviewers=two_rev, findings=four_r1_findings)
+rec_823_over["gate"] = "8.23.0"
+write_json(r1_cap_run / "T823Over" / "review" / "review.json", rec_823_over)
+
+rec_823_limit = base_review(round_minutes={"1": 3.5, "2": 3.0}, reviewers=two_rev, findings=three_distinct_findings)
+rec_823_limit["gate"] = "8.23.0"
+write_json(r1_cap_run / "T823Limit" / "review" / "review.json", rec_823_limit)
+
+rec_822_ctrl = base_review(round_minutes={"1": 3.5, "2": 3.0}, reviewers=two_rev, findings=four_r1_findings)
+rec_822_ctrl["gate"] = "8.22.0"
+write_json(r1_cap_run / "T822Ctrl" / "review" / "review.json", rec_822_ctrl)
+
+res_cap823 = run_audit(r1_cap_run, "--json")
+assert res_cap823.returncode == 0, res_cap823.stderr
+cap823_data = json.loads(res_cap823.stdout)
+cap823_hits = [a for a in cap823_data["anomalies"] if a["details"].get("reason") == "non_blocker_cap_exceeded"]
+assert len(cap823_hits) == 1, cap823_hits
+assert cap823_hits[0]["details"]["task"] == "T823Over", cap823_hits[0]
+assert cap823_hits[0]["details"]["round1_over_limit"] == [2, 3, 4, 5], cap823_hits[0]["details"]
+assert cap823_hits[0]["details"]["round1_follow_up_limit"] == 3, cap823_hits[0]["details"]
+assert "4 round-1 follow-ups fixed, over the limit of 3" in cap823_hits[0]["message"], cap823_hits[0]["message"]
+
+# Standalone copy of audit-run without sibling review-records degrades gracefully with one coverage gap.
+standalone_dir = work / "standalone-audit" / "scripts"
+standalone_dir.mkdir(parents=True, exist_ok=True)
+standalone_script = standalone_dir / "audit-run"
+standalone_script.write_bytes(Path(script).read_bytes())
+standalone_script.chmod(0o755)
+res_sa = subprocess.run([sys.executable, "-I", str(standalone_script), str(r1_cap_run), "--json"], capture_output=True, text=True)
+assert res_sa.returncode == 0, res_sa.stderr
+sa_data = json.loads(res_sa.stdout)
+assert sa_data["summary"]["gates"] == 3, sa_data["summary"]
+sa_cap_gaps = [g for g in sa_data["coverage_gaps"] if "review-records unavailable" in g]
+assert len(sa_cap_gaps) == 1, sa_data["coverage_gaps"]
+
+
+# 31. L-XLF5 backstop: merged tasks missing a 'merged <task ID>' line in times.log are flagged
+# (handling local lines, 'on <computer>' lines, computers/<comp>/times.log, late merges where
+# watch.json stayed running, non-merged tasks ignored, --round scoping, and absent times.log).
+tlog_run = work / "times-log-merges-run"
+write_json(tlog_run / "facts.json", {
+    "run": {"start": "2026-12-08 01:00", "end": "2026-12-08 04:00"},
+    "rounds": [
+        {"n": 1, "title": "R1", "start": "2026-12-08 01:00", "end": "2026-12-08 02:00"},
+        {"n": 2, "title": "R2", "start": "2026-12-08 03:00", "end": "2026-12-08 04:00"},
+    ],
+    "tasks": [
+        {"id": "T1", "name": "Local merged present", "round": 1, "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:55"},
+        {"id": "T2", "name": "Remote merged in root log", "round": 1, "computer": "studio-mac", "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:55"},
+        {"id": "T3", "name": "Remote merged in computers log", "round": 1, "computer": "den-mac", "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:55"},
+        {"id": "T4", "name": "Merged missing from times.log", "round": 1, "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:55"},
+        {"id": "T5", "name": "Late merge (watch stayed running)", "round": 2, "status": "merged", "launched": "2026-12-08 03:02", "ended": "2026-12-08 03:55"},
+        {"id": "T6", "name": "Non-merged ready", "round": 2, "status": "ready", "launched": "2026-12-08 03:02", "ended": "2026-12-08 03:55"},
+        {"id": "T7", "name": "Non-merged parked", "round": 2, "status": "parked", "launched": "2026-12-08 03:02", "ended": "2026-12-08 03:55"},
+        {"id": "T8", "name": "Facts-only default merged", "round": 2, "launched": "2026-12-08 03:02", "ended": "2026-12-08 03:55"},
+    ],
+})
+write_json(tlog_run / "watch.json", {
+    "started": "2026-12-08T01:00:00+02:00",
+    "tasks": {
+        "T1": {"status": "merged"},
+        "T2": {"status": "merged"},
+        "T3": {"status": "merged"},
+        "T4": {"status": "merged"},
+        "T5": {"status": "running"},
+        "T6": {"status": "ready"},
+        "T7": {"status": "parked"},
+    },
+})
+for i in range(1, 9):
+    write_json(tlog_run / f"T{i}" / "review" / "review.json", base_review())
+
+write_text(tlog_run / "times.log", "\n".join([
+    "merged T1 2026-12-08T01:50:00+02:00 aaa1111111 into main",
+    "merged T2 on studio-mac 2026-12-08T01:52:00+02:00 bbb2222222 into main",
+    "commit T4 2026-12-08T01:40:00+02:00 ccc3333333 implement feature",
+    "report T4 2026-12-08T01:55:00+02:00 status=merged",
+    "merged T40 2026-12-08T01:55:00+02:00 ddd4444444 into main",
+    "merged T4 not-a-timestamp eee5555555 into main",
+]) + "\n")
+write_text(tlog_run / "computers" / "den-mac" / "times.log",
+           "merged T3 2026-12-08T01:53:00+02:00 fff6666666 into main\n")
+
+res_tl = run_audit(tlog_run, "--json")
+assert res_tl.returncode == 0, res_tl.stderr
+tl_hits = {
+    a["details"]["task"]: a
+    for a in json.loads(res_tl.stdout)["anomalies"]
+    if a["details"].get("reason") == "missing_times_log_merge"
+}
+assert set(tl_hits) == {"T4", "T5", "T8"}, tl_hits
+assert tl_hits["T4"]["round"] == 1 and tl_hits["T4"]["category"] == "report-sanity", tl_hits["T4"]
+assert tl_hits["T5"]["round"] == 2 and tl_hits["T8"]["round"] == 2, tl_hits
+
+# --round scoping isolates R1 (T4) vs R2 (T5, T8).
+tl_r1 = [a["details"]["task"] for a in json.loads(run_audit(tlog_run, "--round", "1", "--json").stdout)["anomalies"]
+         if a["details"].get("reason") == "missing_times_log_merge"]
+assert tl_r1 == ["T4"], tl_r1
+tl_r2 = sorted(a["details"]["task"] for a in json.loads(run_audit(tlog_run, "--round", "2", "--json").stdout)["anomalies"]
+               if a["details"].get("reason") == "missing_times_log_merge")
+assert tl_r2 == ["T5", "T8"], tl_r2
+
+# Absent root times.log must NOT emit missing_times_log_merge (only the coverage gap).
+(tlog_run / "times.log").unlink()
+tl_nolog = json.loads(run_audit(tlog_run, "--json").stdout)
+assert not any(a["details"].get("reason") == "missing_times_log_merge" for a in tl_nolog["anomalies"]), tl_nolog["anomalies"]
+assert any("times.log missing" in g for g in tl_nolog["coverage_gaps"]), tl_nolog["coverage_gaps"]
 EOF
 echo "skill-evolution: ok"

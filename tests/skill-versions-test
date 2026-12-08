@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Every skill has a version in its SKILL.md front matter (metadata.version, MAJOR.MINOR.PATCH), and
 # its changelog in docs/skills/<skill>/CHANGELOG.md starts with an entry for that version
-# (docs/VERSIONING.md). Also emits a soft size-budget warning (still exiting 0) when a SKILL.md
-# exceeds 20,480 bytes (20 KB) or 3,000 words, with its byte delta against HEAD or HEAD~1.
+# (docs/VERSIONING.md). Also enforces a committed SKILL.md size ratchet: skills not listed in
+# tests/skill-size-baselines.tsv must stay at or below 20,480 bytes (20 KB) and 3,000 words, while
+# grandfathered over-budget skills listed there must stay at or below their committed byte and word
+# baselines (never relying on git history, so it works identically in shallow clones and CI).
 #
 # Usage: skill-versions-test [--root DIR]
 # With --root DIR, checks only DIR. With no arguments, runs fixture unit tests first and then
@@ -41,7 +43,7 @@ done
 python3 -I - "$mode" "$script_path" "${target_root:-$repo_root}" <<'EOF'
 import os
 import re
-import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -49,114 +51,118 @@ from pathlib import Path
 
 MAX_BYTES = 20_480
 MAX_WORDS = 3_000
-GIT_ENV_STRIP = (
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-)
+BASELINE_REL = Path("tests") / "skill-size-baselines.tsv"
+SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
 
 
-def clean_git_env():
-    return {k: v for k, v in os.environ.items() if k not in GIT_ENV_STRIP}
-
-
-def run_git(root, *args):
+def load_size_baselines(root):
+    """Load committed per-skill over-budget ratchet baselines from tests/skill-size-baselines.tsv."""
+    tests_dir = root / "tests"
+    path = root / BASELINE_REL
+    rel = BASELINE_REL.as_posix()
+    if tests_dir.is_symlink():
+        return {}, [f"{rel}: parent directory tests/ must not be a symlink"]
     try:
-        return subprocess.run(
-            ["git", "-C", str(root), *args],
-            capture_output=True,
-            env=clean_git_env(),
-        )
-    except OSError:
-        return None
-
-
-def inspect_git_repo(root):
-    top = run_git(root, "rev-parse", "--show-toplevel")
-    if top is None:
-        return "no_git", False
-    if top.returncode != 0:
-        return "not_git", False
+        st = path.lstat()
+    except FileNotFoundError:
+        return {}, []
+    except OSError as err:
+        return {}, [f"{rel}: cannot stat ({err.strerror or err})"]
+    if not stat.S_ISREG(st.st_mode):
+        return {}, [f"{rel}: must be a regular file (not a symlink, directory, or special file)"]
     try:
-        top_path = Path(top.stdout.decode("utf-8", errors="surrogateescape").strip()).resolve()
-        root_path = root.resolve()
-    except OSError:
-        return "not_git", False
-    if top_path != root_path:
-        return "not_git", False
-    head = run_git(root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-    if head is None or head.returncode != 0:
-        return "no_head", False
-    parent = run_git(root, "rev-parse", "--verify", "--quiet", "HEAD~1^{commit}")
-    has_parent = parent is not None and parent.returncode == 0
-    return "ok", has_parent
+        raw = path.read_bytes()
+    except OSError as err:
+        return {}, [f"{rel}: cannot read ({err.strerror or err})"]
+    try:
+        text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError:
+        return {}, [f"{rel}: not valid UTF-8"]
+
+    baselines = {}
+    problems = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != 3:
+            problems.append(
+                f"{rel}:{lineno}: expected 3 tab-separated columns (skill, max_bytes, max_words)"
+            )
+            continue
+        skill, bytes_str, words_str = parts
+        if not SKILL_NAME_RE.fullmatch(skill):
+            problems.append(f"{rel}:{lineno}: invalid skill name {skill!r}")
+            continue
+        if skill in baselines:
+            problems.append(f"{rel}:{lineno}: duplicate baseline for {skill!r}")
+            continue
+        if not (POS_INT_RE.fullmatch(bytes_str) and POS_INT_RE.fullmatch(words_str)):
+            problems.append(
+                f"{rel}:{lineno}: max_bytes ({bytes_str!r}) and max_words ({words_str!r}) "
+                "must be positive integers"
+            )
+            continue
+        max_bytes, max_words = int(bytes_str), int(words_str)
+        if max_bytes <= MAX_BYTES and max_words <= MAX_WORDS:
+            problems.append(
+                f"{rel}:{lineno}: {skill} baseline ({max_bytes:,} B, {max_words:,} words) is within "
+                f"standard budget ({MAX_BYTES:,} B, {MAX_WORDS:,} words); remove this row"
+            )
+            continue
+        baselines[skill] = (max_bytes, max_words)
+    return baselines, problems
 
 
-def git_blob_at(root, rev, rel_posix):
-    ls = run_git(root, "ls-tree", "-z", rev, "--", rel_posix)
-    if ls is None or ls.returncode != 0:
-        return "unavailable", None
-    if not ls.stdout:
-        return "absent", b""
-    entry = ls.stdout.split(b"\0", 1)[0]
-    header = entry.split(b"\t", 1)[0].decode("ascii", errors="replace").split()
-    if len(header) != 3 or header[1] != "blob" or header[0] not in ("100644", "100755"):
-        return "unavailable", None
-    blob = run_git(root, "cat-file", "blob", header[2])
-    if blob is None or blob.returncode != 0:
-        return "unavailable", None
-    return "blob", blob.stdout
-
-
-def format_delta(delta):
-    return f"{delta:+,} B"
-
-
-def byte_delta_note(root, repo_state, has_parent, rel_posix, raw_bytes):
-    if repo_state == "no_git":
-        return "n/a (git unavailable)"
-    if repo_state == "not_git":
-        return "n/a (not a git repo)"
-    if repo_state == "no_head":
-        return "n/a (no HEAD)"
-    head_state, head_data = git_blob_at(root, "HEAD", rel_posix)
-    if head_state == "unavailable":
-        return "n/a"
-    if head_state == "absent":
-        return f"{format_delta(len(raw_bytes))} vs HEAD"
-    if raw_bytes != head_data:
-        return f"{format_delta(len(raw_bytes) - len(head_data))} vs HEAD"
-    if not has_parent:
-        return "n/a (no HEAD~1)"
-    parent_state, parent_data = git_blob_at(root, "HEAD~1", rel_posix)
-    if parent_state == "unavailable":
-        return "n/a"
-    if parent_state == "absent":
-        return f"{format_delta(len(raw_bytes))} vs HEAD~1"
-    return f"{format_delta(len(raw_bytes) - len(parent_data))} vs HEAD~1"
-
-
-def size_warning(root, repo_state, has_parent, path, name, raw_bytes, text):
-    size_bytes = len(raw_bytes)
-    word_count = len(text.split())
-    exceeded = []
-    if size_bytes > MAX_BYTES:
-        exceeded.append("20 KB")
-    if word_count > MAX_WORDS:
-        exceeded.append("3,000 words")
-    if not exceeded:
-        return None
-    rel_posix = path.relative_to(root).as_posix()
-    delta = byte_delta_note(root, repo_state, has_parent, rel_posix, raw_bytes)
+def check_skill_size(name, size_bytes, word_count, baselines):
+    """Enforce standard 20 KB / 3,000-word budget or grandfathered per-skill baseline ratchet.
+    Returns (problem_or_none, note_or_none)."""
     kb = size_bytes / 1024.0
-    limits = " and ".join(exceeded)
-    return (
-        f"WARN {name}: SKILL.md is {size_bytes:,} B ({kb:.1f} KB), "
-        f"{word_count:,} words (exceeds {limits}; delta: {delta})"
-    )
+    if name not in baselines:
+        exceeded = []
+        if size_bytes > MAX_BYTES:
+            exceeded.append(f"+{size_bytes - MAX_BYTES:,} B over {MAX_BYTES:,} B")
+        if word_count > MAX_WORDS:
+            exceeded.append(f"+{word_count - MAX_WORDS:,} words over {MAX_WORDS:,} words")
+        if exceeded:
+            return (
+                f"{name}: SKILL.md is {size_bytes:,} B ({kb:.1f} KB), {word_count:,} words "
+                f"(exceeds budget: {'; '.join(exceeded)})",
+                None,
+            )
+        return None, None
+
+    base_bytes, base_words = baselines[name]
+    exceeded = []
+    if size_bytes > base_bytes:
+        exceeded.append(f"+{size_bytes - base_bytes:,} B over baseline {base_bytes:,} B")
+    if word_count > base_words:
+        exceeded.append(f"+{word_count - base_words:,} words over baseline {base_words:,} words")
+    if exceeded:
+        return (
+            f"{name}: SKILL.md is {size_bytes:,} B ({kb:.1f} KB), {word_count:,} words "
+            f"(exceeds committed baseline: {'; '.join(exceeded)})",
+            None,
+        )
+    if size_bytes <= MAX_BYTES and word_count <= MAX_WORDS:
+        return (
+            None,
+            f"NOTE {name}: SKILL.md is now within standard budget ({size_bytes:,} B ({kb:.1f} KB), "
+            f"{word_count:,} words); remove {name} from {BASELINE_REL.as_posix()}",
+        )
+    if size_bytes < base_bytes or word_count < base_words:
+        deltas = []
+        if size_bytes < base_bytes:
+            deltas.append(f"{size_bytes - base_bytes:+,} B")
+        if word_count < base_words:
+            deltas.append(f"{word_count - base_words:+,} words")
+        return (
+            None,
+            f"NOTE {name}: SKILL.md shrunk ({', '.join(deltas)}) to {size_bytes:,} B ({kb:.1f} KB), "
+            f"{word_count:,} words; ratchet {BASELINE_REL.as_posix()} down to {size_bytes} B, {word_count} words",
+        )
+    return None, None
 
 
 def check_repo(root):
@@ -164,11 +170,20 @@ def check_repo(root):
         print(f"{root}: not a directory", file=sys.stderr)
         return 1
     problems = []
-    warnings = []
+    notes = []
+    baselines, baseline_problems = load_size_baselines(root)
+    problems.extend(baseline_problems)
+
     skills = sorted(root.glob("skills/*/SKILL.md"))
     if not skills:
         problems.append("no skills found")
-    repo_state, has_parent = inspect_git_repo(root) if skills else ("not_git", False)
+    skill_names = {p.parent.name for p in skills}
+    for b_skill in sorted(baselines):
+        if b_skill not in skill_names:
+            problems.append(
+                f"{BASELINE_REL.as_posix()}: unknown skill {b_skill!r} (no skills/{b_skill}/SKILL.md)"
+            )
+
     for path in skills:
         name = path.parent.name
         raw_bytes = path.read_bytes()
@@ -177,9 +192,11 @@ def check_repo(root):
         except UnicodeDecodeError:
             problems.append(f"{name}: SKILL.md is not valid UTF-8")
             continue
-        warn = size_warning(root, repo_state, has_parent, path, name, raw_bytes, text)
-        if warn:
-            warnings.append(warn)
+        size_problem, size_note = check_skill_size(name, len(raw_bytes), len(text.split()), baselines)
+        if size_problem:
+            problems.append(size_problem)
+        if size_note:
+            notes.append(size_note)
         head = re.match(r"---\n(.*?)\n---\n", text, re.S)
         if not head:
             problems.append(f"{name}: no front matter")
@@ -218,8 +235,8 @@ def check_repo(root):
                 f"{name}: the changelog's newest entry is "
                 f"{newest.group(1) if newest else 'missing'}, the skill says {version}"
             )
-    for warn in warnings:
-        print(warn)
+    for note in notes:
+        print(note)
     if problems:
         print("\n".join(problems), file=sys.stderr)
         return 1
@@ -245,76 +262,49 @@ def write_skill(root, name, version, body, changelog_version=None, newline="\n")
         ver = version if changelog_version is None else changelog_version
         log_content = (
             f"# {name} changelog{newline}{newline}"
-            f"## {ver} (2026-12-05){newline}{newline}"
+            f"## {ver} (2026-12-08){newline}{newline}"
             f"- Change.{newline}"
         )
         (log_dir / "CHANGELOG.md").write_bytes(log_content.encode("utf-8"))
     return skill_path
 
 
-def run_self_tests(script_path):
-    fixture_git_env = dict(
-        clean_git_env(),
-        GIT_CONFIG_GLOBAL="/dev/null",
-        GIT_CONFIG_NOSYSTEM="1",
-    )
+def write_baselines(root, text, newline="\n"):
+    p = root / BASELINE_REL
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(text.replace("\n", newline).encode("utf-8"))
+    return p
 
-    def invoke(*args, extra_env=None):
-        env = dict(fixture_git_env)
-        if extra_env:
-            env.update(extra_env)
+
+def run_self_tests(script_path):
+    def invoke(*args):
         return subprocess.run(
             [script_path, *args],
             capture_output=True,
             text=True,
-            env=env,
         )
-
-    def git(repo, *args):
-        done = subprocess.run(
-            ["git", "-C", str(repo), *args],
-            capture_output=True,
-            text=True,
-            env=fixture_git_env,
-        )
-        assert done.returncode == 0, (args, done.stdout, done.stderr)
-        return done.stdout
-
-    def init_git(repo):
-        git(repo, "init", "-q", "-b", "main")
-        git(repo, "config", "user.email", "test@example.com")
-        git(repo, "config", "user.name", "Test")
-        git(repo, "config", "commit.gpgsign", "false")
-        git(repo, "config", "core.autocrlf", "false")
-
-    has_git = shutil.which("git") is not None
-    nongit_delta = "n/a (not a git repo)" if has_git else "n/a (git unavailable)"
 
     with tempfile.TemporaryDirectory(prefix="skill-versions-test.") as tmp:
         work = Path(tmp)
 
-        # 1. Under both thresholds (including exact 20,480 B and exact 3,000-word boundaries): no WARN.
+        # 1. Under both thresholds (including exact 20,480 B and exact 3,000-word boundaries): pass cleanly.
         under = work / "under"
         write_skill(under, "tiny", "1.0.0", "Short skill body.\n")
-        # Exact 20,480 bytes, few words.
         header_len = len("---\nname: exact-bytes\nmetadata:\n  version: 1.0.0\n---\n".encode("utf-8"))
-        exact_bytes_body = "x" * (MAX_BYTES - header_len - 1) + "\n"
-        p_bytes = write_skill(under, "exact-bytes", "1.0.0", exact_bytes_body)
+        p_bytes = write_skill(under, "exact-bytes", "1.0.0", "x" * (MAX_BYTES - header_len - 1) + "\n")
         assert len(p_bytes.read_bytes()) == MAX_BYTES
-        # Exact 3,000 words, well under 20,480 bytes.
         header_words = len("---\nname: exact-words\nmetadata:\n  version: 1.0.0\n---\n".split())
-        exact_words_body = " ".join(["a"] * (MAX_WORDS - header_words)) + "\n"
-        p_words = write_skill(under, "exact-words", "1.0.0", exact_words_body)
+        p_words = write_skill(under, "exact-words", "1.0.0", " ".join(["a"] * (MAX_WORDS - header_words)) + "\n")
         assert len(p_words.read_text(encoding="utf-8").split()) == MAX_WORDS
         assert len(p_words.read_bytes()) < MAX_BYTES
 
         res = invoke("--root", str(under))
         assert res.returncode == 0, (res.stdout, res.stderr)
-        assert "WARN" not in res.stdout and "WARN" not in res.stderr, (res.stdout, res.stderr)
+        assert "NOTE" not in res.stdout and "WARN" not in res.stdout, (res.stdout, res.stderr)
         assert "skill versions: ok (3 skills)" in res.stdout, res.stdout
 
-        # 2. Over byte budget only, over word budget only, over both, and multi-byte UTF-8 (non-git).
-        over = work / "over-nongit"
+        # 2. New over-budget skills (not in baseline): +1 B, +1 word, both over, and multi-byte UTF-8 all FAIL (exit 1).
+        over = work / "over-new"
         h_b = len("---\nname: bytes-only\nmetadata:\n  version: 1.0.0\n---\n".encode("utf-8"))
         write_skill(over, "bytes-only", "1.0.0", "x" * (MAX_BYTES - h_b) + "\n")  # 20,481 B
         h_w = len("---\nname: words-only\nmetadata:\n  version: 1.0.0\n---\n".split())
@@ -324,170 +314,150 @@ def run_self_tests(script_path):
         write_skill(over, "utf8-over", "1.0.0", ("—" * 7_000) + "\n")
 
         res = invoke("--root", str(over))
-        assert res.returncode == 0, (res.stdout, res.stderr)
-        assert "skill versions: ok (4 skills)" in res.stdout, res.stdout
-        lines = {l.split(":")[0]: l for l in res.stdout.splitlines() if l.startswith("WARN ")}
-        assert "WARN bytes-only" in lines and "20,481 B (20.0 KB)" in lines["WARN bytes-only"], lines
-        assert f"exceeds 20 KB; delta: {nongit_delta}" in lines["WARN bytes-only"], lines
-        assert "WARN words-only" in lines and "3,001 words" in lines["WARN words-only"], lines
-        assert f"exceeds 3,000 words; delta: {nongit_delta}" in lines["WARN words-only"], lines
-        assert "WARN both-over" in lines and f"exceeds 20 KB and 3,000 words; delta: {nongit_delta}" in lines["WARN both-over"], lines
-        assert "WARN utf8-over" in lines and f"exceeds 20 KB; delta: {nongit_delta}" in lines["WARN utf8-over"], lines
+        assert res.returncode == 1, (res.stdout, res.stderr)
+        err_lines = {l.split(":")[0]: l for l in res.stderr.splitlines() if ":" in l}
+        assert "bytes-only" in err_lines and "+1 B over 20,480 B" in err_lines["bytes-only"], err_lines
+        assert "words-only" in err_lines and "+1 words over 3,000 words" in err_lines["words-only"], err_lines
+        assert "both-over" in err_lines and "over 20,480 B" in err_lines["both-over"] and "over 3,000 words" in err_lines["both-over"], err_lines
+        assert "utf8-over" in err_lines and "over 20,480 B" in err_lines["utf8-over"], err_lines
 
-        # 2b. CRLF (\r\n) and lone-CR (\r) line endings: front matter parses after newline
-        # normalization while byte size warnings still count exact raw on-disk bytes.
-        line_endings = work / "line-endings"
-        write_skill(line_endings, "crlf-ok", "1.0.0", "Short CRLF body.\r\n", newline="\r\n")
-        write_skill(line_endings, "cr-ok", "1.0.0", "Short CR body.\r", newline="\r")
-        # Oversized only because raw CRLF bytes exceed 20,480 B (normalized LF stays <= 20,480 B).
+        # 3. CRLF (\r\n) and lone-CR (\r) line endings: front matter parses after newline normalization,
+        # while raw on-disk byte counts are enforced against the budget.
+        le_ok = work / "line-endings-ok"
+        write_skill(le_ok, "crlf-ok", "1.0.0", "Short CRLF body.\r\n", newline="\r\n")
+        write_skill(le_ok, "cr-ok", "1.0.0", "Short CR body.\r", newline="\r")
+        res = invoke("--root", str(le_ok))
+        assert res.returncode == 0 and "skill versions: ok (2 skills)" in res.stdout, (res.stdout, res.stderr)
+
+        le_over = work / "line-endings-over"
         p_crlf_over = write_skill(
-            line_endings, "crlf-over", "1.0.0", ("a" * 39 + "\r\n") * 500, newline="\r\n"
+            le_over, "crlf-over", "1.0.0", ("a" * 39 + "\r\n") * 500, newline="\r\n"
         )
-        crlf_raw = p_crlf_over.read_bytes()
-        assert len(crlf_raw) > MAX_BYTES
-        assert len(crlf_raw.replace(b"\r\n", b"\n")) <= MAX_BYTES
-        # Lone-CR oversized skill.
+        assert len(p_crlf_over.read_bytes()) > MAX_BYTES
+        assert len(p_crlf_over.read_bytes().replace(b"\r\n", b"\n")) <= MAX_BYTES
         p_cr_over = write_skill(
-            line_endings, "cr-over", "1.0.0", ("b" * 40 + "\r") * 520, newline="\r"
+            le_over, "cr-over", "1.0.0", ("b" * 40 + "\r") * 520, newline="\r"
         )
-        cr_raw = p_cr_over.read_bytes()
-        assert len(cr_raw) > MAX_BYTES
+        assert len(p_cr_over.read_bytes()) > MAX_BYTES
+        res = invoke("--root", str(le_over))
+        assert res.returncode == 1, (res.stdout, res.stderr)
+        assert "crlf-over: SKILL.md" in res.stderr and "cr-over: SKILL.md" in res.stderr, res.stderr
 
-        res = invoke("--root", str(line_endings))
+        # 4. Grandfathered skill at exact baseline -> PASS (exit 0, no NOTE, works with comments/blank lines/CRLF).
+        gf = work / "grandfathered-exact"
+        p_gf = write_skill(gf, "big-skill", "2.0.0", " ".join(["word"] * 4_000) + "\n")
+        gf_bytes = len(p_gf.read_bytes())
+        gf_words = len(p_gf.read_text(encoding="utf-8").split())
+        assert gf_bytes < MAX_BYTES or gf_bytes > MAX_BYTES  # sanity
+        assert gf_words > MAX_WORDS
+        write_baselines(gf, f"# Comment line\n\nbig-skill\t{gf_bytes}\t{gf_words}\n", newline="\r\n")
+        res = invoke("--root", str(gf))
         assert res.returncode == 0, (res.stdout, res.stderr)
-        assert "skill versions: ok (4 skills)" in res.stdout, res.stdout
-        le_lines = {l.split(":")[0]: l for l in res.stdout.splitlines() if l.startswith("WARN ")}
-        assert set(le_lines) == {"WARN crlf-over", "WARN cr-over"}, le_lines
+        assert "NOTE" not in res.stdout and "skill versions: ok (1 skills)" in res.stdout, res.stdout
+
+        # 5. Grandfathered skill shrunk below baseline (still over budget) -> PASS with ratchet NOTE.
+        gf_shrunk = work / "grandfathered-shrunk"
+        p_sh = write_skill(gf_shrunk, "big-skill", "2.0.0", " ".join(["word"] * 3_500) + "\n")
+        sh_bytes = len(p_sh.read_bytes())
+        sh_words = len(p_sh.read_text(encoding="utf-8").split())
+        write_baselines(gf_shrunk, f"big-skill\t{sh_bytes + 500}\t{sh_words + 100}\n")
+        res = invoke("--root", str(gf_shrunk))
+        assert res.returncode == 0, (res.stdout, res.stderr)
         assert (
-            f"{len(crlf_raw):,} B ({len(crlf_raw) / 1024.0:.1f} KB)" in le_lines["WARN crlf-over"]
-        ), le_lines
-        assert f"exceeds 20 KB; delta: {nongit_delta}" in le_lines["WARN crlf-over"], le_lines
-        assert f"{len(cr_raw):,} B ({len(cr_raw) / 1024.0:.1f} KB)" in le_lines["WARN cr-over"], le_lines
-        assert f"exceeds 20 KB; delta: {nongit_delta}" in le_lines["WARN cr-over"], le_lines
-
-        # 2c. git absent from PATH: --root reports n/a (git unavailable) and exits 0.
-        no_git_bin = work / "no-git-bin"
-        no_git_bin.mkdir()
-        for tool in ("bash", "dirname", "basename"):
-            tool_path = shutil.which(tool)
-            assert tool_path, f"{tool} not found on PATH"
-            (no_git_bin / tool).symlink_to(tool_path)
-        (no_git_bin / "python3").symlink_to(sys.executable)
-
-        res = invoke("--root", str(over), extra_env={"PATH": str(no_git_bin)})
+            f"NOTE big-skill: SKILL.md shrunk (-500 B, -100 words)" in res.stdout
+            and f"ratchet tests/skill-size-baselines.tsv down to {sh_bytes} B, {sh_words} words" in res.stdout
+        ), res.stdout
+        # Single-dimension shrink (bytes shrunk, words unchanged) mentions only bytes.
+        write_baselines(gf_shrunk, f"big-skill\t{sh_bytes + 40}\t{sh_words}\n")
+        res = invoke("--root", str(gf_shrunk))
         assert res.returncode == 0, (res.stdout, res.stderr)
-        assert "skill versions: ok (4 skills)" in res.stdout, res.stdout
-        assert "WARN bytes-only:" in res.stdout and "delta: n/a (git unavailable)" in res.stdout, res.stdout
+        assert "NOTE big-skill: SKILL.md shrunk (-40 B) to " in res.stdout, res.stdout
 
-        # 3. Git lifecycle: unborn HEAD, single-commit no HEAD~1, working-tree deltas vs HEAD,
-        # committed deltas vs HEAD~1, untouched +0 B vs HEAD~1, nested non-git subdir isolation,
-        # outer GIT_DIR isolation, and git-unavailable fallback on a git repo.
-        if has_git:
-            repo = work / "git-repo"
-            repo.mkdir()
-            init_git(repo)
-            p_big = write_skill(repo, "big-skill", "1.0.0", "x" * 21_000 + "\n")
+        # 5b. Grandfathered skill shrunk all the way into standard budget -> PASS with remove NOTE.
+        gf_under = work / "grandfathered-now-under"
+        write_skill(gf_under, "reformed", "2.0.0", "Compact body now.\n")
+        write_baselines(gf_under, "reformed\t25000\t4000\n")
+        res = invoke("--root", str(gf_under))
+        assert res.returncode == 0, (res.stdout, res.stderr)
+        assert "NOTE reformed: SKILL.md is now within standard budget" in res.stdout, res.stdout
+        assert "remove reformed from tests/skill-size-baselines.tsv" in res.stdout, res.stdout
 
-            # 3a. Unborn HEAD (0 commits).
-            res = invoke("--root", str(repo))
-            assert res.returncode == 0, (res.stdout, res.stderr)
-            assert "WARN big-skill:" in res.stdout and "delta: n/a (no HEAD)" in res.stdout, res.stdout
+        # 6. Grandfathered skill exceeding baseline by +1 byte OR +1 word -> FAIL (exit 1).
+        gf_plus_b = work / "grandfathered-plus-1b"
+        p_pb = write_skill(gf_plus_b, "big-skill", "2.0.0", " ".join(["word"] * 3_500) + "x\n")
+        pb_bytes = len(p_pb.read_bytes())
+        pb_words = len(p_pb.read_text(encoding="utf-8").split())
+        write_baselines(gf_plus_b, f"big-skill\t{pb_bytes - 1}\t{pb_words}\n")
+        res = invoke("--root", str(gf_plus_b))
+        assert res.returncode == 1, (res.stdout, res.stderr)
+        assert "+1 B over baseline" in res.stderr and "over baseline" in res.stderr, res.stderr
 
-            # 3b. Single commit (no HEAD~1), clean working tree.
-            git(repo, "add", ".")
-            git(repo, "commit", "-q", "-m", "initial")
-            res = invoke("--root", str(repo))
-            assert res.returncode == 0, (res.stdout, res.stderr)
-            assert "WARN big-skill:" in res.stdout and "delta: n/a (no HEAD~1)" in res.stdout, res.stdout
+        gf_plus_w = work / "grandfathered-plus-1w"
+        p_pw = write_skill(gf_plus_w, "big-skill", "2.0.0", " ".join(["word"] * 3_501) + "\n")
+        pw_bytes = len(p_pw.read_bytes())
+        pw_words = len(p_pw.read_text(encoding="utf-8").split())
+        write_baselines(gf_plus_w, f"big-skill\t{pw_bytes + 50}\t{pw_words - 1}\n")
+        res = invoke("--root", str(gf_plus_w))
+        assert res.returncode == 1, (res.stdout, res.stderr)
+        assert "+1 words over baseline" in res.stderr, res.stderr
 
-            # 3c. Working-tree growth vs HEAD (+500 B).
-            p_big.write_bytes(p_big.read_bytes() + b"y" * 500)
-            res = invoke("--root", str(repo))
-            assert res.returncode == 0, (res.stdout, res.stderr)
-            assert "delta: +500 B vs HEAD)" in res.stdout, res.stdout
+        # 7. Invalid / malformed baselines -> FAIL (exit 1) with clear diagnostics.
+        bad_cases = [
+            ("wrong-cols", "big-skill 25000 4000\n", "expected 3 tab-separated columns"),
+            ("too-many-cols", "big-skill\t25000\t4000\textra\n", "expected 3 tab-separated columns"),
+            ("bad-int", "big-skill\t25000.5\t4000\n", "must be positive integers"),
+            ("zero-int", "big-skill\t0\t4000\n", "must be positive integers"),
+            ("neg-int", "big-skill\t-1\t4000\n", "must be positive integers"),
+            ("bad-name", "Big_Skill\t25000\t4000\n", "invalid skill name"),
+            ("dup-skill", "big-skill\t25000\t4000\nbig-skill\t26000\t4100\n", "duplicate baseline"),
+            ("unknown-skill", "ghost-skill\t25000\t4000\n", "unknown skill 'ghost-skill'"),
+            ("not-over-budget", "big-skill\t20480\t3000\n", "within standard budget"),
+        ]
+        for label, content, expect_err in bad_cases:
+            case_dir = work / f"bad-baseline-{label}"
+            write_skill(case_dir, "big-skill", "1.0.0", "Short.\n")
+            write_baselines(case_dir, content)
+            res = invoke("--root", str(case_dir))
+            assert res.returncode == 1, (label, res.stdout, res.stderr)
+            assert expect_err in res.stderr, (label, expect_err, res.stderr)
 
-            # 3d. Working-tree shrink vs HEAD (-200 B).
-            base_bytes = p_big.read_bytes()[:-500]
-            p_big.write_bytes(base_bytes[:-200])
-            res = invoke("--root", str(repo))
-            assert res.returncode == 0, (res.stdout, res.stderr)
-            assert "delta: -200 B vs HEAD)" in res.stdout, res.stdout
+        # 7b. Symlinked, directory, and invalid UTF-8 baseline file -> FAIL (exit 1).
+        sym_dir = work / "bad-baseline-symlink"
+        write_skill(sym_dir, "tiny", "1.0.0", "Short.\n")
+        outside_tsv = work / "outside-baselines.tsv"
+        outside_tsv.write_text("tiny\t25000\t4000\n", encoding="utf-8")
+        (sym_dir / "tests").mkdir(parents=True, exist_ok=True)
+        os.symlink(outside_tsv, sym_dir / BASELINE_REL)
+        res = invoke("--root", str(sym_dir))
+        assert res.returncode == 1 and "must be a regular file" in res.stderr, (res.stdout, res.stderr)
 
-            # 3e. Working-tree same-size content edit vs HEAD (+0 B vs HEAD).
-            edited_same_len = base_bytes[:-2] + b"z\n"
-            assert len(edited_same_len) == len(base_bytes) and edited_same_len != base_bytes
-            p_big.write_bytes(edited_same_len)
-            res = invoke("--root", str(repo))
-            assert res.returncode == 0, (res.stdout, res.stderr)
-            assert "delta: +0 B vs HEAD)" in res.stdout, res.stdout
+        dir_base = work / "bad-baseline-dir"
+        write_skill(dir_base, "tiny", "1.0.0", "Short.\n")
+        (dir_base / BASELINE_REL).mkdir(parents=True, exist_ok=True)
+        res = invoke("--root", str(dir_base))
+        assert res.returncode == 1 and "must be a regular file" in res.stderr, (res.stdout, res.stderr)
 
-            # 3e2. Converting LF to CRLF in the working tree keeps front matter valid and reports
-            # the exact raw byte delta vs HEAD.
-            crlf_big = base_bytes.replace(b"\n", b"\r\n")
-            crlf_delta = len(crlf_big) - len(base_bytes)
-            assert crlf_delta > 0
-            p_big.write_bytes(crlf_big)
-            res = invoke("--root", str(repo))
-            assert res.returncode == 0, (res.stdout, res.stderr)
-            assert f"delta: +{crlf_delta:,} B vs HEAD)" in res.stdout, res.stdout
-            p_big.write_bytes(base_bytes)
+        utf8_dir = work / "bad-baseline-utf8"
+        write_skill(utf8_dir, "tiny", "1.0.0", "Short.\n")
+        (utf8_dir / "tests").mkdir(parents=True, exist_ok=True)
+        (utf8_dir / BASELINE_REL).write_bytes(b"\xff\xfe\n")
+        res = invoke("--root", str(utf8_dir))
+        assert res.returncode == 1 and "not valid UTF-8" in res.stderr, (res.stdout, res.stderr)
 
-            # 3f. Untracked new large skill vs HEAD (+size B vs HEAD).
-            p_new = write_skill(repo, "new-big", "1.0.0", "n" * 21_000 + "\n")
-            new_size = len(p_new.read_bytes())
-            res = invoke("--root", str(repo))
-            assert res.returncode == 0, (res.stdout, res.stderr)
-            assert "WARN new-big:" in res.stdout and f"delta: +{new_size:,} B vs HEAD)" in res.stdout, res.stdout
-
-            # 3g. Committed growth vs HEAD~1 (+320 B) and newly committed skill (+new_size B vs HEAD~1).
-            p_big.write_bytes(base_bytes + b"g" * 320)
-            git(repo, "add", ".")
-            git(repo, "commit", "-q", "-m", "grow big-skill and add new-big")
-            res = invoke("--root", str(repo))
-            assert res.returncode == 0, (res.stdout, res.stderr)
-            assert "WARN big-skill:" in res.stdout and "delta: +320 B vs HEAD~1)" in res.stdout, res.stdout
-            assert "WARN new-big:" in res.stdout and f"delta: +{new_size:,} B vs HEAD~1)" in res.stdout, res.stdout
-
-            # 3h. Committed shrink vs HEAD~1 (-120 B) and untouched skill (+0 B vs HEAD~1).
-            p_big.write_bytes(p_big.read_bytes()[:-120])
-            git(repo, "add", ".")
-            git(repo, "commit", "-q", "-m", "trim big-skill")
-            res = invoke("--root", str(repo))
-            assert res.returncode == 0, (res.stdout, res.stderr)
-            assert "WARN big-skill:" in res.stdout and "delta: -120 B vs HEAD~1)" in res.stdout, res.stdout
-            assert "WARN new-big:" in res.stdout and "delta: +0 B vs HEAD~1)" in res.stdout, res.stdout
-
-            # 3i. Non-git subdir inside a git repo must not inherit the enclosing repo's HEAD.
-            nested = repo / "nested-fixture"
-            write_skill(nested, "nested-big", "1.0.0", "k" * 21_000 + "\n")
-            res = invoke("--root", str(nested))
-            assert res.returncode == 0, (res.stdout, res.stderr)
-            assert "WARN nested-big:" in res.stdout and "delta: n/a (not a git repo)" in res.stdout, res.stdout
-
-            # 3j. Outer GIT_DIR in the environment must not bleed into --root checks.
-            res = invoke("--root", str(over), extra_env={"GIT_DIR": str(repo / ".git")})
-            assert res.returncode == 0, (res.stdout, res.stderr)
-            assert "delta: n/a (not a git repo)" in res.stdout, res.stdout
-
-            # 3k. git absent from PATH on an actual git repo reports n/a (git unavailable) and exits 0.
-            res = invoke("--root", str(repo), extra_env={"PATH": str(no_git_bin)})
-            assert res.returncode == 0, (res.stdout, res.stderr)
-            assert "WARN big-skill:" in res.stdout and "delta: n/a (git unavailable)" in res.stdout, res.stdout
-
-        # 4. Existing version/changelog failures still exit 1 (even on oversized skills).
+        # 8. Existing version/changelog failures still exit 1 (even on grandfathered skills).
         bad = work / "bad-version"
-        write_skill(bad, "mismatch", "1.2.0", "m" * 21_000 + "\n", changelog_version="1.1.0")
+        p_bad = write_skill(bad, "mismatch", "1.2.0", "m" * 21_000 + "\n", changelog_version="1.1.0")
+        write_baselines(bad, f"mismatch\t{len(p_bad.read_bytes())}\t100\n")
         res = invoke("--root", str(bad))
         assert res.returncode == 1, (res.stdout, res.stderr)
         assert "changelog's newest entry is 1.1.0, the skill says 1.2.0" in res.stderr, res.stderr
-        assert "WARN mismatch:" in res.stdout, res.stdout
 
         missing_log = work / "missing-log"
         write_skill(missing_log, "nolog", "1.0.0", "body\n", changelog_version=False)
         res = invoke("--root", str(missing_log))
         assert res.returncode == 1 and "no docs/skills/nolog/CHANGELOG.md" in res.stderr, (res.stdout, res.stderr)
 
-        # 5. CLI usage errors exit 2.
+        # 9. CLI usage errors exit 2.
         assert invoke("--unknown").returncode == 2
         assert invoke("--root").returncode == 2
 

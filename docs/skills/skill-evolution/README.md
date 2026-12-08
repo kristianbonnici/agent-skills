@@ -16,7 +16,7 @@ flowchart TD
   help -->|no| seen["Record as seen<br/>(a repeat later is evidence)"]
   help -->|yes| past{Already in the lessons?}
   past -->|"declined, nothing new"| seen
-  past -->|"new, a repeat, or an applied<br/>change that recurred"| prop["Write the change small:<br/>the rule as it would read, where, bump"]
+  past -->|"new, a repeat, or an applied<br/>change that recurred"| prop["Pick mechanism first (script, delete<br/>prose, prose last); write it small"]
   prop --> top["Propose every change worth making:<br/>the top three in full, the rest one line each"]
   top --> owner{The owner}
   owner -->|"apply L-K7QM"| apply["Change, version, changelog,<br/>checks, review gate, tag;<br/>no push"]
@@ -34,9 +34,10 @@ flowchart TD
 - **The post-run audit script** (`skills/skill-evolution/scripts/audit-run`) is strictly read-only:
   it inspects a finished run directory's structured artifacts (`facts.json`, `watch.json`,
   `report/costs.json`, `report/summary.txt`, `times.log`, `usage/providers.jsonl`, gate-artifact
-  `review*/` folders locally and under `computers/`, and merged tasks' leftover `scratch/` folders)
-  before human or agent judgment so concrete efficiency and report-sanity regressions never go
-  unnoticed.
+  `review*/` folders locally and under `computers/`, and merged tasks' leftover `scratch/` folders),
+  reuses `review-gate`'s `review-records` for version-aware non-blocker cap diagnostics, and flags
+  merged tasks missing a `merged` line in `times.log`, before human or agent judgment so concrete
+  efficiency and report-sanity regressions never go unnoticed.
 - **An applied change** lands here like any other: the skill's version raised, its changelog entry
   with the evidence in aggregate, and longer evidence in `docs/skills/<skill>/evidence.md`.
 

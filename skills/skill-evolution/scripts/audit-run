@@ -26,9 +26,10 @@ Anomaly categories:
                         latency or spent >= 2.0m in a launched skipped attempt for 0 unique blockers
   - gate-churn          stopped or >=3-round gate (with round-by-round blocker titles inline,
                         >=3-round same-finding blocker recurrence highlights and the round-1
-                        follow-ups fixed mid-gate), non-blocker cap
-                        breach (gate >= 8.16.0, matching review-records), historical extra
-                        zero-blocker round, or post-gate rework folder (review-fixup*, review-split*)
+                        follow-ups fixed mid-gate), non-blocker cap breach (reusing sibling
+                        review-gate/scripts/review-records cap_diagnostics, including 8.23.0+
+                        >3 round-1 follow-up fixes), historical extra zero-blocker round, or
+                        post-gate rework folder (review-fixup*, review-split*)
   - cost-or-task-outlier  review share >= 35% of complete run/round cost, review > task cost on >= 2
                         tasks, single task > 40% of complete run/round cost (>= 3 tasks, relaunch
                         attempts merged), or single-task wall-clock outlier (> 40% of round/run
@@ -36,9 +37,9 @@ Anomaly categories:
   - finish-phase-tail   finish phase (last task end -> round/run end, net of pauses/sleeps) > 5.0m
   - report-sanity       summary.txt longest wait exceeds max single-round span or > 60m without
                         matching a known within-round pause/sleep, late/missing usage sampling or
-                        stray root usage files, leftover >100 MB scratch/ on merged tasks, or
-                        missing/malformed/incomplete review.json / costs.json / watch.json /
-                        symlink / traversal coverage gaps
+                        stray root usage files, leftover >100 MB scratch/ on merged tasks, merged
+                        tasks missing a 'merged' line in times.log, or missing/malformed/incomplete
+                        review.json / costs.json / watch.json / symlink / traversal coverage gaps
 
 Exit codes:
   0: audit completed (whether 0 or more anomalies were flagged)
@@ -53,6 +54,7 @@ import json
 import math
 import os
 import re
+import runpy
 import stat
 import statistics
 import sys
@@ -62,7 +64,9 @@ from pathlib import Path
 MAX_BYTES = 10 * 1024 * 1024
 MAX_MINUTES = 10000
 MAX_REMOTE_DEPTH = 6
-CAP_SINCE = (8, 16, 0)
+_REVIEW_RECORDS_PATH = Path(__file__).resolve().parent.parent.parent / "review-gate" / "scripts" / "review-records"
+_UNSET = object()
+_REVIEW_RECORDS_CACHE: object = _UNSET
 
 REVIEW_FOLDER = re.compile(r"^review(-[A-Za-z0-9][A-Za-z0-9._-]*)?$")
 REWORK_FOLDER = re.compile(r"^review-(?:fixup|split)", re.I)
@@ -84,7 +88,9 @@ HYDROGEN_RE = re.compile(r"\bhydrogen\b", re.I)
 SLEPT_LINE = re.compile(
     r"^slept\s+(?P<start>\S+)(?:\s+on\s+(?P<computer>\S+))?\s+(?P<end>\S+)(?:\s+\((?P<reason>[^)]*)\))?"
 )
-TIMED_EVENT_LINE = re.compile(r"^(?:commit|merged|report)\s+\S+(?:\s+on\s+(?P<computer>\S+))?\s+(?P<at>\S+)")
+TIMED_EVENT_LINE = re.compile(
+    r"^(?P<kind>commit|merged|report)\s+(?P<task>\S+)(?:\s+on\s+(?P<computer>\S+))?\s+(?P<at>\S+)"
+)
 LONGEST_WAIT_RE = re.compile(r"\blongest\s+wait\s+(?:(\d+)h\s*(\d+)m|(\d+)h|(\d+)m)\b", re.I)
 
 REVIEW_LEVELS = ("light", "standard", "deep")
@@ -565,9 +571,30 @@ def validate_review_record(record: object) -> str | None:
     return None
 
 
-def finding_look_labels(finding: dict, rev_rounds: list, rev_numbered: set[int],
-                        numbered_set: set[int]) -> tuple[str, ...]:
-    """Match review-gate/scripts/review-records finding_look_labels."""
+def load_review_records(path: Path | None = None) -> dict | None:
+    """Dynamically load sibling skills/review-gate/scripts/review-records so non-blocker cap
+    classification stays single-sourced; returns None if running from a standalone copy outside
+    the repository where sibling review-gate is absent."""
+    global _REVIEW_RECORDS_CACHE
+    if path is None and _REVIEW_RECORDS_CACHE is not _UNSET:
+        return _REVIEW_RECORDS_CACHE  # type: ignore[return-value]
+    target = path if path is not None else _REVIEW_RECORDS_PATH
+    loaded: dict | None = None
+    try:
+        if target.is_file():
+            ns = runpy.run_path(str(target), run_name="_se_review_records")
+            if all(callable(ns.get(k)) for k in ("finding_look_labels", "cap_diagnostics", "format_cap_breach")):
+                loaded = ns
+    except Exception:
+        loaded = None
+    if path is None:
+        _REVIEW_RECORDS_CACHE = loaded
+    return loaded
+
+
+def _local_finding_look_labels(finding: dict, rev_rounds: list, rev_numbered: set[int],
+                               numbered_set: set[int]) -> tuple[str, ...]:
+    """Fallback look-label classifier used only when sibling review-records is absent."""
     explicit = finding.get("look")
     if explicit in FINDING_LOOKS:
         return (explicit,)
@@ -600,6 +627,15 @@ def finding_look_labels(finding: dict, rev_rounds: list, rev_numbered: set[int],
     return tuple(dict.fromkeys(candidates))
 
 
+def finding_look_labels(finding: dict, rev_rounds: list, rev_numbered: set[int],
+                        numbered_set: set[int], rr: dict | None = None) -> tuple[str, ...]:
+    """Delegate look-label classification to sibling review-records when available."""
+    mod = rr if rr is not None else load_review_records()
+    if mod is not None:
+        return mod["finding_look_labels"](finding, rev_rounds, rev_numbered, numbered_set)
+    return _local_finding_look_labels(finding, rev_rounds, rev_numbered, numbered_set)
+
+
 def reviewer_round_minutes(rev: dict, r_match) -> tuple[float | None, bool]:
     """Return (minutes, is_exact_for_round) for reviewer `rev` in round `r_match`.
     Uses per-pass rev['round_minutes'][str(r_match)] when present, else rev['minutes']
@@ -619,6 +655,7 @@ def analyze_gate(
     anomalies: list[dict],
     coverage_gaps: list[tuple[int | None, str]],
     run_round: int | None = None,
+    review_records: dict | None = None,
 ) -> None:
     """Run reviewer-tail, zero-yield-slot, and gate-churn checks on one validated review.json."""
     rel_path = entry["json_rel"]
@@ -630,7 +667,6 @@ def analyze_gate(
     level = record["level"]
     result = record["result"]
     gate_tuple = gate_version(record)
-    cap_enforced = bool(gate_tuple) and gate_tuple >= CAP_SINCE
     reviewers = record["reviewers"]
     findings = record["findings"]
     skipped = record.get("skipped") or []
@@ -649,8 +685,7 @@ def analyze_gate(
     blocker_raisers_gate: dict[int, set[str]] = {}
     numbered_blockers: dict[int, dict[int, dict]] = {}  # round -> {id -> {title, reviewers}}
     look_blockers: dict[int, dict[int, dict]] = {}      # round -> {id -> {title, reviewers, looks}}
-    visual_look_blockers: dict[int, set[int]] = {}
-    fixed_fu_entries: dict[tuple[int, int], dict] = {}
+    r1_numbered_fixed_fus: set[int] = set()
 
     for f in findings:
         fid = f["id"]
@@ -658,7 +693,9 @@ def analyze_gate(
         rev_name = f["reviewer"]
         tag = f["tag"]
         title = one_line(f.get("title") or "(untitled)")
-        looks = finding_look_labels(f, rev_rounds.get(rev_name, []), rev_numbered.get(rev_name, set()), numbered_set)
+        looks = finding_look_labels(
+            f, rev_rounds.get(rev_name, []), rev_numbered.get(rev_name, set()), numbered_set, rr=review_records
+        )
         is_look = bool(looks)
 
         if tag == "blocker":
@@ -674,16 +711,8 @@ def analyze_gate(
                 )
                 if rev_name not in slot["reviewers"]:
                     slot["reviewers"].append(rev_name)
-                if looks == ("visual look",):
-                    visual_look_blockers.setdefault(r, set()).add(fid)
-        elif tag == "follow-up" and f.get("commit") is not None:
-            slot = fixed_fu_entries.setdefault((r, fid), {"numbered": False, "looks": []})
-            if is_look:
-                for lbl in looks:
-                    if lbl not in slot["looks"]:
-                        slot["looks"].append(lbl)
-            else:
-                slot["numbered"] = True
+        elif tag == "follow-up" and f.get("commit") is not None and r == 1 and not is_look:
+            r1_numbered_fixed_fus.add(fid)
 
     unique_blockers_by_canon: dict[str, int] = {}
     for fid, raisers in blocker_raisers_gate.items():
@@ -1066,7 +1095,7 @@ def analyze_gate(
             else ""
         )
         # round-1 follow-ups fixed alongside round-1 blockers (looks are cap breaches, counted in 2b)
-        r1_fixed = sum(1 for (fr, _), info in fixed_fu_entries.items() if fr == 1 and info["numbered"])
+        r1_fixed = len(r1_numbered_fixed_fus)
         r1_str = f" (R1 follow-ups fixed: {r1_fixed})" if r1_fixed else ""
         sev = "high" if (result == "stopped" or any(rb["max_consecutive"] >= 3 for rb in recurring_blockers)) else "warning"
         anomalies.append({
@@ -1096,88 +1125,53 @@ def analyze_gate(
             },
         })
 
-    # --- 2b. gate-churn: version-aware non_blocker_cap_exceeded ---------------------------------
-    extra_rounds: list[tuple[int, int]] = []
-    for prev, curr in zip(numbered_rounds, numbered_rounds[1:]):
-        prev_has_blocker = bool(numbered_blockers.get(prev))
-        intervening_visual = any(
-            bool(visual_look_blockers.get(lr))
-            for lr in visual_look_blockers
-            if prev < lr < curr
-        )
-        if not prev_has_blocker and not intervening_visual:
-            extra_rounds.append((curr, prev))
-
-    round1_has_blocker = 1 in numbered_set and bool(numbered_blockers.get(1))
-    breached_fus: dict[int, list[str]] = {}
-    for (r, fid), info in sorted(fixed_fu_entries.items()):
-        where = None
-        if info["looks"] and not info["numbered"]:
-            where = "/".join(info["looks"])
-        elif r == 1:
-            if info["looks"]:
-                where = "/".join(info["looks"])
-            elif not round1_has_blocker:
-                where = "round 1 with 0 round-1 blockers"
-        else:
-            where = f"round {r}"
-        if where is not None:
-            places = breached_fus.setdefault(fid, [])
-            if where not in places:
-                places.append(where)
-
-    if cap_enforced and (extra_rounds or breached_fus):
-        parts = []
-        if extra_rounds:
-            parts.append(
-                f"{len(extra_rounds)} extra round(s) after 0 blockers ("
-                + ", ".join(f"round {c} after round {p}" for c, p in extra_rounds)
-                + ")"
-            )
-        if breached_fus:
-            parts.append(
-                f"{len(breached_fus)} follow-up(s) fixed outside cap ("
-                + ", ".join(f"#{fid} in {', '.join(places)}" for fid, places in sorted(breached_fus.items()))
-                + ")"
-            )
-        anomalies.append({
-            "category": "gate-churn",
-            "severity": "warning",
-            "round": run_round,
-            "subject": subject,
-            "source": rel_path,
-            "message": f"non_blocker_cap_exceeded: {'; '.join(parts)}",
-            "details": {
+    # --- 2b. gate-churn: version-aware non_blocker_cap_exceeded (single-sourced in review-records)
+    if review_records is not None:
+        diag = review_records["cap_diagnostics"](record)
+        extra_rounds = diag["extra_rounds"]
+        fixed_follow_ups = diag["fixed_follow_ups"]
+        round1_over = diag["round1_over"]
+        if diag["cap_enforced"] and diag["breached"]:
+            breach_msg = review_records["format_cap_breach"](diag)
+            det = {
                 "reason": "non_blocker_cap_exceeded",
                 "task": task,
                 "gate_folder": gate_folder,
                 "computer": computer,
                 "source": rel_path,
                 "extra_rounds": [{"round": c, "after_round": p} for c, p in extra_rounds],
-                "fixed_follow_ups": [
-                    {"id": fid, "where": ", ".join(places)}
-                    for fid, places in sorted(breached_fus.items())
-                ],
-            },
-        })
-    elif not cap_enforced and extra_rounds:
-        detail_str = ", ".join(f"round {c} after round {p}" for c, p in extra_rounds)
-        anomalies.append({
-            "category": "gate-churn",
-            "severity": "info",
-            "round": run_round,
-            "subject": subject,
-            "source": rel_path,
-            "message": f"pre-8.16 gate had {len(extra_rounds)} extra round(s) after 0 blockers ({detail_str})",
-            "details": {
-                "reason": "historical_extra_zero_blocker_round",
-                "task": task,
-                "gate_folder": gate_folder,
-                "computer": computer,
+                "fixed_follow_ups": fixed_follow_ups,
+            }
+            if round1_over:
+                det["round1_over_limit"] = list(round1_over)
+                det["round1_follow_up_limit"] = review_records.get("ROUND1_FOLLOW_UP_LIMIT", 3)
+            anomalies.append({
+                "category": "gate-churn",
+                "severity": "warning",
+                "round": run_round,
+                "subject": subject,
                 "source": rel_path,
-                "extra_rounds": [{"round": c, "after_round": p} for c, p in extra_rounds],
-            },
-        })
+                "message": f"non_blocker_cap_exceeded: {breach_msg}",
+                "details": det,
+            })
+        elif not diag["cap_enforced"] and extra_rounds:
+            detail_str = ", ".join(f"round {c} after round {p}" for c, p in extra_rounds)
+            anomalies.append({
+                "category": "gate-churn",
+                "severity": "info",
+                "round": run_round,
+                "subject": subject,
+                "source": rel_path,
+                "message": f"pre-8.16 gate had {len(extra_rounds)} extra round(s) after 0 blockers ({detail_str})",
+                "details": {
+                    "reason": "historical_extra_zero_blocker_round",
+                    "task": task,
+                    "gate_folder": gate_folder,
+                    "computer": computer,
+                    "source": rel_path,
+                    "extra_rounds": [{"round": c, "after_round": p} for c, p in extra_rounds],
+                },
+            })
 
 
 # --- time & interval helpers (facts.json & times.log) --------------------------------------------
@@ -1200,15 +1194,54 @@ def parse_iso_dt(value: str) -> datetime | None:
         return None
 
 
-def parse_times_log(root_fd: int) -> tuple[list[tuple[datetime, datetime, str]], list[datetime], bool, str | None]:
-    """Parse local sleeps and timezone marks from times.log (ignoring remote sleeps)."""
+def _extract_merged_tasks_from_text(raw: str) -> set[str]:
+    """Return task IDs that have a valid 'merged <task> [on <computer>] <ISO-timestamp>' line."""
+    merged: set[str] = set()
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_ev = TIMED_EVENT_LINE.match(line)
+        if m_ev and m_ev.group("kind") == "merged" and parse_iso_dt(m_ev.group("at")) is not None:
+            merged.add(m_ev.group("task"))
+    return merged
+
+
+def _collect_remote_times_log_merges(root_fd: int) -> set[str]:
+    """Read any collected computers/<computer>/times.log safely via root_fd (no symlink following)."""
+    merged: set[str] = set()
+    try:
+        comp_root_fd = os.open("computers", DIR_NOFOLLOW_FLAGS, dir_fd=root_fd)
+    except OSError:
+        return merged
+    try:
+        listing, err = _list_dir_entries(comp_root_fd)
+        if err is not None or listing is None:
+            return merged
+        for comp_name, is_link, is_dir in listing:
+            if comp_name.startswith(".") or is_link or not is_dir:
+                continue
+            raw, status = safe_read_rel_status(("computers", comp_name, "times.log"), root_fd)
+            if status == "ok" and raw is not None:
+                merged |= _extract_merged_tasks_from_text(raw)
+    finally:
+        os.close(comp_root_fd)
+    return merged
+
+
+def parse_times_log(
+    root_fd: int,
+) -> tuple[list[tuple[datetime, datetime, str]], list[datetime], set[str], bool, str | None]:
+    """Parse local sleeps, timezone marks, and merged task IDs from times.log (and any collected
+    computers/<computer>/times.log)."""
     raw, status = safe_read_rel_status(("times.log",), root_fd)
     if status == "missing":
-        return [], [], False, None
+        return [], [], set(), False, None
     if raw is None:
-        return [], [], False, "times.log unreadable or symlinked"
+        return [], [], set(), False, "times.log unreadable or symlinked"
     sleeps: list[tuple[datetime, datetime, str]] = []
     tz_marks: list[datetime] = []
+    merged_in_log: set[str] = set()
     for raw_line in raw.splitlines():
         line = raw_line.strip()
         if not line:
@@ -1232,9 +1265,13 @@ def parse_times_log(root_fd: int) -> tuple[list[tuple[datetime, datetime, str]],
         m_ev = TIMED_EVENT_LINE.match(line)
         if m_ev:
             ev_dt = parse_iso_dt(m_ev.group("at"))
-            if ev_dt is not None and not m_ev.group("computer") and ev_dt.tzinfo is not None:
-                tz_marks.append(ev_dt)
-    return sleeps, tz_marks, True, None
+            if ev_dt is not None:
+                if m_ev.group("kind") == "merged":
+                    merged_in_log.add(m_ev.group("task"))
+                if not m_ev.group("computer") and ev_dt.tzinfo is not None:
+                    tz_marks.append(ev_dt)
+    merged_in_log |= _collect_remote_times_log_merges(root_fd)
+    return sleeps, tz_marks, merged_in_log, True, None
 
 
 def wall_to_epoch_resolver(tz_marks: list[datetime]):
@@ -2593,6 +2630,72 @@ def measure_dir_bytes(
     return total_bytes, has_keep, truncated, had_unreadable
 
 
+def collect_merged_tasks(watch: dict | None, facts: dict | None) -> tuple[set[str], dict]:
+    """Return (merged_task_ids, watch_tasks_dict) using one shared merged-status classifier
+    (watch.json authoritative for terminal statuses; facts.json fills missing tasks and late
+    merges where watch.json stayed running/paused)."""
+    watch_tasks = watch.get("tasks") if isinstance(watch, dict) and isinstance(watch.get("tasks"), dict) else {}
+    merged_tasks: set[str] = set()
+    watch_status: dict[str, str | None] = {}
+    for raw_tid, info in watch_tasks.items():
+        if not non_empty_text(raw_tid) or not isinstance(info, dict):
+            continue
+        tid = raw_tid.strip()
+        st = info.get("status")
+        watch_status[tid] = st if isinstance(st, str) else None
+        if st == "merged":
+            merged_tasks.add(tid)
+
+    if isinstance(facts, dict) and isinstance(facts.get("tasks"), list):
+        for t in facts["tasks"]:
+            if not isinstance(t, dict) or not non_empty_text(t.get("id")):
+                continue
+            tid = t["id"].strip()
+            if tid not in watch_status:
+                if t.get("status", "merged") == "merged":
+                    merged_tasks.add(tid)
+            elif watch_status[tid] in (None, "running", "paused") and t.get("status") == "merged":
+                merged_tasks.add(tid)
+    return merged_tasks, watch_tasks
+
+
+def audit_times_log_merges(
+    has_times_log: bool,
+    merged_in_log: set[str],
+    watch: dict | None,
+    facts: dict | None,
+    to_epoch,
+    round_ctx: dict,
+    anomalies: list[dict],
+) -> None:
+    """Flag merged tasks that have no 'merged <task ID>' line in times.log (L-XLF5 backstop)."""
+    if not has_times_log:
+        return
+    merged_tasks, watch_tasks = collect_merged_tasks(watch, facts)
+    lookup_task_round = round_ctx["lookup_task_round"]
+    round_for_launch = round_ctx["round_for_launch"]
+
+    for tid in sorted(merged_tasks):
+        if tid in merged_in_log:
+            continue
+        task_round = lookup_task_round(tid)
+        if task_round is None and tid in watch_tasks and isinstance(watch_tasks[tid], dict):
+            task_round = round_for_launch(to_epoch(watch_tasks[tid].get("launched")))
+        anomalies.append({
+            "category": "report-sanity",
+            "severity": "warning",
+            "round": task_round,
+            "subject": f"task {tid} times.log",
+            "source": "times.log",
+            "message": f"merged task {tid} has no 'merged {tid}' line in times.log (late merge or watcher missed it)",
+            "details": {
+                "reason": "missing_times_log_merge",
+                "task": tid,
+                "source": "times.log",
+            },
+        })
+
+
 def audit_merged_scratch(
     root_fd: int,
     watch: dict | None,
@@ -2603,24 +2706,7 @@ def audit_merged_scratch(
     coverage_gaps: list[tuple[int | None, str]],
 ) -> None:
     """Flag leftover >100 MB <task>/scratch/ directories on merged tasks without KEEP."""
-    watch_tasks = watch.get("tasks") if isinstance(watch, dict) and isinstance(watch.get("tasks"), dict) else {}
-    merged_tasks: set[str] = set()
-    watch_known: set[str] = set()
-    for raw_tid, info in watch_tasks.items():
-        if not non_empty_text(raw_tid) or not isinstance(info, dict):
-            continue
-        tid = raw_tid.strip()
-        watch_known.add(tid)
-        if info.get("status") == "merged":
-            merged_tasks.add(tid)
-
-    if isinstance(facts, dict) and isinstance(facts.get("tasks"), list):
-        for t in facts["tasks"]:
-            if not isinstance(t, dict) or not non_empty_text(t.get("id")):
-                continue
-            tid = t["id"].strip()
-            if tid not in watch_known and t.get("status", "merged") == "merged":
-                merged_tasks.add(tid)
+    merged_tasks, watch_tasks = collect_merged_tasks(watch, facts)
 
     lookup_task_round = round_ctx["lookup_task_round"]
     round_for_launch = round_ctx["round_for_launch"]
@@ -2782,7 +2868,7 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
     else:
         facts = facts_data
 
-    raw_sleeps, times_tz_marks, has_times_log, log_err = parse_times_log(root_fd)
+    raw_sleeps, times_tz_marks, merged_in_log, has_times_log, log_err = parse_times_log(root_fd)
     usage_info = load_usage_providers(run_dir, root_fd, facts)
     tz_marks = times_tz_marks if times_tz_marks else usage_info["tz_marks"]
     to_epoch, resolve_epoch = build_facts_time_parser(tz_marks)
@@ -2855,6 +2941,7 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
             "details": {"reason": "discovery_coverage_gap", "source": rel, "detail": issue["reason"]},
         })
 
+    review_records = load_review_records()
     valid_gate_rounds: list[int | None] = []
     reviewed_tasks: set[str] = set()
     rework_by_task: dict[tuple[str | None, str, str], list[str]] = {}
@@ -2915,7 +3002,15 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
 
         valid_gate_rounds.append(entry_round)
         reviewed_tasks.add(entry["task"])
-        analyze_gate(entry, rec, anomalies, raw_coverage_gaps, run_round=entry_round)  # type: ignore[arg-type]
+        analyze_gate(
+            entry, rec, anomalies, raw_coverage_gaps, run_round=entry_round, review_records=review_records
+        )  # type: ignore[arg-type]
+
+    if valid_gate_rounds and review_records is None:
+        raw_coverage_gaps.append((
+            None,
+            "sibling review-gate/scripts/review-records unavailable; non-blocker cap checks skipped",
+        ))
 
     # Flag post-gate rework folders (review-fixup*, review-split*) per task.
     for (computer, task, rel_src), folders in sorted(
@@ -2956,6 +3051,11 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
     # 6. Audit leftover >100 MB scratch/ folders on merged tasks (respecting KEEP).
     audit_merged_scratch(
         root_fd, watch, facts, to_epoch, round_ctx, anomalies, raw_coverage_gaps,
+    )
+
+    # 7. Audit merged tasks missing a 'merged <task ID>' line in times.log.
+    audit_times_log_merges(
+        has_times_log, merged_in_log, watch, facts, to_epoch, round_ctx, anomalies,
     )
 
     # Flag merged tasks in facts.json that have no review.json anywhere (local or remote).
