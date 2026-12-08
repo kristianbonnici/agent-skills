@@ -1580,59 +1580,70 @@ def pick_round(facts: dict, which: str, start: float, end: float, watch_tasks: d
             return None   # launched after the round's span: none of its tokens can fall in it
         started = [r["n"] for r in numbered if moment is not None and moment >= r["start"] - 15 * 60]
         return max(started) if started else numbered[0]["n"]
-    members = {}
+    members, starts = {}, {}
     for t in facts.get("tasks") or []:
         if not isinstance(t.get("id"), str):
             continue
         given = t.get("round")
-        members[t["id"]] = given if isinstance(given, int) and not isinstance(given, bool) else launched_in(fact_time(t.get("launched"), anchor))
+        starts[t["id"]] = fact_time(t.get("launched"), anchor)
+        members[t["id"]] = given if isinstance(given, int) and not isinstance(given, bool) else launched_in(starts[t["id"]])
     earlier = re.compile(r"(.+?)-prev\d*")
     for task, info in (watch_tasks or {}).items():   # a task the facts don't list: by its launch, else its thread's creation
         task = str(task)
+        if isinstance(info, dict):
+            starts[task] = starts.get(task) or stamp(info.get("launched")) or created.get(info.get("thread"))
         if task not in members and isinstance(info, dict) and not earlier.fullmatch(task):
-            members[task] = launched_in(stamp(info.get("launched")) or created.get(info.get("thread")))
+            members[task] = launched_in(starts[task])
     for task, info in (watch_tasks or {}).items():   # an earlier thread of a relaunched or handed-off task: its task's round
         task, base = str(task), earlier.fullmatch(str(task))
         if task not in members and isinstance(info, dict) and base:
-            members[task] = members[base.group(1)] if base.group(1) in members else \
-                launched_in(stamp(info.get("launched")) or created.get(info.get("thread")))
+            members[task] = members[base.group(1)] if base.group(1) in members else launched_in(starts[task])
     return {"n": want, "rounds": len(numbered), "title": chosen["title"], "start": begins, "end": upto,
-            "tasks": sorted(t for t, n in members.items() if n == want), "others": {t for t, n in members.items() if n != want}}
+            "tasks": sorted(t for t, n in members.items() if n == want), "others": {t for t, n in members.items() if n != want},
+            "starts": starts}
 
 
 def round_only(data: dict, chosen: dict, own: str | None, created: dict, statuses: dict) -> None:
     """Keeps a round's lines. Of another round's task, a line that used tokens inside the round (a follow-up sent
-    to its thread, priced or not) or whose thread was started in the round; of a thread started before the round,
-    nothing that counted nothing there. Another computer's file is split by round only when it covers just this
-    round; otherwise its lines of this round's tasks (when it runs past the round) and of unfinished tasks of other
-    rounds are listed as not counted, since they can't be told apart, and a merged task of another round is left
-    out (merged work gets a new task, not more turns). Missing computers' tasks are narrowed the same way."""
-    lo, hi, others = chosen["start"] - 60, chosen["end"], chosen["others"]
+    to its thread, priced or not) or whose thread was started in the round; of any thread started before the round
+    (whatever its harness), except this round's own tasks', nothing that used no tokens there. Another computer's
+    file has no times per line: its line counts when its task's span there (from the task's launch, or the file's
+    start, to the file's end) lies inside the round, is left out when it can't reach the round (launched after it,
+    the file ended before it, or a merged task of an earlier round: merged work gets a new task), and is listed as
+    not counted otherwise, since it can't be split; a line its computer already couldn't count keeps its reason.
+    Missing computers' tasks are narrowed the same way."""
+    lo, hi, others, mine = chosen["start"] - 60, chosen["end"], chosen["others"], set(chosen["tasks"])
+    spans, starts = data.get("computer_spans") or {}, chosen.get("starts") or {}
     unsplit = lambda c: f"ran on {c}, whose costs aren't split by round"
     used = lambda l: any(num(v) for v in (l.get("tokens") or {}).values())
     born = lambda l: created.get(l["thread"])
-    done = lambda task: statuses.get(task) == "merged"
+
+    def reaches(task: str, ends: float | None = None) -> bool:
+        """Whether the task could have worked inside the round."""
+        began = starts.get(task)
+        if (began is not None and began > hi) or (ends is not None and ends < lo):
+            return False
+        return not (task in others and statuses.get(task) == "merged" and (began is None or began < lo))
     kept = []
     for l in data["lines"]:
-        theirs = l.get("computer") not in (None, own)
-        if theirs:
-            a, b = (data.get("computer_spans") or {}).get(l["computer"], (None, None))
-            if not (a is not None and b is not None and a >= lo - 60 and b <= hi + 300):
-                past = b is None or b > hi + 300
-                if l["owner"] in others and (done(l["owner"]) or (b is not None and b <= lo)):
-                    continue
-                if l["owner"] in others or past:
+        if l.get("computer") not in (None, own):
+            a, b = spans.get(l["computer"], (None, None))
+            if not reaches(l["owner"], b):
+                continue
+            if l.get("usd") is not None:
+                known = [x for x in (a, starts.get(l["owner"])) if x is not None]
+                if not (known and b is not None and max(known) >= lo and b <= hi + 300):
                     l = dict(l, tokens=None, usd=None, basis="not counted: " + unsplit(l["computer"]), missing=unsplit(l["computer"]))
                     l.pop("reported_usd", None)
-                kept.append(l)
-                continue
+            kept.append(l)
+            continue
         if l["owner"] in others and not (used(l) or (born(l) is not None and lo <= born(l) <= hi)):
             continue
-        if not used(l) and l.get("missing") == "no usage logged in the span" and born(l) is not None and born(l) < lo:
-            continue   # started before the round and didn't work in it
+        if not used(l) and born(l) is not None and born(l) < lo and l["owner"] not in mine:
+            continue   # started before the round and didn't work in it, whatever its line says
         kept.append(l)
     data["lines"] = kept
-    missing = {c: [t for t in ids if t not in others or not done(t)] for c, ids in (data.get("computers_missing") or {}).items()}
+    missing = {c: [t for t in ids if t in mine or reaches(t)] for c, ids in (data.get("computers_missing") or {}).items()}
     data["computers_missing"] = {c: ids for c, ids in missing.items() if ids}
 
 
