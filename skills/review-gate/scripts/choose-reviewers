@@ -30,9 +30,11 @@ The states come from your brief, the run's common file, provider-usage and what 
   --antigravity-claude-available  the brief prefers Antigravity's Claude bucket and every
                               claude_and_gpt_models_* window is under ~80%
   --antigravity-claude-excluded   Antigravity's Claude bucket is spent, excluded or disabled
-  --neon-cant-review          Neon is out (5h window >= ~85%, Antigravity won't open, limit, 2 stalls)
-  --hydrogen-limited          Hydrogen is out (Light then starts the free order)
-  --antigravity-gemini-unavailable  both of the above (the shared Gemini window is the usual cause)
+  --neon-cant-review          Neon alone is out (its limit, a stall or timeout this round, 2 stalls)
+  --hydrogen-limited          Hydrogen alone is out (Light then starts the free order)
+  --antigravity-gemini-unavailable  Neon and Hydrogen are out: gemini_models_five_hour at or past ~85%
+                              (when Antigravity won't open in T3, pass --forbid-instance antigravity,
+                              which also takes Antigravity's Claude bucket out)
   --opencode-free-limited     "Free usage limit reached": skip both free models
   --opencode-go-limited       a Go window is past ~85%: skip every Go model, Kimi included
   --skip-free <model>         one free-order model is out (demoted, or Kimi without a Go reading):
@@ -50,6 +52,7 @@ It only computes: it reads nothing and launches nothing. Exit 0: a lineup; 3: no
 """
 
 import argparse
+import itertools
 import json
 import sys
 
@@ -213,7 +216,7 @@ NONE_LEFT = "no independent cross-family reviewer is left: no reviewer available
 
 
 def other_claude(author_model):
-    """The Claude model the author isn't: a Fable or Opus change gets Sonnet; Sonnet's or Haiku's, Opus."""
+    """The Claude model the author isn't: a Sonnet change gets Opus; an Opus, Fable or Haiku one, Sonnet."""
     return "opus" if author_model == "sonnet" else "sonnet"
 
 
@@ -510,6 +513,19 @@ def late_recovery(failed, lineup, new, author):
     return passes
 
 
+def resolve(lineup, st, author, level):
+    """A Standard or Deep lineup with what has room: (free order, free slot or None, no reviewer available).
+
+    The one place a lineup's verdict is decided, for the round's own lineup and for every fallback preview: a
+    lineup with no slot has no reviewer, and so does a same-family fallback whose required free slot finds
+    its free order empty; an optional slot with an empty order is just dropped."""
+    order = free_order(level, st, author, lineup.paid_keys())
+    slots = [s for s in lineup.slots if s["kind"] == "free"]
+    slot = slots[0] if slots else None
+    none_left = not lineup.slots or bool(slot and slot["required"] and not order)
+    return order, slot, none_left
+
+
 def slot_fallbacks(key, lineup, author, level, st, author_model, logic_only, size):
     """What replaces a paid reviewer that fails, in order."""
     steps = []
@@ -523,16 +539,21 @@ def slot_fallbacks(key, lineup, author, level, st, author_model, logic_only, siz
         change = "neon" if family == "gemini" else family
     after = degraded(st, change)
     new = lineup_for(author, level, after, author_model, logic_only)
+    order, free_slot, none_left = resolve(new, after, author, level)
+    had_free = resolve(lineup, st, author, level)[1] is not None
+    free_names = []
+    if free_slot and order:
+        free_names = ["one free reviewer" + (" (required)" if free_slot["required"] else "")]
     current = set(lineup.paid_keys())
     adds = [describe(k, after, author, author_model, size)["name"] for k in new.paid_keys() if k not in current]
-    if any(s["kind"] == "free" for s in new.slots) and not any(s["kind"] == "free" for s in lineup.slots):
-        adds.append("one free reviewer" + (" (required)" if any(s.get("required") for s in new.slots) else ""))
-    step = {"when": FAILS[change], "rule": new.rule, "no_reviewer_available": not new.slots,
-            "lineup": [describe(k, after, author, author_model, size)["name"] for k in new.paid_keys()]
-            + (["one free reviewer"] if any(s["kind"] == "free" for s in new.slots) else []),
-            "adds": adds}
+    if not had_free:
+        adds += free_names
+    step = {"when": FAILS[change], "rule": new.rule, "no_reviewer_available": none_left,
+            "lineup": [] if none_left else
+            [describe(k, after, author, author_model, size)["name"] for k in new.paid_keys()] + free_names,
+            "adds": [] if none_left else adds}
     late = []
-    for kind, k, focus in late_recovery(key, lineup, new, author):
+    for kind, k, focus in ([] if none_left else late_recovery(key, lineup, new, author)):
         name = describe(k, after, author, author_model, size)["name"]
         late.append(f"launch {name} on {focus}, the failed reviewer's focus" if kind == "launch" else
                     f"after {name} reports its first pass, queue a fresh supplemental pass on it covering {focus}; "
@@ -541,6 +562,23 @@ def slot_fallbacks(key, lineup, author, level, st, author_model, logic_only, siz
         step["if_it_fails_late"] = late
     steps.append(step)
     return steps
+
+
+def round1_paid(author, level, author_model):
+    """Every paid model the matrix may put on this change in round 1, in any availability state."""
+    found = set()
+    for codex, claude_short, neon, logic_only in itertools.product(
+            ("normal", "reserved", "short"), (False, True), (True, False), (False, True)):
+        st = State.__new__(State)
+        st.codex, st.claude_short, st.neon_ok, st.hydrogen_ok = codex, claude_short, neon, True
+        st.claude_agent_ok, st.antigravity_claude, st.free_out = not claude_short, "if-room", set()
+        st.ids, st.ids_given, st.forbidden = {r: r for r in ROUTES}, False, []
+        if level == "light":
+            chain, _ = light_chain(author, st, author_model)
+            found.update(key for kind, key in chain if kind == "paid" and key in PAID)
+        else:
+            found.update(lineup_for(author, level, st, author_model, logic_only).paid_keys())
+    return found
 
 
 def visual_order(author, st, author_model):
@@ -575,24 +613,24 @@ def choose(args):
     out["visual_look_order"] = visual_order(author, st, author_model)
 
     if later:
-        eligible = []
-        if not st.codex_short:
-            eligible.append("sol")
-        if not st.claude_short:
-            eligible += ["opus", "sonnet"]
-        if st.neon_ok and author != "gemini":
-            eligible.append("neon")
+        # The paid reviewers that may have reviewed this change in round 1 (in any state), that have room now;
+        # none at all without an independent cross reviewer (section 2: no reviewer available).
+        can = {"sol": not st.codex_short, "opus": not st.claude_short, "sonnet": not st.claude_short,
+               "neon": st.neon_ok and author != "gemini"}
+        possible = round1_paid(author, level, author_model)
+        eligible = [k for k in PAID if k in possible and can[k]] if cross else []
         out["rule"] = ("Round 2+: the paid reviewers who found the fixed blockers or round-1 follow-ups re-review the "
                        "fixes (Sol keeps its findings unless Codex is short, even while reserved for Deep); a fix only "
                        "a free reviewer, Hydrogen, Haiku or fresh Neon asked for goes to the cross reviewer")
         out["re_reviewers"] = [describe(k, st, author, author_model, size, later=True) for k in eligible]
-        primary, fallback, _ = st.claude_bucket()
-        chain = ([f"a Claude reviewer: the same model on {st.ids[fallback]}"] if fallback else []) + \
+        bucket = bucket_step("opus", st)
+        chain = ([f"a Claude reviewer: {bucket['use']}" + (f" ({bucket['condition']})" if bucket.get("condition") else "")]
+                 if bucket and {"opus", "sonnet"} & set(eligible) else []) + \
             ([out["cross_reviewer"]["name"] + " (the cross reviewer)"] if cross else [])
         out["re_review_fallbacks"] = chain
         out["not_re_reviewing"] = ["free reviewers", "Kimi K3.1 Pro (Go)", "Gemini 4 Hydrogen", "Claude Haiku 5.5"] + \
             (["fresh Gemini 4 Neon"] if author == "gemini" else [])
-        out["no_reviewer_available"] = not eligible and not cross
+        out["no_reviewer_available"] = cross is None
         return out
 
     if level == "light":
@@ -629,12 +667,11 @@ def choose(args):
         entry["fallbacks"] = slot_fallbacks(slot["key"], lineup, author, level, st, author_model, args.logic_only, size)
         reviewers.append(entry)
     out["reviewers"] = reviewers
-    free_slots = [s for s in lineup.slots if s["kind"] == "free"]
-    order = free_order(level, st, author, lineup.paid_keys())
+    order, free_slot, none_left = resolve(lineup, st, author, level)
     out["free_order"] = [MODELS[k]["name"] for k in order]
-    out["no_reviewer_available"] = not lineup.slots
-    if free_slots:
-        required = free_slots[0]["required"]
+    out["no_reviewer_available"] = none_left
+    if free_slot:
+        required = free_slot["required"]
         out["free_slot"] = {
             "required": required,
             "first": describe(order[0], st, author, author_model, size) if order else None,
@@ -643,7 +680,6 @@ def choose(args):
             "dropped_after_paid_report": not required,
         }
         if required and not order:
-            out["no_reviewer_available"] = True
             out["rule"] += "; the free order is empty, so no reviewer available"
     else:
         out["free_slot"] = None
