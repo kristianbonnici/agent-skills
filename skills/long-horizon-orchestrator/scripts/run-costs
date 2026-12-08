@@ -87,6 +87,7 @@ if sys.version_info < (3, 9):    # the oldest Python its checks run on: macOS's 
     sys.exit(69)
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -99,7 +100,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-REVIEW = re.compile(r"review|critique|re-look", re.I)
+REVIEW = re.compile(
+    r"\b(?:(?:re-?)?review\w*|critique\w*|re-?look|"
+    r"(?:visual|rebase|fresh|open|split|fix-?up|fixup|final|post-?rebase|whole-?diff|supplemental)\s+look|"
+    r"tag[- ]?(?:question|reply|replies|check|dispute)|"
+    r"(?:deep|standard|light)\s+(?:r\d+|round\s*\d+|gate|pass)|"
+    r"(?:r\d+|round\s*\d+)[\s-]+(?:pass|look|logic|open|tests?|security|supplemental|re-?check|"
+    r"sol|opus|sonnet|neon|haiku|hydrogen|deepseek|glm|kimi)|"
+    r"(?:supplemental|fresh)\s+pass|fresh-?eye\s+audit)\b",
+    re.I,
+)
+GATE_THREAD_ID = re.compile(r"(?:^|[:/._-])review(?:-[A-Za-z0-9._-]+)?-rg-", re.I)
+REVIEW_FOLDER = re.compile(r"^review(-[A-Za-z0-9][A-Za-z0-9._-]*)?$")
+REVIEW_GATE_ARTIFACT = re.compile(
+    r"^(?:review\.json|threads\.txt|wake\.txt|(?:round|look|reply)-[A-Za-z0-9._-]+\.md)$"
+)
+GATE_FILE_MAX_BYTES = 10 * 1024 * 1024
 MAKERS = ("deepseek/", "zai/", "gemini/", "openai/", "anthropic/", "azure_ai/")
 FREE = re.compile(r"(^|/)opencode/.*-free$|-free$")
 # Antigravity schema, aliases and model IDs confirmed against Antigravity 1.5.14 on 2026-11-22;
@@ -165,7 +181,10 @@ def load_threads(db: Path) -> tuple[dict, dict, dict]:
         lineage = p.get("lineage") or {}
         threads[tid] = {"title": p.get("title") or "", "model": (p.get("modelSelection") or {}).get("model"),
                         "instance": p.get("providerInstanceId"), "parent": lineage.get("parentThreadId"),
-                        "created": stamp(p.get("createdAt"))}
+                        "created": stamp(p.get("createdAt")),
+                        "creation_source": p.get("creationSource"),
+                        "relationship": lineage.get("relationshipToParent"),
+                        "active_provider_thread": p.get("activeProviderThreadId")}
     for tid, payload in con.execute("select thread_id, payload_json from orchestration_v2_projection_provider_threads"):
         try:
             ref = json.loads(payload).get("nativeThreadRef") or {}
@@ -286,13 +305,42 @@ def log_order(path: Path) -> tuple:
     return (path.name[: m.start()] if m else path.name, -(int(m.group(1)) if m and m.group(1) else 0))
 
 
+def _extract_log_thread(text: str, record, wanted: set[str], codex_natives: dict) -> tuple[str | None, bool]:
+    """Identify the app thread a raw T3 provider log line belongs to, if readable.
+    Returns (app_thread_if_in_run, is_explicitly_foreign)."""
+    if isinstance(record, dict):
+        session = record.get("providerSessionId")
+        if isinstance(session, str) and session:
+            sm = re.search(r":thread:(.+):[^:]+$", session)
+            if sm:
+                app = unquote(sm.group(1))
+                return (app, False) if app in wanted else (None, True)
+        event = record.get("event")
+        payload = event.get("payload") if isinstance(event, dict) else None
+        params = payload.get("params") if isinstance(payload, dict) and isinstance(payload.get("params"), dict) else None
+        native = params.get("threadId") if isinstance(params, dict) else None
+        if isinstance(native, str) and native:
+            return (codex_natives[native], False) if native in codex_natives else (None, True)
+    sm = re.search(r'"providerSessionId"\s*:\s*"([^"]+)"', text)
+    if sm:
+        tm = re.search(r":thread:(.+):[^:]+$", sm.group(1))
+        if tm:
+            app = unquote(tm.group(1))
+            return (app, False) if app in wanted else (None, True)
+    cm = re.search(r'"threadId"\s*:\s*"([^"]+)"', text)
+    if cm:
+        native = cm.group(1)
+        return (codex_natives[native], False) if native in codex_natives else (None, True)
+    return None, False
+
+
 def scan_t3_logs(wanted: set[str], codex_natives: dict) -> dict:
     """From T3's provider logs, every relevant record, whatever its time (the span is applied later, and
     Codex needs the last cumulative count before the run): Claude results per app thread, Codex
     cumulative counts per native thread, each app thread's earliest logged line in the files it appears
-    in, and how many records were malformed."""
+    in, and structured malformed-record events (with timestamp and thread when available)."""
     folder = userdata() / "logs" / "provider"
-    claude, codex, file_first, malformed = [], defaultdict(list), {}, 0
+    claude, codex, file_first, malformed_events = [], defaultdict(list), {}, []
     seen: set = set()
     for path in sorted(folder.glob("events.*.log*"), key=log_order):
         try:
@@ -313,23 +361,27 @@ def scan_t3_logs(wanted: set[str], codex_natives: dict) -> dict:
                 m = re.match(r"\[([^\]]+)\]", text)
                 at = stamp(m.group(1)) if m else None
                 brace = text.find("{")
+                record = None
                 try:
                     record = json.loads(text[brace:]) if at is not None and brace >= 0 else None
                     payload = record["event"]["payload"]
                     if not isinstance(payload, dict):
                         raise TypeError
                 except (ValueError, KeyError, TypeError):
-                    malformed += 1
+                    app, foreign = _extract_log_thread(text, record, wanted, codex_natives)
+                    if not foreign:
+                        malformed_events.append({"at": at, "thread": app, "source": "t3"})
                     continue
                 if is_codex:
                     params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
                     usage = (params.get("tokenUsage") or {}).get("total") if isinstance(params.get("tokenUsage"), dict) else None
                     native = params.get("threadId")
                     if isinstance(native, str) and native in codex_natives:
+                        ev_at = stamp(payload.get("emittedAtMs")) or at
                         if not isinstance(usage, dict):
-                            malformed += 1
+                            malformed_events.append({"at": ev_at, "thread": codex_natives[native], "source": "codex"})
                             continue
-                        codex[native].append((stamp(payload.get("emittedAtMs")) or at, usage))
+                        codex[native].append((ev_at, usage))
                         apps.add(codex_natives[native])
                     continue
                 session = str(record.get("providerSessionId") or "")
@@ -346,26 +398,29 @@ def scan_t3_logs(wanted: set[str], codex_natives: dict) -> dict:
         for app in apps:
             if first_at is not None:
                 file_first[app] = min(file_first.get(app, first_at), first_at)
-    return {"claude": claude, "codex": codex, "file_first": file_first, "malformed": malformed}
+    return {"claude": claude, "codex": codex, "file_first": file_first, "malformed_events": malformed_events}
 
 
 CLAUDE_KEYS = (("inputTokens", "input"), ("cacheReadInputTokens", "cache_read"), ("outputTokens", "output"))
 
 
-def claude_usage(records: list, start: float, end: float) -> tuple[dict, int]:
+def claude_usage(records: list, start: float, end: float) -> tuple[dict, list[dict]]:
     """(app thread, model) -> {tokens, usd} inside the span, from results in time order. A result's own
     since-last-result figures are used; one without them counts the rise of its session's cumulative
     figures, which every result (of either kind) moves forward."""
     out: dict = defaultdict(lambda: {"tokens": zero(), "usd": 0.0})
     cumulative: dict = {}
-    malformed = 0
+    malformed_events: list[dict] = []
     for at, app, session, payload in sorted(records, key=lambda r: r[0]):
+        in_span = start <= at <= end
         try:
             totals = payload.get("modelUsage") if isinstance(payload.get("modelUsage"), dict) else {}
             since = payload.get("model_usage_since_last_result")
             if not isinstance(since, dict):
                 since = {}
                 for name, u in totals.items():
+                    if not isinstance(u, dict):
+                        continue
                     before = cumulative.get((session, name))
                     since[name] = {k: max(0, num(u.get(k)) - num((before or {}).get(k))) if before else num(u.get(k))
                                    for k in ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens",
@@ -374,11 +429,11 @@ def claude_usage(records: list, start: float, end: float) -> tuple[dict, int]:
             for name, u in totals.items():
                 if isinstance(u, dict):
                     cumulative[(session, name)] = u
-            if not (start <= at <= end):
+            if not in_span:
                 continue
             for name, u in since.items():
                 if not isinstance(u, dict):
-                    malformed += 1
+                    malformed_events.append({"at": at, "thread": app, "source": "claude"})
                     continue
                 slot = out[(app, name)]
                 for src, dst in CLAUDE_KEYS:
@@ -389,8 +444,9 @@ def claude_usage(records: list, start: float, end: float) -> tuple[dict, int]:
                 cost = u.get("costUSD")
                 slot["usd"] += float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else 0.0
         except (TypeError, ValueError, AttributeError):
-            malformed += 1
-    return out, malformed
+            if in_span:
+                malformed_events.append({"at": at, "thread": app, "source": "claude"})
+    return out, malformed_events
 
 
 def codex_usage(series: list, start: float, end: float, model_of, skip_first: bool = False) -> tuple[dict, bool]:
@@ -868,10 +924,10 @@ def _read_ag_db(path: Path, db_key: str) -> dict:
     """Read one Antigravity conversation SQLite DB (read-only) into raw usage observations."""
     con, mtime = _open_ag_db(path)
     if con is None or mtime is None:
-        return {"ok": False, "records": [], "malformed": 0, "error": "Antigravity conversation database couldn't be read"}
+        return {"ok": False, "records": [], "malformed": 0, "malformed_times": [], "error": "Antigravity conversation database couldn't be read"}
     records: list[dict] = []
     learned: dict[int, str] = {}
-    malformed = 0
+    malformed_times: list[float | None] = []
     traj_ts: float | None = None
     has_gm, has_st = False, False
     try:
@@ -881,7 +937,7 @@ def _read_ag_db(path: Path, db_key: str) -> dict:
                     continue
                 fields, ok = _parse_proto(blob)
                 if not ok:
-                    malformed += 1
+                    malformed_times.append(None)
                     continue
                 for wt, v in fields.get(2, ()):
                     if wt == 2 and isinstance(v, bytes):
@@ -891,15 +947,14 @@ def _read_ag_db(path: Path, db_key: str) -> dict:
                             break
         except sqlite3.OperationalError as e:
             if "no such table" not in str(e).lower():
-                return {"ok": False, "records": [], "malformed": 0, "error": "Antigravity conversation database couldn't be read"}
+                return {"ok": False, "records": [], "malformed": 0, "malformed_times": [], "error": "Antigravity conversation database couldn't be read"}
         except sqlite3.Error:
-            return {"ok": False, "records": [], "malformed": 0, "error": "Antigravity conversation database couldn't be read"}
+            return {"ok": False, "records": [], "malformed": 0, "malformed_times": [], "error": "Antigravity conversation database couldn't be read"}
 
         def add_usage(src: str, idx, slot: str, ublob: bytes, row_mid: int | None, row_name: str, row_ts: float | None) -> None:
-            nonlocal malformed
             usage, uok = _parse_ag_usage(ublob)
             if not uok or usage is None:
-                malformed += 1
+                malformed_times.append(row_ts)
                 return
             u_mid = usage["model_id"]
             if u_mid and row_mid and u_mid != row_mid:
@@ -920,22 +975,22 @@ def _read_ag_db(path: Path, db_key: str) -> dict:
             has_gm = True
         except sqlite3.OperationalError as e:
             if "no such table" not in str(e).lower():
-                return {"ok": False, "records": [], "malformed": 0, "error": "Antigravity conversation database couldn't be read"}
+                return {"ok": False, "records": [], "malformed": 0, "malformed_times": [], "error": "Antigravity conversation database couldn't be read"}
             gm_rows = []
         except sqlite3.Error:
-            return {"ok": False, "records": [], "malformed": 0, "error": "Antigravity conversation database couldn't be read"}
+            return {"ok": False, "records": [], "malformed": 0, "malformed_times": [], "error": "Antigravity conversation database couldn't be read"}
 
         for idx, blob in gm_rows:
             if blob is None:
                 continue
             root, ok = _parse_proto(blob)
             if not ok:
-                malformed += 1
+                malformed_times.append(None)
                 continue
             for gi, (_, dblob) in enumerate((wt, v) for wt, v in root.get(1, ()) if wt == 2 and isinstance(v, bytes)):
                 d, dok = _parse_proto(dblob)
                 if not dok:
-                    malformed += 1
+                    malformed_times.append(None)
                     continue
                 row_mid = _proto_uint(d, 3) or None
                 row_name = _pick_model(_proto_strs(d, 19) + _proto_strs(d, 21))
@@ -960,7 +1015,7 @@ def _read_ag_db(path: Path, db_key: str) -> dict:
                 for ri, (_, rblob) in enumerate((wt, v) for wt, v in d.get(17, ()) if wt == 2 and isinstance(v, bytes)):
                     rm, rok = _parse_proto(rblob)
                     if not rok:
-                        malformed += 1
+                        malformed_times.append(row_ts)
                         continue
                     for ui, (_, ublob) in enumerate((wt, v) for wt, v in rm.get(2, ()) if wt == 2 and isinstance(v, bytes)):
                         add_usage("gm", idx, f"g{gi}.r{ri}.{ui}", ublob, row_mid, row_name, row_ts)
@@ -970,33 +1025,18 @@ def _read_ag_db(path: Path, db_key: str) -> dict:
             has_st = True
         except sqlite3.OperationalError as e:
             if "no such table" not in str(e).lower():
-                return {"ok": False, "records": [], "malformed": 0, "error": "Antigravity conversation database couldn't be read"}
+                return {"ok": False, "records": [], "malformed": 0, "malformed_times": [], "error": "Antigravity conversation database couldn't be read"}
             st_rows = []
         except sqlite3.Error:
-            return {"ok": False, "records": [], "malformed": 0, "error": "Antigravity conversation database couldn't be read"}
+            return {"ok": False, "records": [], "malformed": 0, "malformed_times": [], "error": "Antigravity conversation database couldn't be read"}
 
         for idx, blob in st_rows:
             if blob is None:
                 continue
             d, ok = _parse_proto(blob)
             if not ok:
-                malformed += 1
+                malformed_times.append(None)
                 continue
-            m_names: list[str] = []
-            row_mid = None
-            for wt24, mblob in d.get(24, ()):
-                if wt24 == 2 and isinstance(mblob, bytes):
-                    mobj, mok = _parse_proto(mblob)
-                    if not mok:
-                        malformed += 1
-                        continue
-                    m_names += _proto_strs(mobj, 12) + _proto_strs(mobj, 8)
-                    mid = _proto_uint(mobj, 1)
-                    if mid:
-                        row_mid = mid
-            row_name = _pick_model(m_names)
-            if row_mid and row_name:
-                learned[row_mid] = _better_model(learned.get(row_mid, ""), row_name)
             row_ts = None
             for tfield in (8, 1):
                 for wt, tblob in d.get(tfield, ()):
@@ -1007,12 +1047,27 @@ def _read_ag_db(path: Path, db_key: str) -> dict:
                             break
                 if row_ts is not None:
                     break
+            m_names: list[str] = []
+            row_mid = None
+            for wt24, mblob in d.get(24, ()):
+                if wt24 == 2 and isinstance(mblob, bytes):
+                    mobj, mok = _parse_proto(mblob)
+                    if not mok:
+                        malformed_times.append(row_ts)
+                        continue
+                    m_names += _proto_strs(mobj, 12) + _proto_strs(mobj, 8)
+                    mid = _proto_uint(mobj, 1)
+                    if mid:
+                        row_mid = mid
+            row_name = _pick_model(m_names)
+            if row_mid and row_name:
+                learned[row_mid] = _better_model(learned.get(row_mid, ""), row_name)
             for pi, (_, ublob) in enumerate((wt, v) for wt, v in d.get(9, ()) if wt == 2 and isinstance(v, bytes)):
                 add_usage("st", idx, f"p{pi}", ublob, row_mid, row_name, row_ts)
             for ri, (_, rblob) in enumerate((wt, v) for wt, v in d.get(28, ()) if wt == 2 and isinstance(v, bytes)):
                 rm, rok = _parse_proto(rblob)
                 if not rok:
-                    malformed += 1
+                    malformed_times.append(row_ts)
                     continue
                 for ui, (_, ublob) in enumerate((wt, v) for wt, v in rm.get(2, ()) if wt == 2 and isinstance(v, bytes)):
                     add_usage("st", idx, f"r{ri}.{ui}", ublob, row_mid, row_name, row_ts)
@@ -1020,7 +1075,7 @@ def _read_ag_db(path: Path, db_key: str) -> dict:
         con.close()
 
     if not has_gm and not has_st:
-        return {"ok": False, "records": [], "malformed": 0, "error": "Antigravity conversation database couldn't be read"}
+        return {"ok": False, "records": [], "malformed": 0, "malformed_times": [], "error": "Antigravity conversation database couldn't be read"}
 
     for rec in records:
         mid = rec["model_id"]
@@ -1028,7 +1083,7 @@ def _read_ag_db(path: Path, db_key: str) -> dict:
             rec["model"] = _better_model(rec["model"], learned.get(mid, ""))
             if _ag_model_rank(rec["model"]) <= 1:
                 rec["model"] = _better_model(rec["model"], ANTIGRAVITY_MODEL_IDS.get(mid, ""))
-    return {"ok": True, "records": records, "malformed": malformed, "error": None}
+    return {"ok": True, "records": records, "malformed": len(malformed_times), "malformed_times": malformed_times, "error": None}
 
 
 def antigravity_usage(rows: list[dict], natives: dict, start: float, end: float) -> dict:
@@ -1041,7 +1096,7 @@ def antigravity_usage(rows: list[dict], natives: dict, start: float, end: float)
     approx_in: set[str] = set()
     approx_out: set[str] = set()
     shared: dict[str, str] = {}
-    total_malformed = 0
+    malformed_events: list[dict] = []
 
     per_row: list[tuple[int, str, list[str]]] = []
     for order, r in enumerate(rows):
@@ -1064,7 +1119,7 @@ def antigravity_usage(rows: list[dict], natives: dict, start: float, end: float)
 
     if not per_row:
         return {"usage": out, "ok": ok_threads, "errors": errors, "malformed_threads": malformed_threads,
-                "malformed_total": total_malformed, "approx_in": approx_in, "approx_out": approx_out, "shared": shared}
+                "malformed_events": malformed_events, "approx_in": approx_in, "approx_out": approx_out, "shared": shared}
 
     dirs, saw_bad_dir = _ag_conv_dirs()
     observations: list[dict] = []
@@ -1101,7 +1156,9 @@ def antigravity_usage(rows: list[dict], natives: dict, start: float, end: float)
             res = _read_ag_db(path, str(key))
             cached[key] = res
             db_owner[key] = tid
-            total_malformed += res["malformed"]
+            in_span_mal = [ts for ts in res["malformed_times"] if ts is None or start <= ts <= end]
+            for ts in in_span_mal:
+                malformed_events.append({"at": ts, "thread": tid, "source": "antigravity"})
             if not res["ok"]:
                 msg = res["error"] or "Antigravity conversation database couldn't be read"
                 if msg not in errors[tid]:
@@ -1111,12 +1168,12 @@ def antigravity_usage(rows: list[dict], natives: dict, start: float, end: float)
                 observations.append(dict(rec, owner_order=order, owner_thread=tid, seq=seq))
                 seq += 1
             ok_threads.add(tid)
-            if res["malformed"]:
+            if in_span_mal:
                 malformed_threads.add(tid)
 
     if not observations:
         return {"usage": out, "ok": ok_threads, "errors": errors, "malformed_threads": malformed_threads,
-                "malformed_total": total_malformed, "approx_in": approx_in, "approx_out": approx_out, "shared": shared}
+                "malformed_events": malformed_events, "approx_in": approx_in, "approx_out": approx_out, "shared": shared}
 
     parent = list(range(len(observations)))
 
@@ -1181,7 +1238,7 @@ def antigravity_usage(rows: list[dict], natives: dict, start: float, end: float)
         slot["output"] += output
 
     return {"usage": out, "ok": ok_threads, "errors": errors, "malformed_threads": malformed_threads,
-            "malformed_total": total_malformed, "approx_in": approx_in, "approx_out": approx_out, "shared": shared}
+            "malformed_events": malformed_events, "approx_in": approx_in, "approx_out": approx_out, "shared": shared}
 
 
 # ------------------------------------------------------------------------------------------ the run
@@ -1193,10 +1250,230 @@ def harness_of(instance: str | None) -> str:
             else "copilot" if "copilot" in i else i or "unknown")
 
 
+def _safe_read_gate_file(path: Path, max_bytes: int = GATE_FILE_MAX_BYTES) -> str | None:
+    """Read a regular non-symlink file inside a gate folder without blocking on FIFOs."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except (OSError, ValueError):
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            os.close(fd)
+            return None
+        fh = os.fdopen(fd, "rb")
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+    try:
+        with fh:
+            raw = fh.read(max_bytes + 1)
+    except OSError:
+        return None
+    if len(raw) > max_bytes:
+        return None
+    return raw.decode("utf-8", errors="replace")
+
+
+def _is_review_gate_dir(folder: Path) -> bool:
+    """A review* folder is a gate only when it holds review.json or gate report/tracking artifacts."""
+    try:
+        entries = list(os.scandir(folder))
+    except OSError:
+        return False
+    for entry in entries:
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        if REVIEW_GATE_ARTIFACT.match(entry.name):
+            return True
+    return False
+
+
+def _threads_from_review_json(raw: str) -> set[str]:
+    """Extract any reviewer/skipped/incident thread IDs recorded in a gate's review.json."""
+    out: set[str] = set()
+    try:
+        doc = json.loads(raw)
+    except (ValueError, RecursionError):
+        return out
+    if not isinstance(doc, dict):
+        return out
+
+    def add_ids(val) -> None:
+        if isinstance(val, str) and val.strip():
+            out.add(val.strip())
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    out.add(item.strip())
+
+    for key in ("threads", "thread_ids", "threadIds"):
+        add_ids(doc.get(key))
+    for section in ("reviewers", "skipped", "incidents"):
+        items = doc.get(section)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            for key in ("thread", "thread_id", "threadId", "childThreadId", "threads", "thread_ids", "threadIds"):
+                add_ids(item.get(key))
+    return out
+
+
+def _threads_from_threads_txt(raw: str) -> set[str]:
+    """Extract thread IDs from a gate's threads.txt (one ID per line; ignores comments and blanks)."""
+    out: set[str] = set()
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split()
+        if len(parts) == 1:
+            out.add(parts[0])
+            continue
+        prefixed = [tok for tok in parts if tok.startswith(("thread:", "mcp:", "import:"))]
+        if prefixed:
+            out.add(prefixed[0])
+        elif not parts[0].startswith("#"):
+            out.add(parts[0])
+    return out
+
+
+def load_gate_reviewer_threads(run_dir: Path) -> set[str]:
+    """Authoritative reviewer thread IDs from every gate folder under run_dir
+    (<run_dir>/<task>/review*/ and collected <run_dir>/computers/<comp>/<task>/review*/)."""
+    found: set[str] = set()
+    if not run_dir.is_dir():
+        return found
+
+    def is_real_dir(entry: os.DirEntry) -> bool:
+        try:
+            return entry.is_dir(follow_symlinks=False)
+        except OSError:
+            return False
+
+    def scan_task_dir(task_dir: Path) -> None:
+        try:
+            entries = sorted(os.scandir(task_dir), key=lambda e: e.name)
+        except OSError:
+            return
+        for entry in entries:
+            if not REVIEW_FOLDER.match(entry.name) or not is_real_dir(entry):
+                continue
+            gate_dir = task_dir / entry.name
+            if not _is_review_gate_dir(gate_dir):
+                continue
+            raw_threads = _safe_read_gate_file(gate_dir / "threads.txt")
+            if raw_threads is not None:
+                found.update(_threads_from_threads_txt(raw_threads))
+            raw_json = _safe_read_gate_file(gate_dir / "review.json")
+            if raw_json is not None:
+                found.update(_threads_from_review_json(raw_json))
+
+    try:
+        top_entries = sorted(os.scandir(run_dir), key=lambda e: e.name)
+    except OSError:
+        return found
+    for entry in top_entries:
+        if entry.name.startswith(".") or not is_real_dir(entry):
+            continue
+        if entry.name == "computers":
+            comp_root = run_dir / "computers"
+            try:
+                comp_entries = sorted(os.scandir(comp_root), key=lambda e: e.name)
+            except OSError:
+                continue
+            for comp in comp_entries:
+                if comp.name.startswith(".") or not is_real_dir(comp):
+                    continue
+                comp_dir = comp_root / comp.name
+                try:
+                    rtasks = sorted(os.scandir(comp_dir), key=lambda e: e.name)
+                except OSError:
+                    continue
+                for rtask in rtasks:
+                    if rtask.name.startswith(".") or not is_real_dir(rtask):
+                        continue
+                    scan_task_dir(comp_dir / rtask.name)
+        else:
+            scan_task_dir(run_dir / entry.name)
+    return found
+
+
+def is_reviewer_thread(tid: str, title: str, gate_threads: set[str]) -> bool:
+    """Two-layer reviewer classifier: authoritative gate records (threads.txt / review.json) and
+    review-gate thread ID markers first, broadened fallback title matcher second."""
+    if tid in gate_threads:
+        return True
+    if GATE_THREAD_ID.search(unquote(tid)):
+        return True
+    return bool(REVIEW.search(title or ""))
+
+
+def is_claude_subagent(r: dict, threads: dict, natives: dict, runs: dict, claude_logged: set[str],
+                       wanted: set[str], gate_threads: set[str]) -> bool:
+    """Whether a Claude child thread with no separate provider session/log of its own is a Claude Code
+    native subagent mirrored by T3 (already counted in its parent's Claude figures), whatever its ID format."""
+    tid = r["thread"]
+    if r["role"] in ("orchestrator", "task") or tid in gate_threads:
+        return False
+    if r["harness"] not in ("claude", "claude-api") and not tid.startswith("thread:provider:claudeAgent:native-thread:"):
+        return False
+    if tid.startswith("thread:delegated-task:") or tid in claude_logged or natives.get(tid) or runs.get(tid):
+        return False
+    t = threads.get(tid) or {}
+    if t.get("active_provider_thread") or t.get("relationship") == "fork":
+        return False
+    src = t.get("creation_source")
+    if src is not None and src != "provider":
+        return False
+    # Verify ancestry under a thread in wanted, with a Claude parent/ancestor (or explicit provider-mirrored subagent).
+    parent = t.get("parent")
+    seen = {tid}
+    has_claude_ancestor = False
+    has_wanted_ancestor = False
+    while parent and parent not in seen:
+        seen.add(parent)
+        pt = threads.get(parent)
+        if not pt:
+            break
+        if parent in wanted:
+            has_wanted_ancestor = True
+        if harness_of(pt.get("instance")) in ("claude", "claude-api"):
+            has_claude_ancestor = True
+            break
+        if src != "provider":
+            break
+        parent = pt.get("parent")
+    if not has_wanted_ancestor:
+        cur = t.get("parent")
+        visited = {tid}
+        while cur and cur not in visited:
+            visited.add(cur)
+            if cur in wanted:
+                has_wanted_ancestor = True
+                break
+            cur = (threads.get(cur) or {}).get("parent")
+    if not has_wanted_ancestor:
+        return False
+    if has_claude_ancestor:
+        return True
+    return src == "provider" and t.get("relationship") == "subagent" and r["harness"] in ("claude", "claude-api")
+
+
 def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, tasks: dict, since: float | None = None) -> dict:
     """Every thread's tokens between start and end. Reviewers and helpers are found among the threads created
     from since (the run's start, for a round) on, so one started in an earlier round still counts its tokens."""
     threads, natives, runs = load_threads(userdata() / "statev2.sqlite")
+    gate_threads = load_gate_reviewer_threads(run_dir)
     since = start if since is None else since
     children = defaultdict(list)
     for tid, t in threads.items():
@@ -1218,7 +1495,10 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
             created = threads[child]["created"]
             if created is not None and not (since - 60 <= created <= end):
                 continue   # a thread from another run on the same parent
-            add(child, owner, "reviewer" if REVIEW.search(threads[child]["title"]) else "helper")
+            is_native_sub = (threads[child].get("creation_source") == "provider"
+                             and child not in gate_threads and not GATE_THREAD_ID.search(unquote(child)))
+            role_child = "helper" if is_native_sub else ("reviewer" if is_reviewer_thread(child, threads[child]["title"], gate_threads) else "helper")
+            add(child, owner, role_child)
 
     if orchestrator:
         add(orchestrator, "orchestrator", "orchestrator")
@@ -1228,12 +1508,14 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
     wanted = {r["thread"] for r in rows}
     codex_natives = {n: r["thread"] for r in rows for d, n in natives.get(r["thread"], []) if d == "codex"}
     scan = scan_t3_logs(wanted, codex_natives)
-    claude, malformed = claude_usage(scan["claude"], start, end)
-    malformed += scan["malformed"]
+    claude_logged = {app for _, app, _, _ in scan["claude"]}
+    claude, claude_mal = claude_usage(scan["claude"], start, end)
+    scan_mal = [ev for ev in scan["malformed_events"] if ev["at"] is None or start <= ev["at"] <= end]
     oc_sessions = {n: r["thread"] for r in rows for d, n in natives.get(r["thread"], []) if d == "opencode"}
     opencode, whole, outside, unreadable = opencode_usage(set(oc_sessions), start, end)
     ag = antigravity_usage(rows, natives, start, end)
-    malformed += ag["malformed_total"]
+    malformed_events = scan_mal + claude_mal + ag["malformed_events"]
+    malformed = len(malformed_events)
 
     def flag(l: dict, why: str) -> None:
         """Add a reason the line's figure is partial, keeping the ones it has."""
@@ -1324,7 +1606,7 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
             continue
         if mine:
             lines += mine
-        elif r["thread"].startswith("thread:provider:claudeAgent:native-thread:"):
+        elif is_claude_subagent(r, threads, natives, runs, claude_logged, wanted, gate_threads):
             # a subagent Claude Code ran inside a task: T3 mirrors it as a thread, and its tokens are
             # already in its parent's result figures
             lines.append(dict(r, tokens=None, usd=None, included=True, basis="in its parent's Claude figures (a Claude Code subagent)", billed=False))
@@ -1340,7 +1622,7 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
             lines.append(dict(r, tokens=None, usd=None, basis="not counted: " + why, missing=why, billed=False))
     return {"run": run_dir.name, "from": datetime.fromtimestamp(start).astimezone().isoformat(timespec="minutes"),
             "to": datetime.fromtimestamp(end).astimezone().isoformat(timespec="minutes"), "price_source": price_source,
-            "lines": lines, "malformed": malformed}
+            "lines": lines, "malformed": malformed, "_malformed_events": malformed_events}
 
 
 def totals(data: dict) -> dict:
@@ -1480,8 +1762,12 @@ def merge_computers(data: dict, run_dir: Path, own: str | None, watch: dict) -> 
             print(f"run-costs: can't read {path} ({e}); {name}'s costs are left out", file=sys.stderr)
             continue
         arrived[name] = [dict(l, computer=name) for l in lines]
-        data.setdefault("computer_spans", {})[name] = (stamp(other.get("from")), stamp(other.get("to")))
-        data["malformed"] = data.get("malformed", 0) + (other.get("malformed") or 0 if isinstance(other.get("malformed"), int) else 0)
+        other_span = (stamp(other.get("from")), stamp(other.get("to")))
+        data.setdefault("computer_spans", {})[name] = other_span
+        other_mal = other.get("malformed") if isinstance(other.get("malformed"), int) and not isinstance(other.get("malformed"), bool) and other.get("malformed") > 0 else 0
+        if other_mal:
+            data["malformed"] = data.get("malformed", 0) + other_mal
+            data.setdefault("_remote_malformed", {})[name] = other_mal
     theirs = {l["thread"] for lines in arrived.values() for l in lines}
     # a task counts as brought over only when its computer's file has it: a file made without one of its
     # --task options leaves that task named, not dropped
@@ -1501,6 +1787,7 @@ def merge_computers(data: dict, run_dir: Path, own: str | None, watch: dict) -> 
                 if l["owner"] == task:
                     l.update(computer=name, tokens=None, usd=None, basis="not counted: " + why, missing=why)
                     l.pop("reported_usd", None)
+                    l.pop("included", None)
             continue
         missing.setdefault(name, []).append(task)
         why = f"ran on {name}, whose costs didn't arrive"
@@ -1508,6 +1795,7 @@ def merge_computers(data: dict, run_dir: Path, own: str | None, watch: dict) -> 
             if l["owner"] == task:
                 l.update(computer=name, tokens=None, usd=None, basis="not counted: " + why, missing=why)
                 l.pop("reported_usd", None)
+                l.pop("included", None)
     data["computers_missing"] = missing
     if arrived:
         data["computers"] = sorted({own or "this computer", *arrived})
@@ -1645,6 +1933,27 @@ def round_only(data: dict, chosen: dict, own: str | None, created: dict, statuse
     data["lines"] = kept
     missing = {c: [t for t in ids if t in mine or reaches(t)] for c, ids in (data.get("computers_missing") or {}).items()}
     data["computers_missing"] = {c: ids for c, ids in missing.items() if ids}
+    # Attribute malformed log records to this round ONLY when their timestamp or thread ID actually places them here.
+    round_owned_threads = {
+        l["thread"] for l in kept
+        if l["owner"] in mine or (born(l) is not None and lo <= born(l) <= hi)
+    }
+    kept_computers = {l.get("computer") for l in kept if l.get("computer") not in (None, own)}
+    round_mal = 0
+    for ev in data.get("_malformed_events") or []:
+        ev_at, ev_tid = ev.get("at"), ev.get("thread")
+        if ev_at is not None:
+            if chosen["start"] <= ev_at <= chosen["end"]:
+                round_mal += 1
+        elif ev_tid is not None and ev_tid in round_owned_threads:
+            round_mal += 1
+    for comp, count in (data.get("_remote_malformed") or {}).items():
+        if comp not in kept_computers:
+            continue
+        a, b = spans.get(comp, (None, None))
+        if a is not None and b is not None and a >= lo and b <= hi + 300:
+            round_mal += count
+    data["malformed"] = round_mal
 
 
 def main(argv: list[str]) -> int:
@@ -1749,15 +2058,21 @@ def main(argv: list[str]) -> int:
         t = data["totals"]
         roles = ", ".join(f"{k}s {money(t['by_role'][k])}" if k != "orchestrator" else f"orchestrator {money(t['by_role'][k])}"
                           for k in ("orchestrator", "task", "reviewer", "helper") if t["by_role"].get(k))
-        partial = bool(t["incomplete"] or t.get("computers_missing") or t.get("malformed") or not data["orchestrator_counted"])
+        missing_threads = bool(t["incomplete"] or t.get("computers_missing") or not data["orchestrator_counted"])
+        partial = missing_threads or bool(t.get("malformed"))
+        mal_n = t.get("malformed") or 0
+        tail_note = ("; some threads not counted" if missing_threads
+                     else f"; {mal_n} malformed log record{'s' if mal_n != 1 else ''} skipped" if mal_n else "")
         whole = (f"All {chosen['rounds']} rounds: {money(t['total'])}{'+' if partial else ''} at API prices"
-                 + (f" ({roles})" if roles else "") + ("; some threads not counted" if partial else "") + ".")
+                 + (f" ({roles})" if roles else "") + tail_note + ".")
         data["round"] = {"n": chosen["n"], "rounds": chosen["rounds"], "title": chosen["title"],
                          "from": datetime.fromtimestamp(chosen["start"]).astimezone().isoformat(timespec="minutes"),
                          "to": datetime.fromtimestamp(chosen["end"]).astimezone().isoformat(timespec="minutes"),
                          "tasks": chosen["tasks"], "lines": part["lines"], "totals": rt,
                          "table": rtext.split("\n\n", 1)[0], "paragraph": rtext.split("\n\n", 1)[1].strip(), "all_rounds": whole}
         text = rtext + "\n" + whole + "\n\nAll rounds:\n\n" + data["table"] + "\n"
+    data.pop("_malformed_events", None)
+    data.pop("_remote_malformed", None)
     if args.json:
         Path(args.json).write_text(json.dumps(data, indent=1) + "\n")
     if args.markdown:
