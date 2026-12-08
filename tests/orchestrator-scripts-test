@@ -234,6 +234,50 @@ finally:
         pass
 EOF
 "$lease5" release printer --owner K >/dev/null
+lease_reuse
+}
+
+lease_reuse() {
+# lease, killed, after the command's process group ID was given out again (L-VQXP): the process with that ID has
+# another start time (a stand-in ps says so from the moment "reused" exists), so the watcher signals nothing,
+# where it would otherwise end the group (lease_sub_killed). The command records any SIGTERM it gets.
+run6="$work/run6"
+mkdir -p "$run6/bin"
+cp "$scripts/lease" "$run6/bin/lease"
+printf '%s\n' '{"printer": {"slots": 1, "max_minutes": 5}}' > "$run6/leases.json"
+cat > "$run6/fake-ps" <<'EOF'
+#!/bin/sh
+if [ -e "$(dirname "$0")/reused" ]; then echo "Mon Jan  1 00:00:00 2001"; exit 0; fi
+exec ps "$@"
+EOF
+chmod +x "$run6/fake-ps"
+python3 -I - "$run6/bin/lease" "$run6" <<'EOF'
+import os, signal, subprocess, sys, time
+lease, run = sys.argv[1:]
+pidfile, termed = os.path.join(run, "reuse.pid"), os.path.join(run, "termed")
+script = 'trap "echo term >> \\"$2\\"" TERM; echo $$ > "$1"; while :; do sleep 0.2; done'
+runner = subprocess.Popen([lease, "run", "printer", "--owner", "R", "--run", run, "--", "sh", "-c", script, "sh", pidfile, termed],
+                          start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          env=dict(os.environ, LEASE_PS=os.path.join(run, "fake-ps")))
+deadline = time.time() + 60
+while time.time() < deadline and not (os.path.exists(pidfile) and os.path.getsize(pidfile)):
+    time.sleep(0.1)
+child = int(open(pidfile).read())
+try:
+    time.sleep(1)                                  # the watcher has noted the leader's start time
+    open(os.path.join(run, "reused"), "w").close()  # from here on, that ID is "another process"
+    os.killpg(runner.pid, signal.SIGKILL)
+    runner.wait()
+    time.sleep(8)                                  # past the watcher's SIGTERM, grace and SIGKILL
+    os.kill(child, 0)                              # still running: nothing was signalled
+    assert not os.path.exists(termed), "the watcher signalled a group whose ID was given out again"
+finally:
+    try:
+        os.killpg(child, signal.SIGKILL)
+    except OSError:
+        pass
+EOF
+"$run6/bin/lease" release printer --owner R --run "$run6" >/dev/null
 }
 
 lease_sub_hooked() {
@@ -2726,6 +2770,80 @@ EOF
 status=0
 "$scripts/usage-sampler" --machine-only >/dev/null 2>&1 || status=$?
 test "$status" -ne 0 && test ! -e ./--machine-only
+
+# A run directory isn't a usage folder (L-5P26): one with watch.json, a usage/ folder, or run.json and briefs/ is
+# refused in every mode, naming <run directory>/usage, and nothing is written there; its usage folder works.
+for kind in watch usage remote; do
+  root="$work/sampler/root-$kind"
+  mkdir -p "$root"
+  case "$kind" in
+    watch) printf '{}\n' > "$root/watch.json";;
+    usage) mkdir -p "$root/usage";;
+    remote) printf '{}\n' > "$root/run.json"; mkdir -p "$root/briefs";;
+  esac
+  before=$(ls -A "$root")
+  for mode in "" --final --machine-only "--final --machine-only"; do
+    status=0
+    # shellcheck disable=SC2086
+    "$scripts/usage-sampler" $mode "$root" "$work/sampler/fake/provider-usage" >/dev/null 2>"$work/sampler/root.err" || status=$?
+    test "$status" -eq 2 || { echo "usage-sampler $mode on a run directory ($kind): exit $status"; exit 1; }
+    grep -q "is a run directory .*give $root/usage instead" "$work/sampler/root.err"
+    test "$(ls -A "$root")" = "$before" || { echo "usage-sampler $mode wrote into a run directory ($kind): $(ls -A "$root")"; exit 1; }
+  done
+done
+"$scripts/usage-sampler" --final --machine-only "$work/sampler/root-usage/usage" > "$work/sampler/root-usage.json"
+test -s "$work/sampler/root-usage/usage/machine.jsonl" && test -s "$work/sampler/root-usage.json"
+test ! -e "$work/sampler/root-usage/machine.jsonl"
+
+# An unexpected error in a sample or a reading (L-VQXP) is logged with its time (once while it repeats, its
+# traceback on standard error) and the sampling goes on: the next samples and readings still come.
+mkdir -p "$work/sampler/odd"
+cat > "$work/sampler/odd/provider-usage" <<'EOF'
+#!/bin/sh
+echo "+" >> "$(dirname "$0")/reads.log"
+printf '%s\n' '{"providers": {"claude": {"windows": {"weekly": "not a window"}}}}'
+EOF
+chmod +x "$work/sampler/odd/provider-usage"
+python3 -I - "$scripts/usage-sampler" "$work/sampler/odd" <<'EOF'
+import io, os, runpy, sys, threading, time
+script, folder = sys.argv[1:]
+os.environ.update(USAGE_SAMPLER_MACHINE_EVERY="0.1", USAGE_SAMPLER_CACHED_EVERY="0.1", USAGE_SAMPLER_LIVE_EVERY="3600")
+ns = runpy.run_path(script, run_name="usage_sampler_odd")
+g = ns["main"].__globals__
+real, raised = g["machine"], []
+def machine():
+    if len(raised) < 2:   # the same fault twice: logged once
+        raised.append(1)
+        raise RuntimeError("a reading nobody expected")
+    return real()
+g["machine"] = machine
+out = os.path.join(folder, "out")
+def stop_later():
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        try:
+            if len(open(os.path.join(out, "machine.jsonl")).readlines()) >= 2 and len(open(os.path.join(folder, "reads.log")).readlines()) >= 3:
+                break
+        except OSError:
+            pass
+        time.sleep(0.05)
+    g["stopping"].set()
+threading.Thread(target=stop_later, daemon=True).start()
+err = io.StringIO()
+sys.stderr, saved = err, sys.stderr
+sys.argv = ["usage-sampler", out, os.path.join(folder, "provider-usage")]
+try:
+    assert g["main"]() == 0
+finally:
+    sys.stderr = saved
+log = open(os.path.join(out, "sampler.log")).read()
+assert log.count("machine sample failed, going on: RuntimeError: a reading nobody expected") == 1, log
+assert log.count("reading failed, going on: AttributeError") == 1, log
+assert len(open(os.path.join(out, "machine.jsonl")).readlines()) >= 2, "the samples stopped"
+assert len(open(os.path.join(folder, "reads.log")).readlines()) >= 3, "the readings stopped"
+assert "Traceback (most recent call last)" in err.getvalue() and "RuntimeError: a reading nobody expected" in err.getvalue(), err.getvalue()
+assert "stopped after" in log
+EOF
 unset USAGE_SAMPLER_MACHINE_EVERY USAGE_SAMPLER_CACHED_EVERY USAGE_SAMPLER_LIVE_EVERY
 }
 
@@ -7066,6 +7184,82 @@ case "$out" in *"nothing to act on"*"sampled 01:46: claude"*) ;; *) echo "heartb
 status=0
 "$scripts/heartbeat" "$hb" --live --no-live >/dev/null 2>&1 || status=$?
 test "$status" -eq 2
+# The ledger line goes at the end of the last events section, never after "## Open decisions" or whatever section
+# the ledger ends with (L-YZB6); with no events section, "## Events" is made before "## Decisions log", else before
+# "## Open decisions". The file keeps its mode.
+printf '%s\n' '{"host": "claude-code", "tasks": {"A": {"worktree": "/nowhere", "status": "running"}}}' > "$hb/watch.json"
+hb_ledger() {   # $1 the ledger before; then a heartbeat with a ledger line; prints the ledger after
+  printf "$1" > "$hb.md"
+  HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$hb" >/dev/null
+  sed 's/^- [0-9][0-9]:[0-9][0-9] heartbeat: .*/HB/' "$hb.md"
+}
+test "$(hb_ledger '# L\n\n## Events\n\n- 01:00 launched A\n\n## Decisions log\n\n- d\n\n## Open decisions\n\n- ask\n')" = \
+  "$(printf '# L\n\n## Events\n\n- 01:00 launched A\nHB\n\n## Decisions log\n\n- d\n\n## Open decisions\n\n- ask')"
+test "$(hb_ledger '# L\n\n## Events\n\n- old\n\n## Round 2\n\n### Round 2 Events\n\n- r2\n\n## Open Decisions\n\n- ask\n')" = \
+  "$(printf '# L\n\n## Events\n\n- old\n\n## Round 2\n\n### Round 2 Events\n\n- r2\nHB\n\n## Open Decisions\n\n- ask')"
+test "$(hb_ledger '# L\n\n## Tasks\n\n- A\n\n## Decisions log\n\n- d\n\n## Open decisions\n\n- ask\n')" = \
+  "$(printf '# L\n\n## Tasks\n\n- A\n\n## Events\n\nHB\n\n## Decisions log\n\n- d\n\n## Open decisions\n\n- ask')"
+test "$(hb_ledger '# L\n\n## Open decisions\n\n- ask')" = "$(printf '# L\n\n## Events\n\nHB\n\n## Open decisions\n\n- ask')"
+test "$(hb_ledger '# L\n\n## Events\n\n- one\n')" = "$(printf '# L\n\n## Events\n\n- one\nHB')"
+chmod 640 "$hb.md"
+hb_ledger '# L\n\n## Events\n\n- one\n\n## Open decisions\n\n- ask\n' >/dev/null
+test "$(ls -l "$hb.md" | cut -c1-10)" = "-rw-r-----"
+chmod 644 "$hb.md"
+python3 -I - "$scripts/heartbeat" "$work/hb-ledger-race.md" <<'EOF2'
+import os, runpy, sys
+ns = runpy.run_path(sys.argv[1], run_name="heartbeat_ledger")
+place, add = ns["ledger_place"], ns["add_to_ledger"]
+lines = lambda t: t.splitlines(keepends=True)
+# a heading inside a fenced block isn't one; trailing blank lines stay after the line; a heading of the same
+# level ends the section, a deeper one doesn't
+assert place(lines("# L\n## Open decisions\n```\n## Events\n```\n- x\n")) == (1, "## Events")
+assert place(lines("# L\n## Events\n- a\n\n\n")) == (3, None)
+assert place(lines("# L\n## Events\n- a\n### Notes\n- n\n## Open decisions\n")) == (5, None)
+assert place(lines("# L\n## Decisions log\n## Open decisions\n")) == (1, "## Events")
+assert place(lines("# L\n")) == (1, "## Events")
+# the orchestrator changed the ledger while the line was being added: it reads again, and both changes stay
+path = sys.argv[2]
+open(path, "w").write("# L\n\n## Events\n\n- a\n\n## Open decisions\n\n- ask\n")
+g = add.__globals__
+tempfile = g["tempfile"]
+real = tempfile.mkstemp
+calls = []
+class Shim:
+    def __getattr__(self, name):
+        return getattr(tempfile, name)
+    def mkstemp(self, *a, **k):
+        if not calls:
+            with open(path, "a") as f:
+                f.write("- asked meanwhile\n")
+        calls.append(1)
+        return real(*a, **k)
+g["tempfile"] = Shim()
+add(path, "- 02:00 heartbeat: x")
+assert len(calls) == 2, calls
+assert open(path).read() == "# L\n\n## Events\n\n- a\n- 02:00 heartbeat: x\n\n## Open decisions\n\n- ask\n- asked meanwhile\n", open(path).read()
+assert not [n for n in os.listdir(os.path.dirname(path)) if n.startswith(".hb-ledger-race.md.")]
+EOF2
+# release (L-YTUQ): every task left to finish is ready and waiting for a merge window, none runs, waits or is
+# queued: release them now; any other task still to run, a queued one, or a finishing run says nothing
+hb_release() {   # $1 watch.json; prints heartbeat's lines
+  printf '%s\n' "$1" > "$hb/watch.json"
+  HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/heartbeat" "$hb" --no-ledger
+}
+w='"status": "ready", "ready_reason": "waiting for merge window"'
+out=$(hb_release "{\"host\": \"claude-code\", \"queued\": [], \"tasks\": {\"A\": {$w}, \"E\": {$w}, \"B\": {\"status\": \"merged\"}, \"F\": {\"status\": \"ready\", \"ready_reason\": \"no reviewer available\"}}}")
+case "$out" in *"act on the lines below"*"release A, E: every task left to finish waits for a merge window"*) ;; *) echo "heartbeat release: $out"; exit 1;; esac
+out=$(hb_release "{\"host\": \"claude-code\", \"tasks\": {\"A\": {$w}}}")
+case "$out" in *"release A:"*) ;; *) echo "heartbeat release, no queued list: $out"; exit 1;; esac
+for other in '"C": {"status": "running"}' '"C": {"status": "paused"}' '"C": {"status": "pending"}' '"C": {}'; do
+  out=$(hb_release "{\"host\": \"claude-code\", \"queued\": [], \"tasks\": {\"A\": {$w}, $other}}")
+  case "$out" in *"release "*) echo "heartbeat release beside $other: $out"; exit 1;; esac
+done
+for extra in '"queued": ["D"]' '"finishing": "2026-12-08T10:00:00+02:00"' '"queued": "D"'; do
+  out=$(hb_release "{\"host\": \"claude-code\", $extra, \"tasks\": {\"A\": {$w}}}")
+  case "$out" in *"release "*) echo "heartbeat release with $extra: $out"; exit 1;; esac
+done
+out=$(hb_release '{"host": "claude-code", "queued": [], "tasks": {"A": {"status": "ready", "ready_reason": "no reviewer available"}, "B": {"status": "merged"}}}')
+case "$out" in *"nothing to act on"*) ;; *) echo "heartbeat no merge-window task: $out"; exit 1;; esac
 }
 
 ww_sub_core() {
@@ -7961,6 +8155,7 @@ unset HEARTBEAT_PS
 }
 
 ww_sub_keepawake() {
+ww_ledger_release   # its own folders; run beside the keep-awake checks
 setup_hb_stubs
 # heartbeat keep-awake auto-renewal (L-PFRV): renews running caffeinate -t with < 2h left, preserves flags,
 # updates watch.json and keep-awake.pid, stops old PID, prints "keep-awake renewed", stays idle (and clean in watch-wait);
@@ -8559,6 +8754,41 @@ assert found, "default --max option call not found in watch-wait"
 EOF
 }
 
+ww_ledger_release() {
+setup_hb_stubs
+# watch-wait's ledger line goes where heartbeat's does: the end of the events section, never after "## Open
+# decisions" (L-YZB6), with heartbeat's writer even when WATCH_WAIT_HEARTBEAT is a stand-in
+ww="$work/ww-ledger"
+mkdir -p "$ww"
+printf '%s\n' '{"tasks": {"A": {"worktree": "/nowhere", "status": "running", "model": "claude-opus-5-5"}}}' > "$ww/watch.json"
+printf '# L\n\n## Events\n\n- 01:00 launched A\n\n## Decisions log\n\n- d\n\n## Open decisions\n\n- ask\n' > "$ww.md"
+setup_ww_hb
+echo act > "$work/ww-mode"; : > "$work/ww-calls"
+WATCH_WAIT_HEARTBEAT="$work/ww-hb" "$scripts/watch-wait" "$ww" --every 0.15 --max 30 --now >/dev/null
+test "$(sed 's/^- [0-9][0-9]:[0-9][0-9] watch-wait: woke after .*/WW/' "$ww.md")" = \
+  "$(printf '# L\n\n## Events\n\n- 01:00 launched A\nWW\n\n## Decisions log\n\n- d\n\n## Open decisions\n\n- ask')"
+printf '# L\n\n## Open decisions\n\n- ask\n' > "$ww.md"
+echo idle > "$work/ww-mode"; : > "$work/ww-calls"
+WATCH_WAIT_HEARTBEAT="$work/ww-hb" "$scripts/watch-wait" "$ww" --every 0.15 --max 0.3 --now >/dev/null
+test "$(sed 's/^- [0-9][0-9]:[0-9][0-9] watch-wait: nothing new to act on .*/WW/' "$ww.md")" = "$(printf '# L\n\n## Events\n\nWW\n\n## Open decisions\n\n- ask')"
+# release (L-YTUQ), through the real heartbeat: the last tasks all waiting for a merge window wake watch-wait
+# with a release line (once, not again within 30 minutes); a task still running keeps it asleep
+rel="$work/ww-release"
+mkdir -p "$rel/usage"
+printf '%s\n' '{"t": "2026-11-11T01:46:00+02:00", "providers": {"claude": {"windows": {"weekly": {"used": 22.0}}}}}' > "$rel/usage/providers.jsonl"
+printf '# L\n\n## Events\n\n## Open decisions\n\n- ask\n' > "$rel.md"
+printf '%s\n' '{"host": "claude-code", "queued": [], "tasks": {"A": {"status": "ready", "ready_reason": "waiting for merge window"}, "B": {"status": "running"}}}' > "$rel/watch.json"
+out=$(HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/watch-wait" "$rel" --every 0.15 --max 0.4 --now)
+case "$out" in *"nothing new to act on"*) ;; *) echo "watch-wait release beside a running task: $out"; exit 1;; esac
+case "$out" in *"release "*) echo "watch-wait release beside a running task: $out"; exit 1;; esac
+printf '%s\n' '{"host": "claude-code", "queued": [], "tasks": {"A": {"status": "ready", "ready_reason": "waiting for merge window"}, "B": {"status": "merged"}}}' > "$rel/watch.json"
+out=$(HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/watch-wait" "$rel" --every 0.15 --max 30 --now)
+case "$out" in *"act on heartbeat's lines below (1 new of 1)"*"release A: every task left to finish waits for a merge window"*) ;; *) echo "watch-wait release: $out"; exit 1;; esac
+out=$(HEARTBEAT_RUN_WATCH="$work/hb-watch-quiet" "$scripts/watch-wait" "$rel" --every 0.15 --max 0.4 --now)
+case "$out" in *"nothing new to act on"*) ;; *) echo "watch-wait release again: $out"; exit 1;; esac
+test "$(grep -c 'watch-wait: ' "$rel.md")" -eq 3 && test "$(tail -n 1 "$rel.md")" = "- ask"
+}
+
 section_watch_wait() {
 subjobs=""
 start_subjob ww_core ww_sub_core
@@ -8582,6 +8812,22 @@ test "$status" -eq 64 && grep -q 'no command given' "$work/detach.err"
 status=0
 "$scripts/detach" "$work/no-such-command" >"$work/detach.out" 2>"$work/detach.err" || status=$?
 test "$status" -eq 127 && test ! -s "$work/detach.out" && grep -q "can't start $work/no-such-command" "$work/detach.err"
+# --stderr <file> appends the command's errors there (its output still goes nowhere), with or without a handoff
+# file; no file is a usage error, one it can't open says so (L-VQXP)
+printf 'earlier\n' > "$work/detach-err.log"
+pid=$("$scripts/detach" --stderr "$work/detach-err.log" sh -c 'echo out; echo "boom: Traceback" >&2')
+case "$pid" in ''|*[!0-9]*) echo "detach --stderr printed: $pid"; exit 1;; esac
+pid=$(DETACH_HANDOFF_FILE="$work/detach-handoff.json" "$scripts/detach" --stderr="$work/detach-err.log" -- sh -c 'echo "second" >&2')
+tries=0
+until [ "$(grep -c . "$work/detach-err.log")" -ge 3 ]; do tries=$((tries + 1)); test "$tries" -lt 50; sleep 0.1; done
+test "$(sort "$work/detach-err.log" | tr '\n' '|')" = "boom: Traceback|earlier|second|"
+grep -q "\"new_pid\": $pid" "$work/detach-handoff.json"
+status=0
+"$scripts/detach" --stderr >/dev/null 2>"$work/detach.err" || status=$?
+test "$status" -eq 64 && grep -q -- '--stderr needs a file' "$work/detach.err"
+status=0
+"$scripts/detach" --stderr "$work/no-such-folder/err.log" true >"$work/detach.out" 2>"$work/detach.err" || status=$?
+test "$status" -eq 73 && test ! -s "$work/detach.out" && grep -q "can't open $work/no-such-folder/err.log" "$work/detach.err"
 }
 
 run_charts_efficiency() {

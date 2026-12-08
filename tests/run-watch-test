@@ -354,6 +354,120 @@ def sc_vm_pmset():
         stop_procs(tracked)
 
 
+def sc_vm_lease():
+    """VMs and the vm lease (L-WVNW): while an active task holds it, a VM is that task's (a reminder, never a
+    finding); once none does, each VM is said once by its name (-name, its disk image's folder or bundle, else its
+    program), and the same VM restarted under a new process ID is a reminder. Stand-in processes, no real VM."""
+    sub = os.path.join(work, "sc-vm-lease")
+    vm_run = os.path.join(sub, "vm-run")
+    bin_dir = os.path.join(sub, "bin")
+    wt = os.path.join(sub, "wt-v")
+    for d in (vm_run, bin_dir, wt, os.path.join(vm_run, "locks")):
+        os.makedirs(d, exist_ok=True)
+    fake_path = os.path.join(sub, "fake.json")
+    vz = "/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine"
+    t0 = time.time() - 120
+    fake = {
+        "4000001": {"ppid": 1, "start": t0, "args": vz, "path": vz, "files": ["/Users/someone/.lume/devbox/disk.img"]},
+        "4000002": {"ppid": 1, "start": t0, "args": "qemu-system-aarch64 -name guest=builder,debug-threads=on -m 2048",
+                    "path": "/opt/q/bin/qemu-system-aarch64", "files": []},
+    }
+
+    def save_fake():
+        with open(fake_path, "w") as f:
+            json.dump(fake, f)
+
+    fake_ps = os.path.join(bin_dir, "fake-ps")
+    with open(fake_ps, "w") as f:
+        f.write(
+            f"#!{sys.executable}\n"
+            "import json, subprocess, sys, time\n"
+            f"fake = json.load(open({fake_path!r}))\n"
+            "argv = sys.argv[1:]\n"
+            "joined = ' '.join(argv)\n"
+            "if 'rss=' in joined and '-p' in argv and argv[argv.index('-p') + 1] in fake:\n"
+            "    print(2 * 1024 * 1024)\n"
+            "    sys.exit(0)\n"
+            "out = subprocess.run(['/bin/ps'] + argv, capture_output=True, text=True)\n"
+            "sys.stdout.write(out.stdout)\n"
+            "if argv[:1] == ['-axww']:\n"
+            "    for pid, p in fake.items():\n"
+            "        if 'lstart=' in joined:\n"
+            "            print(f\"{pid} {p['ppid']} 0.0 0:00.00 {time.strftime('%a %b %d %H:%M:%S %Y', time.localtime(p['start']))} {p['args']}\")\n"
+            "        elif 'comm=' in joined:\n"
+            "            print(f\"{pid} {p['path']}\")\n"
+            "sys.exit(out.returncode)\n"
+        )
+    os.chmod(fake_ps, 0o755)
+    fake_lsof = os.path.join(bin_dir, "fake-lsof")
+    with open(fake_lsof, "w") as f:
+        f.write(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"fake = json.load(open({fake_path!r}))\n"
+            "pid = sys.argv[sys.argv.index('-p') + 1]\n"
+            "print('p' + pid)\n"
+            "for name in fake.get(pid, {}).get('files', []):\n"
+            "    print('n' + name)\n"
+        )
+    os.chmod(fake_lsof, 0o755)
+    watch = {"started": stamp(time.time() - 3 * 3600), "queued": [],
+             "tasks": {"V": {"worktree": wt, "status": "running"}, "M": {"worktree": wt, "status": "merged"}}}
+    with open(os.path.join(vm_run, "watch.json"), "w") as f:
+        json.dump(watch, f)
+
+    def lease_vm(owner, seconds):
+        with open(os.path.join(vm_run, "locks", "state.json"), "w") as f:
+            json.dump({"leases": {"vm": [{"owner": owner, "slots": 1, "expires": time.time() + seconds, "since": time.time()}]}}, f)
+
+    env = base_env(sub, RUN_WATCH_PS=fake_ps, RUN_WATCH_LSOF=fake_lsof)
+    reminder = re.compile(r": still running(, [^:]*)?$")
+
+    def vm_lines():
+        return [l for l in run_watch(vm_run, env) if l.startswith("vm ")]
+
+    save_fake()
+    lease_vm("V", 600)   # V, running, holds the vm lease: both VMs are its own
+    held = vm_lines()
+    assert len(held) == 2 and all(reminder.search(l) and "V holds the vm lease" in l for l in held), held
+    lease_vm("runB-V", 600)   # a run's prefix before the task's ID is still the task
+    held = vm_lines()
+    assert len(held) == 2 and all(reminder.search(l) and "V holds the vm lease" in l for l in held), held
+
+    lease_vm("V", -5)   # V's lease is over: each VM still running is a leftover, said once by its name
+    first = vm_lines()
+    named = {l.split(":", 1)[0] for l in first}
+    assert named == {"vm 4000001 devbox", "vm 4000002 builder"}, first
+    assert all(not reminder.search(l) and "no task of the run holds the vm lease" in l for l in first), first
+    again = vm_lines()
+    assert len(again) == 2 and all(reminder.search(l) for l in again), again
+
+    # devbox restarted under a new process ID: the same VM, a reminder, not a new wake
+    fake["4000011"] = dict(fake.pop("4000001"), start=time.time() - 30)
+    save_fake()
+    restarted = vm_lines()
+    assert any(l.startswith("vm 4000011 devbox: still running") for l in restarted), restarted
+    assert all(reminder.search(l) for l in restarted), restarted
+
+    # a merged task's lease isn't an active task's: a new VM (no name, no disk) is still said, by its program
+    lease_vm("M", 600)
+    fake["4000003"] = {"ppid": 1, "start": time.time() - 30, "args": "vfkit --cpus 2", "path": "/opt/v/vfkit", "files": []}
+    save_fake()
+    merged = vm_lines()
+    new = [l for l in merged if not reminder.search(l)]
+    assert len(new) == 1 and new[0].startswith("vm 4000003 vfkit:"), merged
+    state = json.load(open(os.path.join(vm_run, "run-watch.state.json")))
+    assert isinstance(state.get("vms"), dict) and set(state["vms"]) == {
+        "disk:/Users/someone/.lume/devbox/disk.img", "name:builder", "exe:/opt/v/vfkit"}, state.get("vms")
+
+    # a state from before 5.37 (one key per process) carries over: no new line for a VM already told
+    os.remove(os.path.join(vm_run, "run-watch.state.json"))
+    with open(os.path.join(vm_run, "run-watch.state.json"), "w") as f:
+        json.dump({"vms": [f"4000011@{int(fake['4000011']['start'])}"]}, f)
+    old = vm_lines()
+    assert any(l.startswith("vm 4000011 devbox: still running") for l in old), old
+
+
 def sc_core_hangs():
     """Core hangs/idle/approval/quiet/hog/disk/swap/dialog/keep-awake/sampler/times/samples scenario."""
     sub = os.path.join(work, "sc-core")
@@ -2223,6 +2337,7 @@ def main():
 
     scenarios = [
         sc_core_hangs,
+        sc_vm_lease,
         sc_next_run_a,
         sc_next_run_b,
         sc_next_run_c,

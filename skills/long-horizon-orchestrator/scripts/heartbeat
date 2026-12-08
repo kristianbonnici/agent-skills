@@ -64,8 +64,19 @@ sampler's last readings
 provider-usage call (about 20 seconds, no model tokens); --no-live never reads live, a Fable task's
 budget included. Without readings either way it says so.
 
-It appends "- HH:MM heartbeat: <the summary>" to the ledger (<run directory>.md) unless
---no-ledger. It passes RUN_WATCH_DEFER_ACK to run-watch (using HEARTBEAT_DEFER_ACK when set by
+When every task left to finish is "ready" with "ready_reason": "waiting for merge window" in watch.json
+and none is running, paused or pending, "queued" is empty (or absent) and the run isn't finishing, it
+prints
+
+  release <task>[, <task> ...]: …     release them now, not at the next merge window (SKILL.md's finish rule)
+
+which makes the wake not idle.
+
+It adds "- HH:MM heartbeat: <the summary>" to the ledger (<run directory>.md) unless --no-ledger, at the
+end of its last events section (a heading whose title has the word "events": "## Events", "### Round 2
+Events"), never after whatever section happens to be last ("## Open decisions"); with none, it first
+makes "## Events" just before "## Decisions log", else before "## Open decisions", else at the end.
+scripts/watch-wait adds its lines the same way, with add_to_ledger here. It passes RUN_WATCH_DEFER_ACK to run-watch (using HEARTBEAT_DEFER_ACK when set by
 watch-wait, else a private temporary folder) so local one-time lines stay pending until printed and
 acknowledged. It exits 0, or 2 for a usage error. For tests, HEARTBEAT_RUN_WATCH and
 HEARTBEAT_PROVIDER_USAGE replace the two scripts it runs, HEARTBEAT_PS the ps it lists processes with,
@@ -1295,6 +1306,105 @@ def parse_iso(s):
         return None
 
 
+# Where heartbeat's and watch-wait's ledger lines go (L-YZB6): under the run's events, never after
+# whatever section the ledger happens to end with (an "Open decisions" list the report gathers).
+LEDGER_HEADING = re.compile(r"^(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$")
+FENCE = re.compile(r"^[ \t]{0,3}(```|~~~)")
+
+
+def ledger_place(lines: list) -> tuple:
+    """(index, heading): where a line goes among the ledger's lines (each with its newline), and the heading
+    to make there first, or None. The end of the last events section (a heading of level 2 or more whose title
+    has the word "events", up to the next heading of its level or higher), after its last line that isn't
+    blank; with none, a new "## Events" before "## Decisions log", else before "## Open decisions", else at the end."""
+    heads, fenced = [], False
+    for i, l in enumerate(lines):
+        if FENCE.match(l):
+            fenced = not fenced
+            continue
+        m = None if fenced else LEDGER_HEADING.match(l.rstrip("\r\n"))
+        if m:
+            heads.append((i, len(m.group(1)), m.group(2).casefold()))
+    events = [h for h in heads if h[1] >= 2 and re.search(r"\bevents\b", h[2])]
+    if events:
+        i, level, _ = events[-1]
+        end = next((j for j, lv, _ in heads if j > i and lv <= level), len(lines))
+        while end > i + 1 and not lines[end - 1].strip():
+            end -= 1
+        return end, None
+    for title in ("decisions log", "open decisions"):
+        anchor = next((j for j, lv, t in heads if lv == 2 and t == title), None)
+        if anchor is not None:
+            return anchor, "## Events"
+    return len(lines), "## Events"
+
+
+def add_to_ledger(ledger: str, line: str, tries: int = 5) -> None:
+    """Adds line to the ledger where ledger_place says. At the end of the file it appends; elsewhere it writes
+    a whole new copy and swaps it in only if the ledger didn't change meanwhile (the orchestrator edits it too),
+    trying again if it did. Raises OSError when it can't."""
+    for _ in range(tries):
+        before = os.stat(ledger)
+        with open(ledger, encoding="utf-8", newline="") as fh:
+            text = fh.read()
+        lines = text.splitlines(keepends=True)
+        at, heading = ledger_place(lines)
+        if at == len(lines):
+            block = ([f"{heading}\n", "\n"] if heading else []) + [f"{line}\n"]
+            lead = "\n" if text and not text.endswith("\n") else ""
+            if heading and text.strip() and lines and lines[-1].strip():
+                lead += "\n"
+            with open(ledger, "a", encoding="utf-8") as fh:
+                fh.write(lead + "".join(block))
+            return
+        if at > 0 and not lines[at - 1].endswith("\n"):
+            lines[at - 1] += "\n"
+        if heading:
+            block = (["\n"] if at > 0 and lines[at - 1].strip() else []) + [f"{heading}\n", "\n", f"{line}\n", "\n"]
+        else:
+            block = [f"{line}\n"]
+        fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(ledger)}.", suffix=".tmp", dir=os.path.dirname(ledger) or ".")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+                fh.write("".join(lines[:at] + block + lines[at:]))
+                os.fchmod(fh.fileno(), stat.S_IMODE(before.st_mode))
+            now = os.stat(ledger)
+            if (now.st_ino, now.st_size, now.st_mtime_ns) != (before.st_ino, before.st_size, before.st_mtime_ns):
+                os.remove(tmp)
+                continue   # changed while it was read: read it again
+            os.replace(tmp, ledger)
+            return
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+    raise OSError(f"{ledger} kept changing while the line was added")
+
+
+NOT_TO_RUN = {"merged", "ready", "blocked", "failed", "stopped", "parked", "cancelled"}   # run-watch's DONE
+MERGE_WINDOW_WAIT = "waiting for merge window"
+
+
+def release_line(watch: dict):
+    """The release line (L-YTUQ), or None: every task left to finish is "ready" with "ready_reason": "waiting for
+    merge window", none is running, paused or pending, nothing is queued and the run isn't finishing, so no other
+    task will merge before them and the next window only costs time."""
+    if watch.get("finishing") or watch.get("finished"):
+        return None
+    queued = watch.get("queued", [])
+    if not isinstance(queued, list) or queued:
+        return None   # tasks still to launch (or a list it can't read): the cadence still batches
+    tasks = {t: v for t, v in (watch.get("tasks") or {}).items() if isinstance(v, dict)} if isinstance(watch.get("tasks"), dict) else {}
+    waiting = sorted(t for t, v in tasks.items() if str(v.get("status", "running")) == "ready"
+                     and str(v.get("ready_reason") or "").strip().casefold() == MERGE_WINDOW_WAIT)
+    if not waiting or any(str(v.get("status", "running")) not in NOT_TO_RUN for v in tasks.values()):
+        return None
+    return (f"release {', '.join(waiting)}: every task left to finish waits for a merge window, and none runs, "
+            "waits or is queued: release them now (each its merge follow-up, through the merge lease), not at the next window")
+
+
 def main(argv):
     args = [a for a in argv if not a.startswith("--")]
     flags = {a for a in argv if a.startswith("--")}
@@ -1536,8 +1646,9 @@ def main(argv):
         usage_line, limits = usage(run_dir, live, marks, usage_delivered, usage_observed, usage_windows, fable and live)
         bits.append(usage_line)
         summary = ". ".join(bits) + "."
-        flagged += pending + limits
-        watch_lines += pending + limits
+        release = [l for l in (release_line(watch),) if l]
+        flagged += pending + limits + release
+        watch_lines += pending + limits + release
         if dialogs and not any(l.startswith("dialog") for l in flagged):
             flagged.append(f"dialog: {dialogs} password dialog(s) on the screen")
             watch_lines.append(flagged[-1])
@@ -1612,9 +1723,8 @@ def main(argv):
             ledger = run_dir.rstrip("/") + ".md"
             if os.path.isfile(ledger):
                 try:
-                    with open(ledger, "a", encoding="utf-8") as fh:
-                        note = f" Flags: {len(flagged)}." if flagged else ""
-                        fh.write(f"- {now} heartbeat: {summary}{note}\n")
+                    note = f" Flags: {len(flagged)}." if flagged else ""
+                    add_to_ledger(ledger, f"- {now} heartbeat: {summary}{note}")
                 except OSError as e:
                     print(f"note: couldn't add to the ledger: {e}")
         return 0

@@ -84,9 +84,15 @@ Each line starts with a word saying what it is:
                    in 20 seconds at most (while disk only stays low, every 10 minutes at most); swap
                    above 20 GB
   dialog           a password dialog (the system's SecurityAgent, by its path) is up
-  vm <pid>         (first seen; later wakes say "still running") a virtual machine process started since the run began (Virtualization.framework's
+  vm <pid> <name>  a virtual machine process started since the run began (Virtualization.framework's
                    VirtualMachine service, as Lume, Tart, UTM and cua sb use, QEMU, vfkit, krunkit, Docker's), with
-                   its memory: the finish stops each one the run started
+                   its memory: the finish stops each one the run started. While an active task of the run (a
+                   status that runs again) holds the vm lease (the lease folder's locks/state.json: watch.json's
+                   "leases", else the run directory), every VM is that task's: "still running, …, <task> holds the
+                   vm lease", a reminder. Once none does, each is said once by its name (QEMU's -name, the
+                   `run <name>` of the lume, tart or other tool that started it, the disk image it holds open
+                   per lsof, else its program's path), so a VM restarted under a new process ID is a reminder
+                   ("still running"), not a new finding, until its name is unseen for an hour
   slept <from> <to> (<reason>)   (once each) where the Mac slept since the run began, from pmset's log: a
                    sleep something asked for passes caffeinate -i, and tasks then run only in dark wakes;
                    also added to times.log. "slept <from> -" says this wake is itself a dark wake
@@ -158,7 +164,7 @@ printed, and each SSH-reached computer's summary for the heartbeat), and adds th
 times.log, so one that couldn't be added is added next time). Over SSH it writes the same files (and its lock) in the run directory there, nothing else. It exits 0 (2 for a
 usage error), whether or not it printed anything. For tests, RUN_WATCH_HANG_MINUTES,
 RUN_WATCH_QUIET_MINUTES, RUN_WATCH_HOG_MINUTES, RUN_WATCH_CLEANUP_MINUTES, RUN_WATCH_CLEANUP_REMIND_SECONDS,
-RUN_WATCH_SAMPLE_SECONDS, RUN_WATCH_CALL_START_SECONDS, RUN_WATCH_PS, RUN_WATCH_IOREG,
+RUN_WATCH_SAMPLE_SECONDS, RUN_WATCH_CALL_START_SECONDS, RUN_WATCH_PS, RUN_WATCH_LSOF (the lsof a VM's disk is read with), RUN_WATCH_IOREG,
 RUN_WATCH_SWAP_GB, RUN_WATCH_PMSET, RUN_WATCH_DISK_FREE_GB, RUN_WATCH_DISK_BUDGET_SECONDS, RUN_WATCH_RESIZE_SECONDS and RUN_WATCH_GROWTH_MB change its thresholds and
 inputs, RUN_WATCH_SSH_SECONDS the SSH check's time limit, RUN_WATCH_COMPUTER this computer's name,
 RUN_WATCH_INVOCATION the heartbeat's ID for the run (kept with each other computer's reading),
@@ -238,6 +244,14 @@ DIALOG = "SecurityAgent"
 DIALOG_PATH = "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent"
 # virtual machine processes: Virtualization.framework (Lume, Tart, UTM, cua sb), QEMU, vfkit and krunkit (Podman)
 VM_EXE = re.compile(r"(Virtualization\.VirtualMachine|^qemu-system|^vfkit$|^krunkit$|com\.docker\.virtualization)")
+# a VM's name, so one restarted (a new process ID) is the same VM: QEMU's -name, the `run <name>` of the tool
+# that started it, else the disk image it holds open (inside a .utm or similar bundle: the bundle's name)
+VM_NAME_ARG = re.compile(r"(?:^|\s)--?name[ =](?:guest=)?([^\s,]+)")
+VM_TOOLS = {"lume", "tart", "limactl", "colima", "utmctl", "cua"}
+VM_RUN_ARG = re.compile(r"(?:^|\s)(?:run|start)\s+(?:--?\S+\s+)*?([^-\s]\S*)")
+VM_DISK = re.compile(r"\.(img|raw|qcow2|vmdk|vhdx?|asif)$", re.I)
+VM_BUNDLE = re.compile(r"\.(utm|vm|bundle|pvm|vmwarevm)$", re.I)
+VM_FORGET_S = 3600   # a VM name not seen this long is new again when it comes back
 
 
 def now() -> float:
@@ -1034,6 +1048,54 @@ def common_dir(path: str) -> str | None:
 DONE = {"merged", "ready", "blocked", "failed", "stopped", "parked", "cancelled"}   # statuses that won't run again
 
 
+def lease_owner_is(owner: str, task: str) -> bool:
+    """Whether a lease owner names the task: the task ID, maybe after a run's prefix ("runB-T3")."""
+    return re.search(rf"(^|[^A-Za-z0-9]){re.escape(task)}($|-)", owner) is not None
+
+
+def vm_lease_holders(watch: dict, run_dir: str) -> list:
+    """The run's active tasks (a status that runs again) holding the vm lease now, from the lease folder's state
+    (watch.json's "leases", else the run directory): a VM then is that task's, not a leftover (L-WVNW). A state it
+    can't read holds nothing, so a VM is still reported."""
+    raw = load_json(os.path.join(os.path.expanduser(str(watch.get("leases") or run_dir)), "locks", "state.json"))
+    held = raw.get("leases", {}).get("vm") if isinstance(raw, dict) and isinstance(raw.get("leases"), dict) else None
+    tasks = {k: v for k, v in (watch.get("tasks") or {}).items() if isinstance(v, dict)} if isinstance(watch.get("tasks"), dict) else {}
+    active = [t for t, v in tasks.items() if str(v.get("status", "running")) not in DONE]
+    holders = set()
+    for lease in held if isinstance(held, list) else []:
+        if not isinstance(lease, dict):
+            continue
+        expires = lease.get("expires")
+        if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires <= now():
+            continue   # over
+        holders.update(t for t in active if lease_owner_is(str(lease.get("owner", "")), t))
+    return sorted(holders)
+
+
+def vm_identity(pid: int, p: dict, procs: dict) -> tuple:
+    """(key, name) of a VM process, the same across its restarts: its -name, the name its tool runs it by, the disk
+    image it holds open (key: the image's path), else its program's path (every such VM one key)."""
+    m = VM_NAME_ARG.search(p.get("args", ""))
+    if m:
+        return f"name:{m.group(1)}", m.group(1)
+    up, hops = p.get("ppid"), 0
+    while isinstance(up, int) and up > 1 and up in procs and hops < 5:
+        q = procs[up]
+        m = VM_RUN_ARG.search(q.get("args", "")) if exe(q) in VM_TOOLS else None
+        if m:
+            return f"name:{m.group(1)}", m.group(1)
+        up, hops = q.get("ppid"), hops + 1
+    out = run([os.environ.get("RUN_WATCH_LSOF", "lsof"), "-n", "-P", "-p", str(pid), "-Fn"], timeout=10)
+    for line in out.splitlines():
+        path = line[1:] if line.startswith("n/") else ""
+        if VM_DISK.search(path):
+            parts = path.split("/")
+            bundle = next((VM_BUNDLE.sub("", d) for d in reversed(parts[:-1]) if VM_BUNDLE.search(d)), None)
+            return f"disk:{path}", bundle or (parts[-2] if len(parts) > 2 and parts[-2] else parts[-1])
+    where = p.get("path") or exe(p)
+    return f"exe:{where}", exe(p)
+
+
 def next_run_line(watch: dict, run_dir: str) -> str | None:
     """watch.json's "next_run": {"thread", "environmentId"?, "repo", "needs"?: ["screen", "gpu"], "leases"?}: a
     run waiting to start after this one. Its line comes once nothing is queued ("queued" is empty), no task is
@@ -1089,7 +1151,7 @@ def next_run_line(watch: dict, run_dir: str) -> str | None:
                 if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires <= t_now:
                     continue   # over (one whose end can't be read counts as held)
                 owner = str(lease.get("owner", ""))
-                if any(re.search(rf"(^|[^A-Za-z0-9]){re.escape(t)}($|-)", owner) for t in active):
+                if any(lease_owner_is(owner, t) for t in active):
                     return None
     return say.format(left=", ".join(active)) + " (none in its repository, none holding what it needs)"
 
@@ -1875,6 +1937,10 @@ def main(argv: list[str]) -> int:
         summary["keep_awake"] = "up"
     elif as_computer is not None and not finishing:   # every other computer of a run keeps one (computers.md section 3)
         lines.append(f"keep-awake: none recorded in {os.path.join(run_dir, 'keep-awake.pid')} there: start one there with scripts/detach and record its pid in that file")
+    usage_dir = os.path.join(run_dir, "usage")   # the sampler's folder, never the run directory (L-5P26)
+    restart_sampler = (f"start it again on {usage_dir} (the run's usage folder, not the run directory): <skill folder>/scripts/detach "
+                       f"--stderr {os.path.join(usage_dir, 'sampler.err')} <skill folder>/scripts/usage-sampler "
+                       f"{'--machine-only ' if as_computer is not None else ''}{usage_dir}, and record its pid")
     sampler_pid = watch.get("sampler_pid")
     if not isinstance(sampler_pid, int):
         try:
@@ -1886,11 +1952,11 @@ def main(argv: list[str]) -> int:
         if "usage-sampler" not in procs.get(sampler_pid, {}).get("args", ""):
             summary["sampler"] = "DOWN"
             if not finishing:
-                lines.append(f"sampler: the usage sampler (pid {sampler_pid}) isn't running: start it again with scripts/detach on the same folder and record its pid")
+                lines.append(f"sampler: the usage sampler (pid {sampler_pid}) isn't running: {restart_sampler}")
     elif not finishing and os.path.exists(machine) and t_now - os.path.getmtime(machine) > 180:
         summary["sampler"] = "DOWN"
         lines.append(f"sampler: the usage sampler's last sample is {(t_now - os.path.getmtime(machine)) / 60:.0f} min old: "
-                     "start it again on the same folder with scripts/detach and record its pid")
+                     f"{restart_sampler}")
 
     # The orchestrator's own computer: the owner's settings since the snapshot, a run waiting to start after
     # this one, and the watcher.
@@ -1943,21 +2009,45 @@ def main(argv: list[str]) -> int:
         state["leftovers"] = sorted(still)
 
     # Virtual machines started since the run began (L-FPUP): they run under a daemon, so their command
-    # lines name neither the run nor a worktree, and nothing else would see one left running.
-    vms, vms_told = [], set(state.get("vms", []))
-    for pid, p in sorted(procs.items()):
-        if p["start"] < started or not VM_EXE.search(exe(p)):
-            continue
+    # lines name neither the run nor a worktree, and nothing else would see one left running. While a task
+    # of the run holds the vm lease, they are its own (a reminder, never a wake); once none does, each VM
+    # still running is a leftover, said once by its name, so a VM restarted under a new process ID isn't
+    # new (L-WVNW).
+    vm_procs = {pid: p for pid, p in sorted(procs.items()) if p["start"] >= started and VM_EXE.search(exe(p))}
+    raw_told = state.get("vms")
+    told = ({k: v for k, v in raw_told.items() if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)}
+            if isinstance(raw_told, dict) else {})
+    old_keys = set(raw_told) if isinstance(raw_told, list) else set()   # before 5.37: one key per process (pid@start)
+
+    def vm_memory(pid: int) -> str:
         rss = run([os.environ.get("RUN_WATCH_PS", "ps"), "-o", "rss=", "-p", str(pid)]).strip()
-        gb = f"{int(rss) / 1024 ** 2:.1f} GB" if rss.isdigit() else "memory unknown"
-        if key(pid, p) in vms_told:   # seen before: a reminder, not a new finding
-            vms.append(f"vm {pid} {short(exe(p), 50)}: still running, {gb}")
-            continue
-        vms_told.add(key(pid, p))
-        vms.append(f"vm {pid} {short(exe(p), 50)}: {gb}, started {hm(p['start'])}, since the run began: note which task uses it, "
-                   "and stop it at the finish once none does (lume stop, cua sb stop, docker stop, by its name)")
+        return f"{int(rss) / 1024 ** 2:.1f} GB" if rss.isdigit() else "memory unknown"
+
+    vms = []
+    holders = vm_lease_holders(watch, run_dir) if vm_procs else []
+    if holders:
+        for pid, p in vm_procs.items():
+            vms.append(f"vm {pid} {short(exe(p), 50)}: still running, {vm_memory(pid)}, "
+                       f"{', '.join(holders)} {'holds' if len(holders) == 1 else 'hold'} the vm lease")
+    else:
+        found = {}
+        for pid, p in vm_procs.items():
+            vkey, name = vm_identity(pid, p, procs)
+            found.setdefault(vkey, (re.sub(r"[\s:]+", "-", name) or "vm", []))[1].append(pid)
+            if key(pid, p) in old_keys:
+                told.setdefault(vkey, t_now)
+        for vkey, (name, pids) in found.items():
+            pid, others = pids[0], pids[1:]
+            also = f" (with {', '.join(map(str, others))})" if others else ""
+            if vkey in told:   # seen before, maybe under another process ID: a reminder, not a new finding
+                vms.append(f"vm {pid} {short(name, 50)}{also}: still running, {vm_memory(pid)}")
+            else:
+                vms.append(f"vm {pid} {short(name, 50)}{also}: {vm_memory(pid)}, started {hm(procs[pid]['start'])}, since the run "
+                           "began, and no task of the run holds the vm lease: note which task used it, and stop it at the finish "
+                           f"once none does (lume stop, cua sb stop, docker stop, by its name: {short(name, 50)})")
+            told[vkey] = t_now
     lines.extend(vms)
-    state["vms"] = sorted(k for k in vms_told if int(k.split("@")[0]) in procs)
+    state["vms"] = {k: v for k, v in told.items() if t_now - v < VM_FORGET_S}
 
     # Where the Mac slept (L-KXSC): caffeinate -i stops only idle sleep, so a sleep something asked for
     # (an automation, the Sleep menu) passes it, and tasks then run only in dark wakes of a few minutes.

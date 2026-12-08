@@ -23,6 +23,13 @@ Each line is one JSON object with "t", the local time in ISO 8601 with its offse
 window is {"used": percent, "resets_at": UTC time}, plus "reset": true when the window has reset
 since the harness last wrote it (its use is then near zero again). A machine measure whose command
 failed (ps, vm_stat) is null in that line, never a zero; a write that fails is logged and sampling goes on.
+So does any other error in a sample or a reading: its traceback goes to standard error (run it with
+`detach --stderr <folder>/sampler.err` to keep it) and its message, with the time, to sampler.log, once
+for each new error, and the next sample comes on time.
+
+<folder> is the run's usage folder, <run directory>/usage, never the run directory itself: a folder
+that holds a run's watch.json, a usage/ folder, or run.json with briefs/, is refused (exit 2, nothing
+written there), naming the usage folder to give instead.
 
 Readings of the subscriptions run in a thread of their own, one at a time (a reading still going
 when the next is due is skipped), so a slow live reading never holds up the Mac's samples. Only one
@@ -60,6 +67,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from datetime import datetime
 
 MACHINE_EVERY = float(os.environ.get("USAGE_SAMPLER_MACHINE_EVERY", 30))
@@ -179,8 +187,12 @@ class Reader:
     def start(self, live):
         if not self.lock.acquire(blocking=False):
             return False  # a reading is still going: skip this one
-        self.thread = threading.Thread(target=self._read, args=(live,), daemon=True)
-        self.thread.start()
+        try:
+            self.thread = threading.Thread(target=self._read, args=(live,), daemon=True)
+            self.thread.start()
+        except BaseException:
+            self.lock.release()   # never left held, or no reading would start again
+            raise
         return True
 
     def _read(self, live):
@@ -208,6 +220,8 @@ class Reader:
             self.last = entry
         except OSError:
             pass
+        except Exception as error:   # a reading it can't make sense of must not end the readings to come
+            failed(os.path.dirname(self.path), "reading", error)
         finally:
             self.child = None
             self.lock.release()
@@ -244,6 +258,41 @@ def append(path, record):
 def log(folder, text):
     with open(os.path.join(folder, "sampler.log"), "a") as f:
         f.write(f"{now()} {text}\n")
+
+
+LAST_FAILURE = {}
+
+
+def failed(folder, what, error):
+    """An unexpected error in a sample or a reading: its traceback on standard error, and its message with the
+    time in sampler.log, once for each new error of that kind (a lasting fault doesn't fill the log)."""
+    text = f"{type(error).__name__}: {error}"
+    try:
+        print(f"{now()} usage-sampler: {what} failed, going on:", file=sys.stderr)
+        traceback.print_exception(type(error), error, error.__traceback__, file=sys.stderr)
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+    if LAST_FAILURE.get(what) == text:
+        return
+    LAST_FAILURE[what] = text
+    try:
+        log(folder, f"{what} failed, going on: {text}")
+    except OSError:
+        pass
+
+
+def run_root(folder):
+    """Why folder is a run directory rather than its usage folder, or None: it holds the run's watch.json,
+    a usage/ folder, or run.json beside briefs/ (another computer's run directory)."""
+    has = lambda name: os.path.exists(os.path.join(folder, name))
+    if has("watch.json"):
+        return "it holds the run's watch.json"
+    if os.path.isdir(os.path.join(folder, "usage")):
+        return "it holds a usage folder"
+    if has("run.json") and os.path.isdir(os.path.join(folder, "briefs")):
+        return "it holds run.json and briefs"
+    return None
 
 
 def run_start(folder):
@@ -310,6 +359,11 @@ def main():
         raise SystemExit(__doc__)
     folder = args[0]
     script = args[1] if len(args) > 1 else os.path.join(os.path.dirname(os.path.realpath(__file__)), "provider-usage")
+    why = run_root(folder)
+    if why:   # sampling into the run directory scatters its JSONL beside the ledger's files, and the charts miss it
+        print(f"usage-sampler: {folder} is a run directory ({why}), not its usage folder: give "
+              f"{os.path.join(folder.rstrip('/') or '/', 'usage')} instead", file=sys.stderr)
+        return 2
     if last:
         return final(folder, script, machine_only)
     os.makedirs(folder, exist_ok=True)
@@ -339,14 +393,19 @@ def main():
                     log(folder, f"machine sample failed, going on: {error}")
                 except OSError:
                     pass
-        if reader is None:
-            pass
-        elif last_live is None or start - last_live >= LIVE_EVERY:
-            if reader.start(live=True):
-                last_live = last_cached = start
-        elif start - last_cached >= CACHED_EVERY:
-            if reader.start(live=False):
-                last_cached = start
+        except Exception as error:   # nor may anything else one sample meets (an odd reading, a bug)
+            failed(folder, "machine sample", error)
+        try:
+            if reader is None:
+                pass
+            elif last_live is None or start - last_live >= LIVE_EVERY:
+                if reader.start(live=True):
+                    last_live = last_cached = start
+            elif start - last_cached >= CACHED_EVERY:
+                if reader.start(live=False):
+                    last_cached = start
+        except Exception as error:   # a reading that can't start (no thread left) is tried again when next due
+            failed(folder, "reading", error)
         stopping.wait(max(0.0, MACHINE_EVERY - (time.monotonic() - start)))
     if reader:
         reader.kill()

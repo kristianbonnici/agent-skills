@@ -29,7 +29,13 @@ for what a command that exited on its own left running in its group. The lease i
 once they are gone, and then only what "run" took: a lease the owner already held (an earlier
 acquire) goes back to the slots and the end time it had. A small watcher process, in a session of
 its own, ends the command's group if "run" itself is killed (SIGKILL), within seconds; the lease
-then runs out by itself.
+then runs out by itself. Neither signals a group whose ID may have been given out again: before each
+signal, the process with the group's ID must be the command, by the start time it had when the command
+began (ps's lstart, in the C locale and UTC); a process with that ID and another start time, or one
+whose start can't be read, means the command is gone and its ID reused (a keep-awake, a sampler), so
+nothing is signalled. With the command gone and nothing holding its ID, its group, while it has
+members, is still the command's (no ID is given out again while a group of that ID has members).
+$LEASE_PS replaces ps, for tests.
 
 Asking for --all again while holding fewer slots takes the missing ones, or waits for them like a
 first acquire; if the wait times out (75) the lease held so far stays as it was, not renewed.
@@ -116,6 +122,7 @@ READ_TIMEOUT_SECONDS = 3
 STOP_GRACE_SECONDS = 5
 LEASE_END_MARGIN_SECONDS = 2   # "run" stops its command this long before the lease runs out
 CPU = "cpu"                    # "run cpu": low priority and a cap on parallel jobs
+PS = os.environ.get("LEASE_PS") or "ps"
 CPU_NICE = 10
 DEFAULT_OWNER_HERE_SECONDS = 300
 SWIFT_WRAPPER = """#!/bin/sh
@@ -136,6 +143,36 @@ case "$1" in
 esac
 exec "$real" "$@"
 """
+
+
+# Who the command's process group is (L-VQXP), one copy for "run" and its watcher, which runs it too.
+IDENTITY = r'''
+def leader_start(pid, ps):
+    """Whether a process has this ID (a zombie too), and its start time as ps prints it in the C locale and
+    UTC, '' when ps can't say."""
+    import os, subprocess
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False, ""
+    except OSError:
+        pass   # another user's: it exists
+    try:
+        out = subprocess.run([ps, "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=10,
+                             env=dict(os.environ, LC_ALL="C", TZ="UTC")).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True, ""
+    return True, " ".join(out.split())
+
+
+def group_is_ours(pgid, start, ps):
+    """Whether process group pgid is still the one the command led, which started at start: a process with
+    that ID must have that start time (another start, or none ps can read, is the ID given out again); with
+    none, the group, while it has members, is the command's, since no ID is given out while a group holds it."""
+    present, now = leader_start(pgid, ps)
+    return bool(start) and (not present or now == start)
+'''
+exec(IDENTITY)
 
 
 class Unsupported(Exception):
@@ -695,7 +732,9 @@ def command(argv: list[str], usage: int) -> int:
 
     def end_command():
         leases.hold(args.resource, args.owner, need, 2 * STOP_GRACE_SECONDS + 5)   # held while it ends
-        end_group(process)
+        end_group(process, start)
+
+    start = ""
 
     try:
         try:
@@ -711,10 +750,11 @@ def command(argv: list[str], usage: int) -> int:
             except OSError as error:
                 print(f"lease: no watcher for the command ({error}); going on without", file=sys.stderr)
             try:
-                process = start(command_args, watch, env, nice)
+                process = start_command(command_args, watch, env, nice)
             except OSError as error:
                 print(f"lease: can't run {command_args[0]}: {error}", file=sys.stderr)
                 return 127
+            start = leader_start(process.pid, PS)[1]   # not reaped yet, so the ID is still the command's
             state["raise"] = True
             if state["pending"] is not None:
                 state["raise"] = False   # one stop is being handled; a second must not interrupt its cleanup
@@ -744,10 +784,10 @@ def command(argv: list[str], usage: int) -> int:
                     if left_behind:
                         print("lease: the command left processes running; ended them", file=sys.stderr)
                     end_command()
-            leases.give_back(args.resource, args.owner, prior)
         finally:
-            if watch:
-                watch.done()
+            if watch:   # the group is gone: the watcher stands down before the lease is given back, so a
+                watch.done()   # "run" killed later never has it signal an ID given out again since
+        leases.give_back(args.resource, args.owner, prior)
 
 
 # A watcher in a session of its own, with a pipe from "run". The command's own child process writes its
@@ -755,11 +795,13 @@ def command(argv: list[str], usage: int) -> int:
 # and the watcher doesn't know it), and "run" writes "done" once it has ended the command itself. If the
 # pipe closes before that, "run" was killed and couldn't clean up, so the watcher ends the group: SIGTERM,
 # a grace that never reaches past the lease's end (less a margin: nothing holds the slot any more, so
-# a waiter may take it then), then SIGKILL.
-WATCHER = r"""
+# a waiter may take it then), then SIGKILL. It notes the leader's start time when the group arrives (the
+# command's child, before its command, still runs) and signals only while group_is_ours says so.
+WATCHER = IDENTITY + r"""
 import os, signal, sys, time
 grace, ends, margin = (float(v) for v in sys.argv[1:4])
-pgid, pending = None, b""
+ps = sys.argv[4]
+pgid, start, pending = None, "", b""
 while True:
     chunk = os.read(0, 4096)
     if not chunk:
@@ -771,10 +813,13 @@ while True:
             sys.exit(0)
         if line.startswith(b"pgid "):
             pgid = int(line[5:])
+            start = leader_start(pgid, ps)[1]
 if pgid is None:
     sys.exit(0)
 wait = min(grace, ends - margin - time.time())
 for sig, seconds in ([(signal.SIGTERM, wait)] if wait > 0 else []) + [(signal.SIGKILL, 2)]:
+    if not group_is_ours(pgid, start, ps):
+        sys.exit(0)   # the command is gone and its ID given out again: never signal another program's group
     try:
         os.killpg(pgid, sig)
     except OSError:
@@ -789,7 +834,7 @@ for sig, seconds in ([(signal.SIGTERM, wait)] if wait > 0 else []) + [(signal.SI
 """
 
 
-def start(argv: list[str], watch: Watch | None, env: dict | None = None, nice: int = 0) -> subprocess.Popen:
+def start_command(argv: list[str], watch: Watch | None, env: dict | None = None, nice: int = 0) -> subprocess.Popen:
     """Starts the command in a session of its own, at least as nice as nice (env: its environment, else
     this one). With a watcher, the child hands it the process group (its own pid) before it runs the
     command, through a descriptor of the watcher's pipe."""
@@ -818,7 +863,7 @@ def start(argv: list[str], watch: Watch | None, env: dict | None = None, nice: i
 class Watch:
     def __init__(self, ends: float):
         self.process = subprocess.Popen([sys.executable, "-I", "-c", WATCHER, str(STOP_GRACE_SECONDS),
-                                         repr(ends), str(LEASE_END_MARGIN_SECONDS)],
+                                         repr(ends), str(LEASE_END_MARGIN_SECONDS), PS],
                                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                         start_new_session=True)
 
@@ -853,12 +898,24 @@ def group_alive(pgid: int) -> bool:
     return True
 
 
-def end_group(process: subprocess.Popen, grace: float = STOP_GRACE_SECONDS) -> None:
+def end_group(process: subprocess.Popen, start: str, grace: float = STOP_GRACE_SECONDS) -> None:
     """Stops a command started in its own session with all it started: SIGTERM to its process group,
-    a few seconds to finish, then SIGKILL; returns once the command has exited and the group is gone."""
+    a few seconds to finish, then SIGKILL; returns once the command has exited and the group is gone.
+    start is the command's start time: once the command is reaped, its ID is signalled only while
+    group_is_ours says it is still the command's group."""
     pgid = process.pid
+
+    def ours() -> bool:
+        if process.poll() is None:   # not reaped: its ID can't be anyone else's
+            return True
+        if group_is_ours(pgid, start, PS):
+            return True
+        print(f"lease: process group {pgid} isn't the command's any more (its ID was given out again); signalled nothing",
+              file=sys.stderr)
+        return False
+
     process.poll()
-    if not group_alive(pgid):
+    if not group_alive(pgid) or not ours():
         return
     try:
         os.killpg(pgid, signal.SIGTERM)
@@ -870,6 +927,8 @@ def end_group(process: subprocess.Popen, grace: float = STOP_GRACE_SECONDS) -> N
         if not group_alive(pgid):
             return
         time.sleep(0.05)
+    if not ours():
+        return
     try:
         os.killpg(pgid, signal.SIGKILL)
     except OSError:
