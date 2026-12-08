@@ -2593,41 +2593,30 @@ def measure_dir_bytes(
     return total_bytes, has_keep, truncated, had_unreadable
 
 
-WATCH_NON_MERGED_TERMINAL = frozenset({
-    "ready", "blocked", "failed", "stopped", "parked", "cancelled", "replaced",
-})
-
-
 def collect_merged_tasks(watch: dict | None, facts: dict | None) -> tuple[set[str], dict]:
-    """Return (merged_task_ids, watch_tasks_dict) using one shared merged-status classifier.
-    Explicit final facts.json status='merged' always overrides stale watch.json statuses (such as
-    'ready', 'running', 'paused', 'parked', 'blocked', or 'stopped'); omitted facts status defaults
-    to 'merged' unless watch.json explicitly recorded a terminal non-merged status; watch.json
-    status='merged' also counts as merged."""
+    """Single merged-task classifier shared by leftover-scratch, times.log merge, and
+    missing-review checks. Final facts.json is authoritative for every task it lists (omitted
+    'status' defaults to 'merged', matching run-charts; explicit null/non-'merged' is not merged);
+    watch.json supplies merged status only for tasks absent from facts.json."""
     watch_tasks = watch.get("tasks") if isinstance(watch, dict) and isinstance(watch.get("tasks"), dict) else {}
     merged_tasks: set[str] = set()
-    watch_status: dict[str, str | None] = {}
-    for raw_tid, info in watch_tasks.items():
-        if not non_empty_text(raw_tid) or not isinstance(info, dict):
-            continue
-        tid = raw_tid.strip()
-        st = info.get("status")
-        watch_status[tid] = st if isinstance(st, str) else None
-        if st == "merged":
-            merged_tasks.add(tid)
+    facts_seen: set[str] = set()
 
     if isinstance(facts, dict) and isinstance(facts.get("tasks"), list):
         for t in facts["tasks"]:
             if not isinstance(t, dict) or not non_empty_text(t.get("id")):
                 continue
             tid = t["id"].strip()
-            has_status = "status" in t and t["status"] is not None
-            f_status = t.get("status")
-            if has_status:
-                if f_status == "merged":
-                    merged_tasks.add(tid)
-            elif watch_status.get(tid) not in WATCH_NON_MERGED_TERMINAL:
+            facts_seen.add(tid)
+            if t.get("status", "merged") == "merged":
                 merged_tasks.add(tid)
+
+    for raw_tid, info in watch_tasks.items():
+        if not non_empty_text(raw_tid) or not isinstance(info, dict):
+            continue
+        tid = raw_tid.strip()
+        if tid not in facts_seen and info.get("status") == "merged":
+            merged_tasks.add(tid)
     return merged_tasks, watch_tasks
 
 
@@ -3124,25 +3113,26 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
         root_fd, has_times_log, merged_in_log, watch, facts, to_epoch, round_ctx, anomalies, raw_coverage_gaps,
     )
 
-    # Flag merged tasks in facts.json that have no review.json anywhere (local or remote).
-    if facts is not None and isinstance(facts.get("tasks"), list):
-        for t in facts["tasks"]:
-            if not isinstance(t, dict) or not non_empty_text(t.get("id")):
-                continue
-            tid = t["id"].strip()
-            if t.get("status", "merged") == "merged" and tid not in reviewed_tasks:
-                msg = f"merged task {tid} has no valid review.json (local or under computers/)"
-                t_round = lookup_task_round(tid)
-                raw_coverage_gaps.append((t_round, msg))
-                anomalies.append({
-                    "category": "report-sanity",
-                    "severity": "warning",
-                    "round": t_round,
-                    "subject": f"task {tid}",
-                    "source": "facts.json",
-                    "message": msg,
-                    "details": {"reason": "missing_task_review_json", "task": tid, "source": "facts.json"},
-                })
+    # Flag merged tasks (using the shared classifier) that have no review.json anywhere (local or remote).
+    merged_for_reviews, watch_for_reviews = collect_merged_tasks(watch, facts)
+    for tid in sorted(merged_for_reviews):
+        if tid in reviewed_tasks:
+            continue
+        src = "facts.json" if tid in round_ctx["facts_task_ids"] else "watch.json"
+        msg = f"merged task {tid} has no valid review.json (local or under computers/)"
+        t_round = lookup_task_round(tid)
+        if t_round is None and tid in watch_for_reviews and isinstance(watch_for_reviews[tid], dict):
+            t_round = round_ctx["round_for_launch"](to_epoch(watch_for_reviews[tid].get("launched")))
+        raw_coverage_gaps.append((t_round, msg))
+        anomalies.append({
+            "category": "report-sanity",
+            "severity": "warning",
+            "round": t_round,
+            "subject": f"task {tid}",
+            "source": src,
+            "message": msg,
+            "details": {"reason": "missing_task_review_json", "task": tid, "source": src},
+        })
 
     all_tasks = round_ctx["facts_task_ids"] | discovered_tasks
     if target_round is not None:
