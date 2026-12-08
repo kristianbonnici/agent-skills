@@ -386,9 +386,9 @@ def scan_t3_logs(wanted: set[str], codex_natives: dict) -> dict:
                 if n == 0:
                     m = re.match(rb"\[([^\]]+)\]", raw)
                     first_at = stamp(m.group(1).decode(errors="replace")) if m else None
-                is_claude = b'"total_cost_usd"' in raw
-                is_codex = b'thread/tokenUsage/updated' in raw
-                if not (is_claude or is_codex):
+                raw_has_claude = b'"total_cost_usd"' in raw
+                raw_has_codex = b'thread/tokenUsage/updated' in raw
+                if not (raw_has_claude or raw_has_codex):
                     continue
                 text = raw.decode("utf-8", errors="replace")
                 m = re.match(r"\[([^\]]+)\]", text)
@@ -401,11 +401,13 @@ def scan_t3_logs(wanted: set[str], codex_natives: dict) -> dict:
                     if not isinstance(payload, dict):
                         raise TypeError
                 except (ValueError, KeyError, TypeError):
-                    app, foreign, src_kind, native = _extract_log_thread(text, record, wanted, codex_natives, is_claude, is_codex)
+                    is_codex_mal = bool(re.search(r'"method"\s*:\s*"thread/tokenUsage/updated"', text)) or (raw_has_codex and not raw_has_claude)
+                    is_claude_mal = raw_has_claude and not is_codex_mal
+                    app, foreign, src_kind, native = _extract_log_thread(text, record, wanted, codex_natives, is_claude_mal, is_codex_mal)
                     if not foreign:
                         malformed_events.append({"at": at, "thread": app, "source": src_kind, "native": native})
                     continue
-                if is_codex:
+                if payload.get("method") == "thread/tokenUsage/updated":
                     raw_params = payload.get("params")
                     params = raw_params if isinstance(raw_params, dict) else {}
                     usage = (params.get("tokenUsage") or {}).get("total") if isinstance(params.get("tokenUsage"), dict) else None
@@ -419,10 +421,12 @@ def scan_t3_logs(wanted: set[str], codex_natives: dict) -> dict:
                             codex[native].append((ev_at, usage))
                             apps.add(codex_natives[native])
                         continue
-                    app, foreign, src_kind, fallback_native = _extract_log_thread(text, record, wanted, codex_natives, is_claude, is_codex)
+                    app, foreign, src_kind, fallback_native = _extract_log_thread(text, record, wanted, codex_natives, False, True)
                     if not foreign:
                         malformed_events.append({"at": ev_at, "thread": app, "source": src_kind, "native": fallback_native})
                     continue
+                if "total_cost_usd" not in payload:
+                    continue   # ordinary non-usage event whose text merely quoted a usage string
                 session = str(record.get("providerSessionId") or "")
                 sm = re.search(r":thread:(.+):[^:]+$", session)
                 app = unquote(sm.group(1)) if sm else None
@@ -462,6 +466,20 @@ def claude_usage(records: list, start: float, end: float, exclusive_end: bool = 
             totals = raw_totals if isinstance(raw_totals, dict) else {}
             if isinstance(raw_since, dict):
                 since = raw_since
+                for name, u in totals.items():
+                    if _valid_claude_model_entry(u):
+                        cumulative[(session, name)] = u
+                # When a result supplies valid since-last-result deltas without a valid matching
+                # cumulative entry, advance the baseline by those deltas so a later cumulative-only
+                # result does not double-count this turn.
+                for name, u in since.items():
+                    if _valid_claude_model_entry(u) and not (name in totals and _valid_claude_model_entry(totals[name])):
+                        prev_c = cumulative.get((session, name)) or {}
+                        nxt_c = {k: num(prev_c.get(k)) + num(u.get(k))
+                                 for k in ("inputTokens", "outputTokens", "cacheReadInputTokens",
+                                           "cacheCreationInputTokens", "cacheCreationEphemeral1hInputTokens")}
+                        nxt_c["costUSD"] = float(prev_c.get("costUSD") or 0) + float(u.get("costUSD") or 0)
+                        cumulative[(session, name)] = nxt_c
             else:
                 if raw_since is not None:
                     if in_span:
@@ -481,8 +499,6 @@ def claude_usage(records: list, start: float, end: float, exclusive_end: bool = 
                                    for k in ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens",
                                              "cacheCreationEphemeral1hInputTokens")}
                     since[name]["costUSD"] = max(0.0, float(u.get("costUSD") or 0) - float((before or {}).get("costUSD") or 0))
-            for name, u in totals.items():
-                if _valid_claude_model_entry(u):
                     cumulative[(session, name)] = u
             if not in_span:
                 continue
@@ -507,7 +523,7 @@ def claude_usage(records: list, start: float, end: float, exclusive_end: bool = 
 def _codex_recovered(series: list, ev_at: float | None, end: float, model_of, thread_runs: list,
                      exclusive_end: bool = False) -> bool:
     """Whether a later valid cumulative Codex snapshot in the same span recovers a skipped malformed snapshot
-    without a session reset (inputTokens drop) and without any model change between ev_at and recovery."""
+    without a session reset (inputTokens or outputTokens drop) and without any model change between ev_at and recovery."""
     if ev_at is None:
         return False
     ordered = sorted(series, key=lambda x: x[0])
@@ -610,6 +626,9 @@ def opencode_usage(sessions: set[str], start: float, end: float,
                 if at is None:
                     raise TypeError
             except (TypeError, ValueError, AttributeError):
+                row_time = stamp(row_at) if isinstance(row_at, (int, float)) and not isinstance(row_at, bool) else None
+                if row_time is not None and not _in_span(row_time, start, end, exclusive_end):
+                    continue   # a usage record with unreadable embedded time, but its SQL time lies outside the span
                 unreadable.add(sid)   # a usage record with no readable time: the session's figure is partial
                 continue
             if not _in_span(at, start, end, exclusive_end):
@@ -1178,7 +1197,6 @@ def antigravity_usage(rows: list[dict], natives: dict, start: float, end: float,
     out: dict = defaultdict(lambda: defaultdict(zero))
     ok_threads: set[str] = set()
     errors: dict[str, list[str]] = defaultdict(list)
-    malformed_threads: set[str] = set()
     approx_in: set[str] = set()
     approx_out: set[str] = set()
     shared: dict[str, str] = {}
@@ -1204,7 +1222,7 @@ def antigravity_usage(rows: list[dict], natives: dict, start: float, end: float,
             per_row.append((order, tid, ag_nids))
 
     if not per_row:
-        return {"usage": out, "ok": ok_threads, "errors": errors, "malformed_threads": malformed_threads,
+        return {"usage": out, "ok": ok_threads, "errors": errors,
                 "malformed_events": malformed_events, "approx_in": approx_in, "approx_out": approx_out, "shared": shared}
 
     dirs, saw_bad_dir = _ag_conv_dirs()
@@ -1254,11 +1272,9 @@ def antigravity_usage(rows: list[dict], natives: dict, start: float, end: float,
                 observations.append(dict(rec, owner_order=order, owner_thread=tid, seq=seq))
                 seq += 1
             ok_threads.add(tid)
-            if in_span_mal:
-                malformed_threads.add(tid)
 
     if not observations:
-        return {"usage": out, "ok": ok_threads, "errors": errors, "malformed_threads": malformed_threads,
+        return {"usage": out, "ok": ok_threads, "errors": errors,
                 "malformed_events": malformed_events, "approx_in": approx_in, "approx_out": approx_out, "shared": shared}
 
     parent = list(range(len(observations)))
@@ -1323,7 +1339,7 @@ def antigravity_usage(rows: list[dict], natives: dict, start: float, end: float,
         slot["cache_write"] += cache_write
         slot["output"] += output
 
-    return {"usage": out, "ok": ok_threads, "errors": errors, "malformed_threads": malformed_threads,
+    return {"usage": out, "ok": ok_threads, "errors": errors,
             "malformed_events": malformed_events, "approx_in": approx_in, "approx_out": approx_out, "shared": shared}
 
 
@@ -1775,7 +1791,7 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
             continue
         if mine:
             lines += mine
-        elif is_claude_subagent(r, threads, natives, runs, claude_logged, claude_in_span, wanted, gate_threads, task_threads, orchestrator):
+        elif is_claude_subagent(r, threads, natives, runs, claude_logged | claude_malformed_threads, claude_in_span, wanted, gate_threads, task_threads, orchestrator):
             # a subagent Claude Code ran inside a task: T3 mirrors it as a thread, and its tokens are
             # already in its parent's result figures
             lines.append(dict(r, tokens=None, usd=None, included=True, basis="in its parent's Claude figures (a Claude Code subagent)", billed=False))

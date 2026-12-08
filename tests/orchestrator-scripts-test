@@ -6805,12 +6805,12 @@ python3 -I - "$rcx" <<'EOF'
 import json, os, sys
 root = sys.argv[1]
 with open(os.path.join(root, "t3", "logs/provider/events.extra.log"), "a") as f:
-    # (a) Cumulative Claude result for task-c with valid Opus and non-dict Sonnet
+    # (a) Cumulative Claude result for task-c with valid Opus (cumulative 3200 = 3000 + 200) and non-dict Sonnet
     f.write('[2026-11-10T04:42:00.000Z] NTIVE: ' + json.dumps({
         "provider": "claudeAgent",
         "providerSessionId": "provider-session:provider-instance:claudeAgent:thread:task-c:s1",
         "event": {"payload": {"uuid": "c-bad-mu", "total_cost_usd": 2.0, "modelUsage": {
-            "claude-opus-5-5": {"inputTokens": 200, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0},
+            "claude-opus-5-5": {"inputTokens": 3200, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0},
             "claude-sonnet-5-5": "corrupt-entry",
         }}},
     }) + '\n')
@@ -7145,6 +7145,160 @@ assert by2["cl-bad-mu"][0]["usd"] is None and "Claude's records" in (by2["cl-bad
 assert by2["cl-untime-r2"][0]["usd"] is None and "Claude's records" in (by2["cl-untime-r2"][0].get("missing") or ""), by2["cl-untime-r2"]
 assert r1b["round"]["totals"]["malformed"] == 2, r1b["round"]["totals"]   # only R1's 02:50 cx-bound + untimestamped task-a (NOT cl-untime-r2, NOT 03:00 ag-bound!)
 assert r2b["round"]["totals"]["malformed"] == 8, r2b["round"]["totals"]   # 1 (03:00 ag-bound) + 1 (cx-rec-ok) + 2 (cx-null-out) + 1 (cx-mod-chg) + 1 (cl-null-out) + 1 (cl-bad-mu) + 1 (cl-untime-r2)
+EOF
+
+# Round-3 blocker regressions:
+# 1) One classifier in scan_t3_logs: ordinary Claude/Codex lines mentioning thread/tokenUsage/updated or total_cost_usd
+#    produce zero false malformed records, Claude results mentioning thread/tokenUsage/updated stay counted, while a true
+#    Codex thread/tokenUsage/updated event missing params.threadId still counts as malformed;
+# 2) Claude mixed-format baseline: valid since-last-result advances cumulative even when modelUsage is invalid or omitted
+#    so a later cumulative-only result never double-counts;
+# 3) Claude child with its own malformed Claude log line is NEVER marked included (and collapses run-charts review share);
+# 4) OpenCode record with invalid embedded time.created falls back to SQL time_created for half-open boundary attribution.
+rc3="$work/r3-costs"
+mkdir -p "$rc3/t3/logs/provider" "$rc3/run"
+python3 -I - "$rc3" <<'EOF'
+import json, os, sqlite3, sys
+from datetime import datetime
+from urllib.parse import quote
+root = sys.argv[1]
+t3 = os.path.join(root, "t3")
+db = sqlite3.connect(os.path.join(t3, "statev2.sqlite"))
+db.execute("create table orchestration_v2_projection_threads (thread_id text, payload_json text)")
+db.execute("create table orchestration_v2_projection_provider_threads (thread_id text, payload_json text)")
+db.execute("create table orchestration_v2_projection_runs (thread_id text, requested_at text, payload_json text)")
+
+def add_t(tid, title, inst, model, parent=None, created="2026-11-10T00:10:00Z", native=None, driver=None, src=None, rel=None):
+    p = {"title": title, "providerInstanceId": inst, "modelSelection": {"model": model},
+         "lineage": {"parentThreadId": parent}, "createdAt": created}
+    if src is not None: p["creationSource"] = src
+    if rel is not None: p["lineage"]["relationshipToParent"] = rel
+    db.execute("insert into orchestration_v2_projection_threads values (?, ?)", (tid, json.dumps(p)))
+    if native:
+        db.execute("insert into orchestration_v2_projection_provider_threads values (?, ?)",
+                   (tid, json.dumps({"nativeThreadRef": {"driver": driver, "nativeId": native}})))
+
+add_t("orch-3", "Orchestrator", "claudeAgent", "claude-opus-5-5", created="2026-11-10T00:00:00Z")
+add_t("task-3a", "A", "claudeAgent", "claude-opus-5-5", created="2026-11-10T00:10:00Z")
+add_t("rev-3a", "A review (Sol)", "codex", "gpt-6.2-sol", parent="task-3a", created="2026-11-10T00:20:00Z", native="nat-3a", driver="codex", src="mcp")
+add_t("help-mix-bad", "A helper mixbad", "claudeAgent", "claude-opus-5-5", parent="task-3a", created="2026-11-10T00:20:00Z", src="mcp")
+add_t("help-mix-omit", "A helper mixomit", "claudeAgent", "claude-opus-5-5", parent="task-3a", created="2026-11-10T00:20:00Z", src="mcp")
+add_t("oc-3", "A helper oc3", "opencode", "opencode/glm-5.3-flash-free", parent="task-3a", created="2026-11-10T00:20:00Z", native="ses-3", driver="opencode", src="mcp")
+add_t("task-3b", "B", "claudeAgent", "claude-opus-5-5", created="2026-11-10T03:05:00Z")
+add_t("rev-3b-notid", "B review (NoTid)", "codex", "gpt-6.2-sol", parent="task-3b", created="2026-11-10T03:10:00Z", native="nat-3b", driver="codex", src="mcp")
+add_t("thread:subagent:bad-child-3b", "Explore bad", "claudeAgent", "claude-haiku-5-5", parent="task-3b", created="2026-11-10T03:15:00Z", src="provider", rel="subagent")
+db.commit(); db.close()
+
+# OpenCode: valid message at 01:00Z + malformed-embedded-time message whose SQL time_created is exact 03:00:00Z
+T_0100, T_0300 = 1794272400, 1794279600
+oc = sqlite3.connect(os.path.join(root, "opencode.db"))
+oc.execute("create table session_message (id text, session_id text, type text, time_created int, data text)")
+oc.execute("insert into session_message values ('m1', 'ses-3', 'assistant', ?, ?)", (T_0100 * 1000, json.dumps({
+    "time": {"created": T_0100 * 1000}, "model": {"id": "glm-5.3-flash-free", "providerID": "opencode"},
+    "tokens": {"input": 100, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}})))
+oc.execute("insert into session_message values ('m2', 'ses-3', 'assistant', ?, ?)", (T_0300 * 1000, json.dumps({
+    "time": {"created": "not-a-timestamp"}, "model": {"id": "glm-5.3-flash-free", "providerID": "opencode"},
+    "tokens": {"input": 500, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}})))
+oc.commit(); oc.close()
+
+def cl_sess(tid):
+    return f"provider-session:provider-instance:claudeAgent:thread:{quote(tid, safe='')}:s1"
+
+log = [
+    "[2026-11-10T00:00:00.000Z] INFO: provider log started",
+    # Round 1 clean baseline + ordinary lines mentioning thread/tokenUsage/updated and total_cost_usd
+    "[2026-11-10T00:30:00.000Z] NTIVE: " + json.dumps({"provider": "claudeAgent", "providerSessionId": cl_sess("orch-3"),
+        "event": {"payload": {"uuid": "o1", "total_cost_usd": 1.0, "model_usage_since_last_result": {"claude-opus-5-5": {"inputTokens": 500, "outputTokens": 0}}}}}),
+    # Claude non-result message mentioning thread/tokenUsage/updated and "total_cost_usd" -> MUST be ignored cleanly!
+    "[2026-11-10T00:35:00.000Z] NTIVE: " + json.dumps({"provider": "claudeAgent", "providerSessionId": cl_sess("task-3a"),
+        "event": {"payload": {"type": "assistant", "text": 'grep thread/tokenUsage/updated and "total_cost_usd" in run-costs'}}}),
+    # Claude result whose result text mentions thread/tokenUsage/updated -> MUST still be counted as Claude!
+    "[2026-11-10T00:40:00.000Z] NTIVE: " + json.dumps({"provider": "claudeAgent", "providerSessionId": cl_sess("task-3a"),
+        "event": {"payload": {"uuid": "a1", "type": "result", "result": "Checked thread/tokenUsage/updated handler", "total_cost_usd": 2.0,
+                              "model_usage_since_last_result": {"claude-opus-5-5": {"inputTokens": 2000, "outputTokens": 0}}}}}),
+    # Codex item event on run native thread mentioning thread/tokenUsage/updated -> MUST be ignored cleanly!
+    "[2026-11-10T00:45:00.000Z] NTIVE: " + json.dumps({"provider": "codex",
+        "event": {"payload": {"method": "item/completed", "params": {"threadId": "nat-3a", "output": "matched thread/tokenUsage/updated"}}}}),
+    "[2026-11-10T00:50:00.000Z] NTIVE: " + json.dumps({"provider": "codex",
+        "event": {"payload": {"method": "thread/tokenUsage/updated", "params": {"threadId": "nat-3a", "tokenUsage": {"total": {"inputTokens": 1000, "outputTokens": 0}}}}}}),
+    # Mixed-format Claude baseline (invalid modelUsage alongside valid since): 100 + 100 + (300-200) == 300!
+    "[2026-11-10T01:00:00.000Z] NTIVE: " + json.dumps({"provider": "claudeAgent", "providerSessionId": cl_sess("help-mix-bad"),
+        "event": {"payload": {"uuid": "mb1", "total_cost_usd": 0.1, "modelUsage": {"claude-opus-5-5": {"inputTokens": 100, "outputTokens": 0}}}}}),
+    "[2026-11-10T01:05:00.000Z] NTIVE: " + json.dumps({"provider": "claudeAgent", "providerSessionId": cl_sess("help-mix-bad"),
+        "event": {"payload": {"uuid": "mb2", "total_cost_usd": 0.2,
+                              "model_usage_since_last_result": {"claude-opus-5-5": {"inputTokens": 100, "outputTokens": 0}},
+                              "modelUsage": {"claude-opus-5-5": {"inputTokens": 200, "outputTokens": None}}}}}),
+    "[2026-11-10T01:10:00.000Z] NTIVE: " + json.dumps({"provider": "claudeAgent", "providerSessionId": cl_sess("help-mix-bad"),
+        "event": {"payload": {"uuid": "mb3", "total_cost_usd": 0.3, "modelUsage": {"claude-opus-5-5": {"inputTokens": 300, "outputTokens": 0}}}}}),
+    # Mixed-format Claude baseline (omitted modelUsage alongside valid since): 100 + 100 + (300-200) == 300!
+    "[2026-11-10T01:00:00.000Z] NTIVE: " + json.dumps({"provider": "claudeAgent", "providerSessionId": cl_sess("help-mix-omit"),
+        "event": {"payload": {"uuid": "mo1", "total_cost_usd": 0.1, "modelUsage": {"claude-opus-5-5": {"inputTokens": 100, "outputTokens": 0}}}}}),
+    "[2026-11-10T01:05:00.000Z] NTIVE: " + json.dumps({"provider": "claudeAgent", "providerSessionId": cl_sess("help-mix-omit"),
+        "event": {"payload": {"uuid": "mo2", "total_cost_usd": 0.2,
+                              "model_usage_since_last_result": {"claude-opus-5-5": {"inputTokens": 100, "outputTokens": 0}}}}}),
+    "[2026-11-10T01:10:00.000Z] NTIVE: " + json.dumps({"provider": "claudeAgent", "providerSessionId": cl_sess("help-mix-omit"),
+        "event": {"payload": {"uuid": "mo3", "total_cost_usd": 0.3, "modelUsage": {"claude-opus-5-5": {"inputTokens": 300, "outputTokens": 0}}}}}),
+    # Round 2: task-3b valid + rev-3b-notid has true thread/tokenUsage/updated missing params.threadId +
+    # mirrored-shaped Claude child thread:subagent:bad-child-3b has its OWN unparseable Claude result!
+    "[2026-11-10T03:10:00.000Z] NTIVE: " + json.dumps({"provider": "claudeAgent", "providerSessionId": cl_sess("task-3b"),
+        "event": {"payload": {"uuid": "b1", "total_cost_usd": 2.0, "model_usage_since_last_result": {"claude-opus-5-5": {"inputTokens": 2000, "outputTokens": 0}}}}}),
+    "[2026-11-10T03:20:00.000Z] NTIVE: " + json.dumps({"provider": "codex",
+        "providerSessionId": "provider-session:provider-instance:codex:thread:rev-3b-notid:s1",
+        "event": {"payload": {"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"total": {"inputTokens": 500, "outputTokens": 0}}}}}}),
+    f'[2026-11-10T03:25:00.000Z] NTIVE: {{"provider":"claudeAgent","providerSessionId":"{cl_sess("thread:subagent:bad-child-3b")}","total_cost_usd":broken',
+]
+open(os.path.join(t3, "logs/provider/events.r3.log"), "w").write("\n".join(log) + "\n")
+json.dump({"fetchedAtMs": 1794345905354, "document": {
+    "claude-opus-5-5": {"input_cost_per_token": 1e-03, "output_cost_per_token": 1e-02},
+    "gpt-6.2-sol": {"input_cost_per_token": 1e-03, "output_cost_per_token": 1e-02},
+    "glm-5.3-flash": {"input_cost_per_token": 1e-03, "output_cost_per_token": 1e-02},
+}}, open(os.path.join(t3, "usage-model-rates.json"), "w"))
+json.dump({"started": "2026-11-10T00:00:00Z", "finished": "2026-11-10T06:00:00Z", "orchestrator_thread": "orch-3",
+           "tasks": {"A": {"thread": "task-3a", "status": "merged"}, "B": {"thread": "task-3b", "status": "merged"}}},
+          open(os.path.join(root, "run", "watch.json"), "w"))
+local = lambda iso: datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+facts = {
+    "title": "R3 Regressions", "orchestrator": "Claude Code (T3) · Opus 5.5 (High)",
+    "integration": {"branch": "main", "head": "3333333"},
+    "run": {"start": local("2026-11-10T00:00:00Z"), "end": local("2026-11-10T06:00:00Z"), "level": "high", "worked_minutes": 20, "wakes": 4},
+    "costs": {"file": "costs-r2.json"},
+    "rounds": [
+        {"n": 1, "title": "R1", "start": local("2026-11-10T00:00:00Z"), "end": local("2026-11-10T03:00:00Z")},
+        {"n": 2, "title": "R2", "start": local("2026-11-10T03:00:00Z"), "end": local("2026-11-10T06:00:00Z")},
+    ],
+    "tasks": [
+        {"id": "A", "name": "A", "level": "high", "status": "merged", "first_wave": True,
+         "launched": local("2026-11-10T00:10:00Z"), "ended": local("2026-11-10T02:55:00Z"), "worked_minutes": 80},
+        {"id": "B", "name": "B", "level": "high", "status": "merged", "first_wave": True,
+         "launched": local("2026-11-10T03:05:00Z"), "ended": local("2026-11-10T05:50:00Z"), "worked_minutes": 80},
+    ],
+}
+json.dump(facts, open(os.path.join(root, "run", "facts.json"), "w"))
+EOF
+T3_USERDATA="$rc3/t3" OPENCODE_DB="$rc3/opencode.db" env -u ANTIGRAVITY_CONVERSATIONS_DIR "$scripts/run-costs" "$rc3/run" --round 1 --json "$rc3/run/costs-r1.json" > /dev/null
+T3_USERDATA="$rc3/t3" OPENCODE_DB="$rc3/opencode.db" env -u ANTIGRAVITY_CONVERSATIONS_DIR "$scripts/run-costs" "$rc3/run" --round 2 --json "$rc3/run/costs-r2.json" > /dev/null
+"$scripts/run-charts" "$rc3/run/facts.json" "$rc3/charts-r2" --round 2 >/dev/null 2>&1
+python3 -I - "$rc3" <<'EOF'
+import json, os, sys
+root = sys.argv[1]
+d1 = json.load(open(os.path.join(root, "run", "costs-r1.json")))
+d2 = json.load(open(os.path.join(root, "run", "costs-r2.json")))
+r1_by = {l["thread"]: l for l in d1["round"]["lines"]}
+r2_by = {l["thread"]: l for l in d2["round"]["lines"]}
+# 1. Classifier: zero false malformed in Round 1, task-3a counted, rev-3a clean, oc-3 clean in R1!
+assert d1["round"]["totals"]["malformed"] == 0 and d1["round"]["totals"]["incomplete"] == {}, d1["round"]["totals"]
+assert r1_by["task-3a"]["tokens"]["input"] == 2000 and not r1_by["task-3a"].get("missing"), r1_by["task-3a"]
+assert r1_by["rev-3a"]["tokens"]["input"] == 1000 and not r1_by["rev-3a"].get("missing"), r1_by["rev-3a"]
+assert r1_by["oc-3"]["tokens"]["input"] == 100 and not r1_by["oc-3"].get("missing"), r1_by["oc-3"]
+# 2. Mixed-format Claude baseline: exact 300 (not 400) for both invalid and omitted modelUsage!
+assert r1_by["help-mix-bad"]["tokens"]["input"] == 300, r1_by["help-mix-bad"]
+assert r1_by["help-mix-omit"]["tokens"]["input"] == 300, r1_by["help-mix-omit"]
+# 3. Round 2: true Codex missing-threadId counted & flagged, malformed Claude child NOT marked included -> run-charts n/a!
+assert d2["round"]["totals"]["malformed"] == 2, d2["round"]["totals"]
+assert r2_by["rev-3b-notid"]["usd"] is None and "Codex's records" in (r2_by["rev-3b-notid"].get("missing") or ""), r2_by["rev-3b-notid"]
+bad_ch = r2_by["thread:subagent:bad-child-3b"]
+assert not bad_ch.get("included") and bad_ch["usd"] is None and "Claude's records" in (bad_ch.get("missing") or ""), bad_ch
+assert "Round 2 efficiency: reviews n/a (incomplete costs) |" in open(os.path.join(root, "charts-r2", "summary.txt")).read()
 EOF
 
 }
