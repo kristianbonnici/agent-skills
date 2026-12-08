@@ -1194,46 +1194,10 @@ def parse_iso_dt(value: str) -> datetime | None:
         return None
 
 
-def _extract_merged_tasks_from_text(raw: str) -> set[str]:
-    """Return task IDs that have a valid 'merged <task> [on <computer>] <ISO-timestamp>' line."""
-    merged: set[str] = set()
-    for raw_line in raw.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        m_ev = TIMED_EVENT_LINE.match(line)
-        if m_ev and m_ev.group("kind") == "merged" and parse_iso_dt(m_ev.group("at")) is not None:
-            merged.add(m_ev.group("task"))
-    return merged
-
-
-def _collect_remote_times_log_merges(root_fd: int) -> set[str]:
-    """Read any collected computers/<computer>/times.log safely via root_fd (no symlink following)."""
-    merged: set[str] = set()
-    try:
-        comp_root_fd = os.open("computers", DIR_NOFOLLOW_FLAGS, dir_fd=root_fd)
-    except OSError:
-        return merged
-    try:
-        listing, err = _list_dir_entries(comp_root_fd)
-        if err is not None or listing is None:
-            return merged
-        for comp_name, is_link, is_dir in listing:
-            if comp_name.startswith(".") or is_link or not is_dir:
-                continue
-            raw, status = safe_read_rel_status(("computers", comp_name, "times.log"), root_fd)
-            if status == "ok" and raw is not None:
-                merged |= _extract_merged_tasks_from_text(raw)
-    finally:
-        os.close(comp_root_fd)
-    return merged
-
-
 def parse_times_log(
     root_fd: int,
 ) -> tuple[list[tuple[datetime, datetime, str]], list[datetime], set[str], bool, str | None]:
-    """Parse local sleeps, timezone marks, and merged task IDs from times.log (and any collected
-    computers/<computer>/times.log)."""
+    """Parse local sleeps, timezone marks, and merged task IDs from times.log."""
     raw, status = safe_read_rel_status(("times.log",), root_fd)
     if status == "missing":
         return [], [], set(), False, None
@@ -1270,7 +1234,6 @@ def parse_times_log(
                     merged_in_log.add(m_ev.group("task"))
                 if not m_ev.group("computer") and ev_dt.tzinfo is not None:
                     tz_marks.append(ev_dt)
-    merged_in_log |= _collect_remote_times_log_merges(root_fd)
     return sleeps, tz_marks, merged_in_log, True, None
 
 
@@ -2630,10 +2593,17 @@ def measure_dir_bytes(
     return total_bytes, has_keep, truncated, had_unreadable
 
 
+WATCH_NON_MERGED_TERMINAL = frozenset({
+    "ready", "blocked", "failed", "stopped", "parked", "cancelled", "replaced",
+})
+
+
 def collect_merged_tasks(watch: dict | None, facts: dict | None) -> tuple[set[str], dict]:
-    """Return (merged_task_ids, watch_tasks_dict) using one shared merged-status classifier
-    (watch.json authoritative for terminal statuses; facts.json fills missing tasks and late
-    merges where watch.json stayed running/paused)."""
+    """Return (merged_task_ids, watch_tasks_dict) using one shared merged-status classifier.
+    Explicit final facts.json status='merged' always overrides stale watch.json statuses (such as
+    'ready', 'running', 'paused', 'parked', 'blocked', or 'stopped'); omitted facts status defaults
+    to 'merged' unless watch.json explicitly recorded a terminal non-merged status; watch.json
+    status='merged' also counts as merged."""
     watch_tasks = watch.get("tasks") if isinstance(watch, dict) and isinstance(watch.get("tasks"), dict) else {}
     merged_tasks: set[str] = set()
     watch_status: dict[str, str | None] = {}
@@ -2651,15 +2621,92 @@ def collect_merged_tasks(watch: dict | None, facts: dict | None) -> tuple[set[st
             if not isinstance(t, dict) or not non_empty_text(t.get("id")):
                 continue
             tid = t["id"].strip()
-            if tid not in watch_status:
-                if t.get("status", "merged") == "merged":
+            has_status = "status" in t and t["status"] is not None
+            f_status = t.get("status")
+            if has_status:
+                if f_status == "merged":
                     merged_tasks.add(tid)
-            elif watch_status[tid] in (None, "running", "paused") and t.get("status") == "merged":
+            elif watch_status.get(tid) not in WATCH_NON_MERGED_TERMINAL:
                 merged_tasks.add(tid)
     return merged_tasks, watch_tasks
 
 
+def _has_collected_remote_computers(root_fd: int) -> bool:
+    """Whether <run directory>/computers/ holds at least one non-hidden subdirectory."""
+    try:
+        comp_fd = os.open("computers", DIR_NOFOLLOW_FLAGS, dir_fd=root_fd)
+    except OSError:
+        return False
+    try:
+        listing, err = _list_dir_entries(comp_fd)
+        if err is not None or listing is None:
+            return False
+        return any(not name.startswith(".") and not is_link and is_dir for name, is_link, is_dir in listing)
+    finally:
+        os.close(comp_fd)
+
+
+def _times_log_merge_run_skip_reason(root_fd: int, watch: dict | None, facts: dict | None) -> str | None:
+    """Return a skip reason if this run is a multi-computer or run-branch (lho/<run>) run, where
+    run-watch documents that no 'merged' line is emitted on either computer; else None."""
+    watch_comp = (
+        watch["computer"].strip().casefold()
+        if isinstance(watch, dict) and non_empty_text(watch.get("computer"))
+        else None
+    )
+    if isinstance(watch, dict):
+        if isinstance(watch.get("machines"), dict) and watch["machines"]:
+            return "multi-computer run (watch.json machines)"
+        ibranch = watch.get("integration_branch")
+        if non_empty_text(ibranch) and ibranch.strip().startswith("lho/"):
+            return f"run-branch integration ({ibranch.strip()})"
+        wtasks = watch.get("tasks") if isinstance(watch.get("tasks"), dict) else {}
+        for info in wtasks.values():
+            if isinstance(info, dict) and non_empty_text(info.get("computer")):
+                tcomp = info["computer"].strip().casefold()
+                if watch_comp is None or tcomp != watch_comp:
+                    return "multi-computer run (task computer in watch.json)"
+
+    if isinstance(facts, dict):
+        run_obj = facts.get("run") if isinstance(facts.get("run"), dict) else {}
+        for key in ("branch", "integration_branch"):
+            val = run_obj.get(key)
+            if non_empty_text(val) and val.strip().startswith("lho/"):
+                return f"run-branch integration ({val.strip()})"
+        usage_obj = facts.get("usage") if isinstance(facts.get("usage"), dict) else {}
+        if isinstance(usage_obj.get("computers"), list) and len(usage_obj["computers"]) > 1:
+            return "multi-computer run (facts.json usage.computers)"
+        ftasks = facts.get("tasks") if isinstance(facts.get("tasks"), list) else []
+        fact_comps: set[str] = set()
+        for t in ftasks:
+            if isinstance(t, dict) and non_empty_text(t.get("computer")):
+                c = t["computer"].strip().casefold()
+                fact_comps.add(c)
+                if watch_comp is None or c != watch_comp:
+                    return "multi-computer run (task computer in facts.json)"
+        if len(fact_comps) > 1:
+            return "multi-computer run (multiple computers in facts.json)"
+
+    if _has_collected_remote_computers(root_fd):
+        return "multi-computer run (computers/ directory present)"
+    return None
+
+
+def _is_other_repo_task(tid: str, watch: dict | None, watch_tasks: dict, facts_by_id: dict[str, dict]) -> bool:
+    """Whether task tid worked in another repository (run-watch only checks watch.repo's branch)."""
+    finfo = facts_by_id.get(tid)
+    if isinstance(finfo, dict) and non_empty_text(finfo.get("elsewhere")):
+        return True
+    if isinstance(watch, dict) and non_empty_text(watch.get("repo")):
+        winfo = watch_tasks.get(tid)
+        if isinstance(winfo, dict) and non_empty_text(winfo.get("repo")):
+            if winfo["repo"].strip() != watch["repo"].strip():
+                return True
+    return False
+
+
 def audit_times_log_merges(
+    root_fd: int,
     has_times_log: bool,
     merged_in_log: set[str],
     watch: dict | None,
@@ -2667,16 +2714,35 @@ def audit_times_log_merges(
     to_epoch,
     round_ctx: dict,
     anomalies: list[dict],
+    coverage_gaps: list[tuple[int | None, str]],
 ) -> None:
-    """Flag merged tasks that have no 'merged <task ID>' line in times.log (L-XLF5 backstop)."""
+    """Flag merged tasks that have no 'merged <task ID>' line in times.log (L-XLF5 backstop).
+    Skips multi-computer / run-branch runs (where run-watch emits no 'merged' lines by design)
+    and tasks that worked in another repository ('elsewhere')."""
     if not has_times_log:
         return
+    skip_reason = _times_log_merge_run_skip_reason(root_fd, watch, facts)
+    if skip_reason is not None:
+        coverage_gaps.append((
+            None,
+            f"times.log merge-line check skipped ({skip_reason}: run-watch emits no 'merged' lines)",
+        ))
+        return
+
     merged_tasks, watch_tasks = collect_merged_tasks(watch, facts)
+    facts_by_id: dict[str, dict] = {}
+    if isinstance(facts, dict) and isinstance(facts.get("tasks"), list):
+        for t in facts["tasks"]:
+            if isinstance(t, dict) and non_empty_text(t.get("id")):
+                facts_by_id[t["id"].strip()] = t
+
     lookup_task_round = round_ctx["lookup_task_round"]
     round_for_launch = round_ctx["round_for_launch"]
 
     for tid in sorted(merged_tasks):
         if tid in merged_in_log:
+            continue
+        if _is_other_repo_task(tid, watch, watch_tasks, facts_by_id):
             continue
         task_round = lookup_task_round(tid)
         if task_round is None and tid in watch_tasks and isinstance(watch_tasks[tid], dict):
@@ -3055,7 +3121,7 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
 
     # 7. Audit merged tasks missing a 'merged <task ID>' line in times.log.
     audit_times_log_merges(
-        has_times_log, merged_in_log, watch, facts, to_epoch, round_ctx, anomalies,
+        root_fd, has_times_log, merged_in_log, watch, facts, to_epoch, round_ctx, anomalies, raw_coverage_gaps,
     )
 
     # Flag merged tasks in facts.json that have no review.json anywhere (local or remote).
