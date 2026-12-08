@@ -26,8 +26,9 @@ folder's path. It first checks the record:
     are enforced, and requiring each "incidents[]" entry to name an instance in "excluded_instances".
 A record that fails prints what it lacks, one line each, and no table. From review-gate 8.16.0,
 when a valid record contains extra numbered rounds after blockers hit 0 or any follow-up fixed
-in-gate outside round 1 alongside a round-1 blocker, table still exits 0 and prints a
-"Non-blocker cap exceeded" diagnostic line.
+in-gate outside round 1 alongside a round-1 blocker (or, from 8.23.0, more than 3 distinct
+follow-ups fixed in round 1), table still exits 0 and prints a "Non-blocker cap exceeded"
+diagnostic line.
 
 check-next: reads <record folder>/review.json before launching round 2+ (requiring "result" to be
 present, applying mid-gate relaxation of omitted "date", uncommitted blockers, and pending round-2
@@ -37,7 +38,8 @@ finalized results) and checks whether another numbered re-review round may start
 blocker, blocker counts are still converging under the 5-round limit (fewer than two non-decreasing
 numbered rounds after round 1 and no single finding ID appearing as a blocker in 3 consecutive
 numbered rounds), no rebase-look, ambiguous-look, or post-round non-visual named-look
-blocker (such as "second opinion") is present, and no non-blocker cap breach is present; prints
+blocker (such as "second opinion") is present, and no non-blocker cap breach is present (from
+review-gate 8.23.0 that includes more than 3 distinct follow-ups fixed in round 1); prints
 "STOP: ..." (exit 1) otherwise. Exits 64 on a missing, unreadable, or invalid record.
 
 totals: reads every record under ${XDG_STATE_HOME:-~/.local/state}/agent-skills:
@@ -85,6 +87,8 @@ VERSION = re.compile(r"^\s*v?(\d{1,4})\.(\d{1,4})(?:\.(\d{1,4}))?", re.I)
 REPLY_SINCE = (5, 0, 0)     # the first version whose gates ask the reviewer about a blocker tagged lower
 INSTANCE_SINCE = (8, 15, 0)  # the first version requiring provider_instance when exclusions are enforced
 CAP_SINCE = (8, 16, 0)       # the first version enforcing the universal non-blocker cap in every gate
+ROUND1_LIMIT_SINCE = (8, 23, 0)  # the first version limiting how many follow-ups round 1 may fix
+ROUND1_FOLLOW_UP_LIMIT = 3   # the most distinct follow-ups a gate may fix in-gate in round 1
 NAMED_LOOKS = ("second opinion", "rebase look", "visual look", "reply")
 FINDING_LOOKS = ("visual look", "rebase look", "second opinion")
 # How much a tag holds back: a nit and a pre-existing finding are both listed, neither above the other.
@@ -451,7 +455,8 @@ def cap_diagnostics(record):
     Shared by check-next, table, and totals so every view applies the exact same rules:
       - follow-ups may be fixed in-gate (carry "commit") only in numbered round 1 alongside at least
         one numbered round-1 blocker — never when round 1 has 0 blockers, never in round 2+, and
-        never in a named look;
+        never in a named look — and, from review-gate 8.23.0, at most ROUND1_FOLLOW_UP_LIMIT distinct
+        follow-ups there;
       - a numbered round after a prior numbered round with 0 blockers (and no intervening
         unambiguous visual-look blocker) is an extra zero-blocker round;
       - check-next stops when there are no completed rounds yet, when the latest pass has 0 blockers,
@@ -540,6 +545,16 @@ def cap_diagnostics(record):
         for fid, places in sorted(breached_by_id.items())
     ]
 
+    # Round-1 follow-up fixes in their allowed place still count against one gate-wide limit, so a
+    # round 1 can't mix many follow-up fixes into its blocker fixes. Distinct IDs, never double-counting
+    # one already flagged above.
+    round1_fixed = sorted({
+        fid for (r, fid), info in fixed_fu_entries.items()
+        if r == 1 and info["numbered"] and round1_has_blocker and fid not in breached_by_id
+    })
+    limit_applies = bool(gate_tuple) and gate_tuple >= ROUND1_LIMIT_SINCE
+    round1_over = round1_fixed if limit_applies and len(round1_fixed) > ROUND1_FOLLOW_UP_LIMIT else []
+
     extra_rounds = []
     for prev, curr in zip(numbered_rounds, numbered_rounds[1:]):
         prev_blockers = bool(numbered_blockers.get(prev))
@@ -551,7 +566,7 @@ def cap_diagnostics(record):
         if not prev_blockers and not intervening_visual:
             extra_rounds.append((curr, prev))
 
-    breached = bool(extra_rounds or fixed_follow_ups)
+    breached = bool(extra_rounds or fixed_follow_ups or round1_over)
 
     non_decreasing = [
         (prev, curr, len(numbered_blockers.get(prev, ())), len(numbered_blockers.get(curr, ())))
@@ -667,6 +682,12 @@ def cap_diagnostics(record):
             f"follow-up #{item['id']} fixed in-gate in {one_line(item['where'])} "
             "(follow-ups may only be fixed in round 1 alongside a round-1 blocker)"
         )
+    if round1_over:
+        ids = ", ".join(f"#{fid}" for fid in round1_over)
+        stop_reasons.append(
+            f"round 1 fixed {len(round1_over)} follow-ups in-gate ({one_line(ids)}), over the limit of "
+            f"{ROUND1_FOLLOW_UP_LIMIT}; undo all but {ROUND1_FOLLOW_UP_LIMIT} and list the rest open"
+        )
 
     return {
         "cap_enforced": cap_enforced,
@@ -679,6 +700,7 @@ def cap_diagnostics(record):
         "recurring_blockers": recurring_blockers,
         "extra_rounds": extra_rounds,
         "fixed_follow_ups": fixed_follow_ups,
+        "round1_over": round1_over,
         "breached": breached,
         "stop_reasons": stop_reasons,
     }
@@ -697,6 +719,10 @@ def format_cap_breach(diag):
         word = "follow-up" if len(fixed) == 1 else "follow-ups"
         detail = ", ".join(f"#{item['id']} in {one_line(item['where'])}" for item in fixed)
         parts.append(f"{len(fixed)} {word} fixed outside cap ({detail})")
+    over = diag["round1_over"]
+    if over:
+        detail = ", ".join(f"#{fid}" for fid in over)
+        parts.append(f"{len(over)} round-1 follow-ups fixed, over the limit of {ROUND1_FOLLOW_UP_LIMIT} ({one_line(detail)})")
     return "; ".join(parts)
 
 
@@ -957,7 +983,8 @@ def gate_from_record(folder):
             "reviewer_minutes": reviewer_minutes,
             "cap_breached": cap_breached,
             "cap_extra_rounds": len(cap["extra_rounds"]) if cap_breached else 0,
-            "cap_fixed_follow_ups": len(cap["fixed_follow_ups"]) if cap_breached else 0}
+            "cap_fixed_follow_ups": len(cap["fixed_follow_ups"]) if cap_breached else 0,
+            "cap_round1_over_limit": len(cap["round1_over"]) if cap_breached else 0}
 
 
 def number(cell_text):
@@ -1078,7 +1105,8 @@ def table_gate(lines, start, end, header, columns, changed, verdict):
             "rounds": rounds if stated is None else stated, "rows": rows,
             "tagged": 0, "differed": 0, "changes": {}, "lowered_checked": {}, "replies": {},
             "round_minutes_total": None, "reviewer_minutes": {},
-            "cap_breached": False, "cap_extra_rounds": 0, "cap_fixed_follow_ups": 0}
+            "cap_breached": False, "cap_extra_rounds": 0, "cap_fixed_follow_ups": 0,
+            "cap_round1_over_limit": 0}
 
 
 def add(counter, key, amount=1):
@@ -1113,7 +1141,7 @@ def totals(since, as_json):
               "levels": {}, "results": {}, "rounds": {}, "reviewers": {},
               "tagged_by_reviewer": 0, "differed": 0, "changed_tags": {}, "lowered_checked": {}, "replies": {},
               "durations": {"gates": 0, "total_round_minutes": 0.0, "reviewers": {}},
-              "non_blocker_cap": {"gates": 0, "extra_rounds": 0, "fixed_follow_ups": 0},
+              "non_blocker_cap": {"gates": 0, "extra_rounds": 0, "fixed_follow_ups": 0, "round1_over_limit": 0},
               "unread": unread}
     raw_round_minutes = 0.0
     raw_reviewer_minutes = {}
@@ -1138,6 +1166,7 @@ def totals(since, as_json):
             result["non_blocker_cap"]["gates"] += 1
             result["non_blocker_cap"]["extra_rounds"] += gate["cap_extra_rounds"]
             result["non_blocker_cap"]["fixed_follow_ups"] += gate["cap_fixed_follow_ups"]
+            result["non_blocker_cap"]["round1_over_limit"] += gate["cap_round1_over_limit"]
         for rname, mins in gate["reviewer_minutes"].items():
             entry = raw_reviewer_minutes.setdefault(rname, {"reviews": 0, "total_minutes": 0.0})
             entry["reviews"] += 1
@@ -1188,6 +1217,9 @@ def totals(since, as_json):
             if cap["fixed_follow_ups"]:
                 word = "follow-up" if cap["fixed_follow_ups"] == 1 else "follow-ups"
                 cap_parts.append(f"{cap['fixed_follow_ups']} {word} fixed outside cap")
+            if cap["round1_over_limit"]:
+                cap_parts.append(f"{cap['round1_over_limit']} round-1 follow-ups fixed over the limit of "
+                                 f"{ROUND1_FOLLOW_UP_LIMIT}")
             gate_word = "gate" if cap["gates"] == 1 else "gates"
             print(f"Non-blocker cap exceeded (review.json only): {cap['gates']} {gate_word} ({'; '.join(cap_parts)}).")
         print()

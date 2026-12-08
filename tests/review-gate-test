@@ -1653,7 +1653,7 @@ t818_clean_plain = subprocess.run([sys.executable, "-I", script, "totals"], capt
 assert t818_clean_plain.returncode == 0 and "Non-blocker cap exceeded" not in t818_clean_plain.stdout and "Left out" not in t818_clean_plain.stdout, t818_clean_plain.stdout
 t818_clean_json = json.loads(subprocess.run([sys.executable, "-I", script, "totals", "--json"], capture_output=True, text=True, env=env818_clean, timeout=60).stdout)
 assert t818_clean_json["gates"] == 2 and t818_clean_json["unread"] == [], t818_clean_json
-assert t818_clean_json["non_blocker_cap"] == {"gates": 0, "extra_rounds": 0, "fixed_follow_ups": 0}
+assert t818_clean_json["non_blocker_cap"] == {"gates": 0, "extra_rounds": 0, "fixed_follow_ups": 0, "round1_over_limit": 0}
 # A malformed "in progress" record is still reported in unread.
 bad_mid = copy.deepcopy(mid_ok)
 bad_mid.pop("author")
@@ -1683,7 +1683,7 @@ assert t818_plain.returncode == 0, t818_plain.stderr
 assert "Non-blocker cap exceeded (review.json only): 3 gates (2 extra rounds after 0 blockers; 2 follow-ups fixed outside cap)." in t818_plain.stdout, t818_plain.stdout
 t818_json = json.loads(subprocess.run([sys.executable, "-I", script, "totals", "--json"], capture_output=True, text=True, env=env818, timeout=60).stdout)
 assert t818_json["gates"] == 4 and t818_json["from"] == {"review.json": 4, "handoff tables": 0}, t818_json
-assert t818_json["non_blocker_cap"] == {"gates": 3, "extra_rounds": 2, "fixed_follow_ups": 2}, t818_json
+assert t818_json["non_blocker_cap"] == {"gates": 3, "extra_rounds": 2, "fixed_follow_ups": 2, "round1_over_limit": 0}, t818_json
 
 # 12. 8.21.0 per-pass reviewers[].round_minutes validation and totals fallback (L-KAJ2).
 rev_rm_ok = copy.deepcopy(example)
@@ -1909,6 +1909,108 @@ t0 = time.monotonic()
 large_diag = module.cap_diagnostics(large_rec)
 elapsed = time.monotonic() - t0
 assert large_diag["recurring_blockers"] == [] and elapsed < 2.0, (elapsed, large_diag["recurring_blockers"])
+
+# 14. 8.23.0 round-1 follow-up limit (L-5BJV): at most 3 distinct follow-ups fixed in-gate in round 1,
+#     shared by check-next, table and totals, from gate 8.23.0 only.
+assert module.ROUND1_FOLLOW_UP_LIMIT == 3 and module.ROUND1_LIMIT_SINCE == (8, 23, 0)
+
+def r1_limit(n_fixed, gate="8.23.0", result="passed", dup_reviewer=False, blockers=1, extra=()):
+    findings = [blk(1 + i, 1, rev=sol_r1["name"], commit="a1b2c3d") for i in range(blockers)]
+    for i in range(n_fixed):
+        fid = 100 + i
+        findings.append({"id": fid, "round": 1, "reviewer": sol_r1["name"], "reviewer_tag": "follow-up",
+                         "tag": "follow-up", "checked": "read", "commit": "b2c3d4e", "title": f"Follow-up {fid}"})
+        if dup_reviewer:
+            findings.append({"id": fid, "round": 1, "reviewer": sonnet_r1["name"], "reviewer_tag": "follow-up",
+                             "tag": "follow-up", "checked": "read", "commit": "b2c3d4e", "title": f"Follow-up {fid}"})
+    findings.extend(extra)
+    rec = base_cap([copy.deepcopy(sol_r1), copy.deepcopy(sonnet_r1)], findings, result=result)
+    rec["gate"] = gate
+    return rec
+
+# Family of counts: 0..3 stay OK and clean; 4, 5, 8 and 18 STOP and print the diagnostic.
+for n in (0, 1, 3, 4, 5, 8, 18):
+    d = save(os.path.join(work, "cap", f"r1-limit-{n}"), r1_limit(n))
+    cn, tb = run("check-next", d), run("table", d)
+    assert tb.returncode == 0, (n, tb.stderr)
+    if n <= 3:
+        assert cn.returncode == 0 and cn.stdout.startswith("OK: round 1 has 1 blocker"), (n, cn.stdout)
+        assert "*Non-blocker cap exceeded:" not in tb.stdout, (n, tb.stdout)
+    else:
+        ids = ", ".join(f"#{100 + i}" for i in range(n))
+        assert cn.returncode == 1 and cn.stdout == (
+            f"STOP: round 1 fixed {n} follow-ups in-gate ({ids}), over the limit of 3; "
+            "undo all but 3 and list the rest open.\n"), (n, cn.stdout)
+        assert f"*Non-blocker cap exceeded: {n} round-1 follow-ups fixed, over the limit of 3 ({ids}).*" in tb.stdout, (n, tb.stdout)
+
+# Distinct IDs: 3 follow-ups each raised by two reviewers count as 3, not 6; 4 count as 4.
+assert run("check-next", save(os.path.join(work, "cap", "r1-limit-dup3"), r1_limit(3, dup_reviewer=True))).returncode == 0
+cn = run("check-next", save(os.path.join(work, "cap", "r1-limit-dup4"), r1_limit(4, dup_reviewer=True)))
+assert cn.returncode == 1 and "round 1 fixed 4 follow-ups in-gate" in cn.stdout, cn.stdout
+
+# Mid-gate ("in progress", no date) records are checked the same way before round 2.
+mid4 = r1_limit(4, result="in progress")
+mid4.pop("date")
+cn = run("check-next", save(os.path.join(work, "cap", "r1-limit-mid4"), mid4))
+assert cn.returncode == 1 and "over the limit of 3" in cn.stdout, (cn.returncode, cn.stdout, cn.stderr)
+
+# Older gates were compliant under their own rules: 8.22.0 and earlier, or an unreadable version, are never flagged.
+for old_gate in ("8.22.0", "8.16.0", "v8.22", "unknown"):
+    d = save(os.path.join(work, "cap", f"r1-limit-old-{old_gate}"), r1_limit(8, gate=old_gate))
+    cn, tb = run("check-next", d), run("table", d)
+    assert cn.returncode == 0 and tb.returncode == 0 and "*Non-blocker cap exceeded:" not in tb.stdout, (old_gate, cn.stdout, tb.stdout)
+for later_gate in ("8.23.1", "8.24.0", "9.0.0"):
+    cn = run("check-next", save(os.path.join(work, "cap", f"r1-limit-new-{later_gate}"), r1_limit(4, gate=later_gate)))
+    assert cn.returncode == 1 and "over the limit of 3" in cn.stdout, (later_gate, cn.stdout)
+
+# No double counting: with 0 round-1 blockers every fixed follow-up is already its own breach, and the
+# round-1 limit stays silent; follow-ups fixed in round 2 or a named look don't count toward round 1's limit.
+zero = r1_limit(5, blockers=0)
+cn = run("check-next", save(os.path.join(work, "cap", "r1-limit-zero"), zero))
+assert cn.returncode == 1 and "over the limit" not in cn.stdout and cn.stdout.count("with 0 round-1 blockers") == 5, cn.stdout
+later = r1_limit(3, extra=[
+    {"id": 200, "round": 2, "reviewer": sol_r1["name"], "reviewer_tag": "follow-up", "tag": "follow-up",
+     "checked": "read", "commit": "c3d4e5f", "title": "Round-2 follow-up"},
+    {"id": 201, "round": 3, "reviewer": sonnet_r1["name"], "reviewer_tag": "follow-up", "tag": "follow-up",
+     "checked": "read", "commit": "c3d4e5f", "title": "Visual-look follow-up", "look": "visual look"},
+])
+later["reviewers"][0]["rounds"], later["reviewers"][0]["reports"] = [1, 2], ["round-1-sol.md", "round-2-sol.md"]
+later["reviewers"][1]["rounds"], later["reviewers"][1]["reports"] = [1, "visual look"], ["round-1-sonnet.md", "look-1-sonnet.md"]
+cn = run("check-next", save(os.path.join(work, "cap", "r1-limit-later"), later))
+assert cn.returncode == 1 and "over the limit" not in cn.stdout and "follow-up #200 fixed in-gate in round 2" in cn.stdout \
+    and "follow-up #201 fixed in-gate in visual look" in cn.stdout, (cn.returncode, cn.stdout, cn.stderr)
+# Open (unfixed) follow-ups, nits and pre-existing fixes never count, however many.
+open_many = r1_limit(3, extra=[
+    {"id": 300 + i, "round": 1, "reviewer": sol_r1["name"], "reviewer_tag": tag, "tag": tag, "checked": "read",
+     "title": f"Item {i}", **({"commit": "d4e5f6a"} if tag != "follow-up" else {})}
+    for i, tag in enumerate(["follow-up"] * 6 + ["nit"] * 6 + ["pre-existing"] * 6)])
+assert run("check-next", save(os.path.join(work, "cap", "r1-limit-open"), open_many)).returncode == 0
+
+# totals sums the follow-ups over the limit, only on 8.23.0+ gates.
+state823 = os.path.join(work, "state-823")
+env823 = dict(os.environ, XDG_STATE_HOME=state823)
+save(os.path.join(state823, "agent-skills", "review-gate", "20261208-0100-app"), r1_limit(5))
+save(os.path.join(state823, "agent-skills", "review-gate", "20261208-0200-app"), r1_limit(3))
+save(os.path.join(state823, "agent-skills", "review-gate", "20261208-0300-app"), r1_limit(9, gate="8.22.0"))
+t823 = subprocess.run([sys.executable, "-I", script, "totals"], capture_output=True, text=True, env=env823, timeout=60)
+assert t823.returncode == 0 and "Non-blocker cap exceeded (review.json only): 1 gate (5 round-1 follow-ups fixed over the limit of 3)." in t823.stdout, t823.stdout
+t823_json = json.loads(subprocess.run([sys.executable, "-I", script, "totals", "--json"], capture_output=True, text=True, env=env823, timeout=60).stdout)
+assert t823_json["gates"] == 3 and t823_json["non_blocker_cap"] == {"gates": 1, "extra_rounds": 0, "fixed_follow_ups": 0, "round1_over_limit": 5}, t823_json
+
+# 15. 8.23.0 rules in SKILL.md and its references (L-XTN5, L-WEMZ, L-947R, L-5BJV).
+skill_text = open(os.path.join(skill, "SKILL.md"), encoding="utf-8").read()
+record_doc = open(os.path.join(skill, "references", "record.md"), encoding="utf-8").read()
+launching_doc = open(os.path.join(skill, "references", "launching.md"), encoding="utf-8").read()
+assert "extra-high reasoning for its risk or difficulty" in skill_text and "expiring-room step-up; doesn't change the review level" in skill_text
+assert "after every paid reviewer of the round has reported (record it under `skipped`)" in skill_text
+assert "keep the whole order" in skill_text and "drops the slot (every paid reviewer of the round has reported" in launching_doc
+assert "saved in the gate folder's `captures/` (never a folder beside it)" in skill_text
+assert "go in the folder's `captures/`, never in a folder beside it such as `review-pictures/`" in record_doc
+assert "at most three per gate" in skill_text and "(no-logic nits and pre-existing fixes: section 4)" in skill_text
+assert "in any round, outside the follow-up bounds" in skill_text
+for word in ("a simple literal or constant", "a single-condition guard", "never an in-place logic rewrite",
+             "a compound guard", "new or changed validation, merge or control-flow logic", "a loop, helper, parser or extra branch"):
+    assert word in skill_text, word
 
 print("review-gate-test: ok")
 EOF
