@@ -2,6 +2,8 @@
 
 Who reviews, by the author's family, the level, the round and what has room. `scripts/choose-reviewers` encodes this file: run it for each round's lineup ([SKILL.md, section 2](../SKILL.md#2-choose-the-reviewers)), and read this when a case is unclear. If the two ever differ, follow this file and say so in your handoff or reply.
 
+The script's T3 targets use the single-instance defaults (`codex`, `claudeAgent`, `antigravity`, `opencode`). On a host with several instances of one provider, pass the instance the owner's profile or the run's common file allows as `--instance <route>=<id>`, and every instance in the effective exclusion set as `--forbid-instance <id>`: a route whose instance is forbidden is out, as if it had no room. For a reviewer that fails after the round's others started, it names the new model that takes the failed focus, or the running reviewer that owes a supplemental pass on it (Limits, below).
+
 ## The models
 
 Reviewers come from four families: Claude (`Opus 5.5`, `Sonnet 5.5`), Codex (`GPT-6.2 Sol`), Gemini (`Gemini 4 Neon`, and `Gemini 4 Hydrogen` at Light, both on Antigravity) and the free pool (`DeepSeek V4.1 Flash` and `GLM-5.3 Flash`, on OpenCode's free tier first, then on OpenCode Go, plus `Kimi K3.1 Pro` on OpenCode Go as the Codex-short Standard/Deep lead below). Paid reviewers run at `high` reasoning, except Sol at `medium` and Neon at `xhigh` (extra high) on first full-diff reviews (round 1 and whole-diff fresh looks), visual looks, and Deep second opinions — stepping down to `high` on round 2+ incremental re-reviews, rebase looks, and standalone tag-question replies; the two free-pool OpenCode flash reviewers run at their `max` variant, `Kimi K3.1 Pro (Go)` at `high`, and Hydrogen at `high`.

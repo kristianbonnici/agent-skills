@@ -8,13 +8,14 @@ Usage:
                    [--antigravity-claude-available | --antigravity-claude-excluded]
                    [--neon-cant-review] [--hydrogen-limited] [--antigravity-gemini-unavailable]
                    [--opencode-free-limited] [--opencode-go-limited] [--skip-free <model>]... [--no-free]
-                   [--logic-only] [--forbid-instance <id>]... [--json]
+                   [--logic-only] [--instance <route>=<id>]... [--forbid-instance <id>]... [--json]
 
 It prints, for the author's family, the level, the round and what has room:
   - the reviewers, each with its T3 target (provider instance, model, reasoning option), its focus,
     whether it starts fresh (the author's own model) and, with --diff-size, its deadline;
   - each paid reviewer's fallbacks, in order: the other Claude bucket for a Claude reviewer, then the
-    lineup once that reviewer's family is out (Codex short, Neon can't review, Claude short);
+    lineup once that reviewer's family is out (Codex short, Neon can't review, Claude short), naming any
+    reviewer already running that then owes a supplemental pass on the failed reviewer's focus;
   - the free order for a free slot, whether the slot is required (Light and same-family fallbacks:
     keep the whole order) or dropped when it runs out, and where Light goes when it runs out;
   - the cross reviewer, the visual look's order, the forbidden instances and the rule it applied.
@@ -38,8 +39,11 @@ The states come from your brief, the run's common file, provider-usage and what 
                               deepseek-free, glm-free, deepseek-go, glm-go, kimi-go or haiku
   --no-free                   no model of the free order can review
   --logic-only                the diff touches no tests, docs, UX or project rules (Codex Deep, Claude short)
-  --forbid-instance <id>      an instance the gate must not use (repeatable); codex, claudeAgent,
-                              antigravity and opencode also take their reviewers out
+  --instance <route>=<id>     the allowed instance of a route (codex, claudeAgent, antigravity or opencode)
+                              when the owner's profile or the run's common file names one; without it the
+                              single-instance defaults (the route's own name) are printed
+  --forbid-instance <id>      an instance the gate must not use (repeatable); a route whose instance is
+                              forbidden is out, taking its reviewers with it
 
 It only computes: it reads nothing and launches nothing. Exit 0: a lineup; 3: no reviewer available
 (don't merge; report it as SKILL.md section 2 says); 64: a mistake in the command.
@@ -93,6 +97,9 @@ DEADLINES = {"paid": (20, 25, 35), "neon-xhigh": (25, 30, 40), "neon-high": (15,
 SIZES = ("small", "medium", "large")
 AUTHOR_FAMILIES = ("claude", "codex", "gemini", "other")
 FAMILY_WORD = {"claude": "Claude", "codex": "Codex", "gemini": "Gemini", "other": "free-model"}
+# The routes a reviewer launches through; on a host with several instances of one provider, the owner's
+# profile or the run's common file names the allowed one, given as --instance <route>=<id>.
+ROUTES = ("codex", "claudeAgent", "antigravity", "opencode")
 EXIT_NONE = 3
 EXIT_USAGE = 64
 
@@ -114,14 +121,28 @@ class State:
     def __init__(self, args):
         forbidden = {i.strip() for i in args.forbid_instance or () if i and i.strip()}
         self.forbidden = sorted(forbidden)
-        if args.codex_short or "codex" in forbidden:
+        self.ids = {route: route for route in ROUTES}
+        named = set()
+        for item in args.instance or ():
+            route, sep, given = item.partition("=")
+            route, given = route.strip(), given.strip()
+            if not sep or route not in ROUTES or not given or any(c.isspace() for c in given):
+                raise UsageError(f"--instance takes <route>=<id>, the route one of {', '.join(ROUTES)}: {item!r}")
+            if route in named:
+                raise UsageError(f"--instance names the {route} route twice")
+            named.add(route)
+            self.ids[route] = given
+        self.ids_given = bool(named)
+        # A route whose allowed instance is forbidden is out, as if its provider had no room.
+        out_routes = {route for route, given in self.ids.items() if given in forbidden}
+        if args.codex_short or "codex" in out_routes:
             self.codex = "short"
         elif args.codex_reserved_for_deep:
             self.codex = "reserved"
         else:
             self.codex = "normal"
-        antigravity_out = "antigravity" in forbidden
-        self.claude_agent_ok = not (args.claude_agent_short or args.claude_short or "claudeAgent" in forbidden)
+        antigravity_out = "antigravity" in out_routes
+        self.claude_agent_ok = not (args.claude_agent_short or args.claude_short or "claudeAgent" in out_routes)
         if args.antigravity_claude_excluded or antigravity_out or args.claude_short:
             self.antigravity_claude = "excluded"
         elif args.antigravity_claude_available:
@@ -133,7 +154,7 @@ class State:
         self.neon_ok = not (args.neon_cant_review or gemini_out)
         self.hydrogen_ok = not (args.hydrogen_limited or gemini_out)
         out = set(args.skip_free or ())
-        if args.no_free or "opencode" in forbidden:
+        if args.no_free or "opencode" in out_routes:
             out.update(m for m in FREE_MODELS if MODELS[m]["instance"] == "opencode")
         if args.no_free:
             out.add("haiku")
@@ -163,7 +184,7 @@ class State:
             claude = "Claude short"
         else:
             primary, fallback, _ = self.claude_bucket()
-            claude = f"Claude on {primary}" + (f" (then {fallback})" if fallback else "")
+            claude = f"Claude on {self.ids[primary]}" + (f" (then {self.ids[fallback]})" if fallback else "")
         neon = "Neon available" if self.neon_ok else "Neon can't review"
         hydrogen = "Hydrogen available" if self.hydrogen_ok else "Hydrogen limited"
         return "; ".join((codex, claude, neon, hydrogen))
@@ -398,20 +419,20 @@ def is_fresh(key, author, author_model):
     return (author == "codex" and key == "sol") or (author == "gemini" and key == "neon")
 
 
-def describe(key, st, author, author_model, size, later=False, role=None, look=False):
+def describe(key, st, author, author_model, size, later=False, role=None, look=False, route=None):
     model = MODELS[key]
     effort = effort_of(key, later)
-    instance = instance_of(key, st)
-    prefix = "Antigravity " if instance == "antigravity" and model["family"] == "claude" else ""
-    option = "thought_level" if instance == "antigravity" else model["option"]
+    route = route or instance_of(key, st)
+    prefix = "Antigravity " if route == "antigravity" and model["family"] == "claude" else ""
+    option = "thought_level" if route == "antigravity" else model["option"]
     entry = {
         "key": key,
         "name": f"{prefix}{model['name']}, {effort}",
         "family": model["family"],
-        "provider_instance": instance,
-        "target": {"providerInstanceId": instance, "model": model["model"],
+        "provider_instance": st.ids[route],
+        "target": {"providerInstanceId": st.ids[route], "model": model["model"],
                    "options": [{"id": option, "value": effort}]},
-        "interaction_mode": "plan" if instance in ("antigravity", "opencode") else None,
+        "interaction_mode": "plan" if route in ("antigravity", "opencode") else None,
         "effort": effort,
         "role": role,
         "fresh": is_fresh(key, author, author_model),
@@ -452,16 +473,50 @@ FAILS = {"codex": "Codex short (or Sol out for this round after one stall or tim
          "neon": "Neon can't review", "claude": "Claude short"}
 
 
+def bucket_step(key, st):
+    """For a Claude reviewer, its first fallback: the same model on the other Claude bucket, if it has one."""
+    if MODELS[key]["family"] != "claude" or key == "haiku":
+        return None
+    primary, fallback, condition = st.claude_bucket()
+    if not fallback:
+        return None
+    step = {"when": f"{st.ids[primary]} fails", "use": f"the same model on {st.ids[fallback]}", "route": fallback}
+    if condition:
+        step["condition"] = condition
+    return step
+
+
+def late_recovery(failed, lineup, new, author):
+    """How the failed reviewer's focus is covered when it fails after the round's other reviewers started.
+
+    The running reviewers keep the focus they were briefed with. A new distinct paid model in the fallback
+    lineup takes the failed focus. With none, each running reviewer whose role the fallback lineup widens
+    owes a fresh supplemental pass on the uncovered focus once its first pass reports, and the round settles
+    on both reports. Returns [("launch" or "supplemental", key, focus)]."""
+    before = {s["key"]: s["role"] for s in lineup.slots if s["kind"] == "paid"}
+    lost = before[failed]
+    added = [s["key"] for s in new.slots if s["kind"] == "paid" and s["key"] not in before]
+    if added:
+        return [("launch", added[0], lost)] if lost not in (OPEN, FULL) else []
+    passes = []
+    for slot in new.slots:
+        key = slot.get("key")
+        if slot["kind"] != "paid" or key == failed or key not in before or before[key] == slot["role"]:
+            continue
+        if key == "neon" and author == "gemini":
+            continue  # never fresh Neon on a Gemini change in a focused role
+        focus = slot["role"] if slot["role"] != FULL else (lost if lost not in (OPEN, FULL) else FULL)
+        passes.append(("supplemental", key, focus))
+    return passes
+
+
 def slot_fallbacks(key, lineup, author, level, st, author_model, logic_only, size):
     """What replaces a paid reviewer that fails, in order."""
     steps = []
     family = MODELS[key]["family"]
     if family == "claude":
-        primary, fallback, condition = st.claude_bucket()
-        if fallback:
-            step = {"when": f"{primary} fails", "use": f"the same model on {fallback}"}
-            if condition:
-                step["condition"] = condition
+        step = bucket_step(key, st)
+        if step:
             steps.append(step)
         change = "claude"
     else:
@@ -476,6 +531,14 @@ def slot_fallbacks(key, lineup, author, level, st, author_model, logic_only, siz
             "lineup": [describe(k, after, author, author_model, size)["name"] for k in new.paid_keys()]
             + (["one free reviewer"] if any(s["kind"] == "free" for s in new.slots) else []),
             "adds": adds}
+    late = []
+    for kind, k, focus in late_recovery(key, lineup, new, author):
+        name = describe(k, after, author, author_model, size)["name"]
+        late.append(f"launch {name} on {focus}, the failed reviewer's focus" if kind == "launch" else
+                    f"after {name} reports its first pass, queue a fresh supplemental pass on it covering {focus}; "
+                    "the round settles on both reports")
+    if late:
+        step["if_it_fails_late"] = late
     steps.append(step)
     return steps
 
@@ -503,6 +566,7 @@ def choose(args):
     out = {
         "author_family": author, "author_model": author_model, "level": level, "round": args.round,
         "state": st.describe(), "forbidden_instances": st.forbidden,
+        "instances": dict(st.ids), "instances_given": st.ids_given,
     }
     cross = cross_reviewer(author, level, st, author_model)
     if cross == "neon" and author == "gemini":  # never: the table has no such cell, but keep the invariant
@@ -523,7 +587,7 @@ def choose(args):
                        "a free reviewer, Hydrogen, Haiku or fresh Neon asked for goes to the cross reviewer")
         out["re_reviewers"] = [describe(k, st, author, author_model, size, later=True) for k in eligible]
         primary, fallback, _ = st.claude_bucket()
-        chain = ([f"a Claude reviewer: the same model on {fallback}"] if fallback else []) + \
+        chain = ([f"a Claude reviewer: the same model on {st.ids[fallback]}"] if fallback else []) + \
             ([out["cross_reviewer"]["name"] + " (the cross reviewer)"] if cross else [])
         out["re_review_fallbacks"] = chain
         out["not_re_reviewing"] = ["free reviewers", "Kimi K3.1 Pro (Go)", "Gemini 4 Hydrogen", "Claude Haiku 5.5"] + \
@@ -540,6 +604,11 @@ def choose(args):
                 tries += [describe(k, st, author, author_model, size) for k in order]
             else:
                 tries.append(describe(key, st, author, author_model, size))
+                step = bucket_step(key, st)
+                if step:
+                    entry = describe(key, st, author, author_model, size, route=step["route"])
+                    entry["condition"] = step.get("condition")
+                    tries.append(entry)
         out["rule"] = rule
         out["reviewers"] = tries[:1]
         out["fallbacks"] = tries[1:]
@@ -621,6 +690,8 @@ def text_report(out):
                 else:
                     then = "no reviewer available" if step["no_reviewer_available"] else " + ".join(step["lineup"])
                     lines.append(f"     if {step['when']}: {then}")
+                    for late in step.get("if_it_fails_late", ()):
+                        lines.append(f"       (if it fails late: {late})")
         if out.get("fallbacks"):
             lines.append("Then, in order: " + "; ".join(e["name"] for e in out["fallbacks"]) + ".")
         if out.get("free_slot"):
@@ -631,6 +702,11 @@ def text_report(out):
     cross = out["cross_reviewer"]
     lines.append("Cross reviewer: " + (cross["name"] if cross else "none") + ".")
     lines.append("Visual look order: " + ("; ".join(out["visual_look_order"]) or "none") + ".")
+    if not out["instances_given"]:
+        lines.append("Instances: single-instance defaults; with several instances of a provider, pass the allowed one "
+                     "as --instance <route>=<id>.")
+    else:
+        lines.append("Instances: " + ", ".join(f"{r}={i}" for r, i in out["instances"].items()) + ".")
     if out["forbidden_instances"]:
         lines.append("Forbidden instances: " + ", ".join(out["forbidden_instances"]) + ".")
     if out["no_reviewer_available"]:
@@ -652,6 +728,7 @@ def build_parser():
         parser.add_argument("--" + flag, action="store_true")
     parser.add_argument("--skip-free", action="append", choices=FREE_MODELS)
     parser.add_argument("--forbid-instance", action="append")
+    parser.add_argument("--instance", action="append")
     return parser
 
 
