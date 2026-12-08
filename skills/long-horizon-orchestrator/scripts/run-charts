@@ -271,8 +271,9 @@ class Clock:
         return int(delta.total_seconds() // 60)
 
 
-def graph(facts: dict, scope: str = "whole run") -> str:
-    """graph.mmd; scope names the orchestrator's span ("round 2" for one round's view)."""
+def graph(facts: dict, scope: str = "whole run", merged_elsewhere: set[str] = frozenset()) -> str:
+    """graph.mmd; scope names the orchestrator's span ("round 2" for one round's view), and merged_elsewhere
+    the round's tasks that merged in a later round, which get no line into the round's commit."""
     tasks = facts["tasks"]
     branch = facts.get("integration", {}).get("branch", "main")
     head = facts.get("integration", {}).get("head", "")
@@ -351,7 +352,7 @@ def graph(facts: dict, scope: str = "whole run") -> str:
         if t.get("took_place_of"):
             edges.append((f"  {node(t['took_place_of'])} -.-> {node(t['id'])}", "place"))
     for t in tasks:
-        if t.get("status", "merged") == "merged" and not t.get("qa"):
+        if t.get("status", "merged") == "merged" and not t.get("qa") and t["id"] not in merged_elsewhere:
             arrow = "--->" if t.get("first_wave") else "-->"
             edges.append((f"  {node(t['id'])} {arrow} MAIN", "merge"))
     for t in tasks:
@@ -514,6 +515,27 @@ def task_rounds(facts: dict) -> dict[str, int]:
         started = [n for n, a in starts if a is not None and m is not None and m >= a - timedelta(minutes=15)]
         return max(started) if started else starts[0][0]
     return {t["id"]: int(t["round"]) if is_number(t.get("round")) else launched_in(t.get("launched")) for t in facts["tasks"]}
+
+
+def merged_later(facts: dict) -> dict[str, int]:
+    """The merged tasks that finished more than 5 minutes past their round's end, each with the round it finished
+    in (the latest that had started 15 minutes after its finish, else the first), from the run's own times: the
+    map gives them a "merged in round N" chip instead of a line into their round's commit. Empty without rounds."""
+    rounds = facts.get("rounds") or []
+    if not rounds:
+        return {}
+    clock = facts_clock(facts)
+    at = lambda v: datetime.strptime(v, clock.format)
+    numbered = [(int(rd.get("n") or i), rd) for i, rd in enumerate(rounds, 1)]
+    ends = {n: rd.get("end") for n, rd in numbered}
+    round_of = task_rounds(facts)
+    out = {}
+    for t in facts["tasks"]:
+        end = ends.get(round_of.get(t["id"]))
+        if t.get("status", "merged") == "merged" and t.get("ended") and end and at(t["ended"]) > at(end) + timedelta(minutes=5):
+            started = [n for n, rd in numbered if rd.get("start") and at(t["ended"]) >= at(rd["start"]) - timedelta(minutes=15)]
+            out[t["id"]] = max(started) if started else numbered[0][0]
+    return out
 
 
 def pick_round(facts: dict, which: str | None) -> dict | None:
@@ -2869,11 +2891,12 @@ def efficiency_line(eff: dict | None, label: str = "Efficiency") -> str:
 
 
 def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_span: tuple[str, str] | None = None,
-             round_of: dict[str, int] | None = None) -> tuple[dict, list[str], list[str]]:
+             round_of: dict[str, int] | None = None, later: dict[str, int] | None = None) -> tuple[dict, list[str], list[str]]:
     """The run map's data, with every time in minutes from the start of the run's first day, and
     the files it draws (marks, pictures) by index: once as the standalone page loads them, once as
-    absolute paths for html_render. round_of gives every task's round when the facts are one round's
-    view (round_view), so a "built on" names an earlier round's task the view doesn't hold."""
+    absolute paths for html_render. round_of and later give every task's round and the round a late merge
+    landed in when the facts are one round's view (round_view), whose clipped times can't tell either, so a
+    "built on" names an earlier round's task the view doesn't hold and a late merge keeps its chip."""
     run = facts.get("run") or {}
     turn_times = [v for item in [run, *facts["tasks"]] for turn in item.get("turns") or [] for v in turn]
     values = times_of(facts) + turn_times
@@ -3009,11 +3032,8 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
                        "base": rd.get("base", ""), "head": rd.get("head", ""), "headNote": rd.get("head_note", ""),
                        "last": rd.get("last", n == len(facts["rounds"]))})
 
-    def round_at(m) -> int | None:
-        started = [rd["n"] for rd in rounds if rd["start"] is not None and m is not None and m >= rd["start"] - 15]
-        return max(started) if started else (rounds[0]["n"] if rounds else None)
-
     round_of = round_of or task_rounds(facts)
+    later = merged_later(facts) if later is None else later
     tasks = []
     for t in facts["tasks"]:
         launched, ended = minute(t.get("launched")), minute(t.get("ended"))
@@ -3043,9 +3063,8 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
             tasks[-1]["round"] = mine
             if t.get("elsewhere"):
                 tasks[-1]["elsewhere"] = t["elsewhere"]
-            end = next((rd["end"] for rd in rounds if rd["n"] == mine), None)
-            if t.get("status", "merged") == "merged" and ended is not None and end is not None and ended > end + 5:
-                tasks[-1]["later"] = round_at(ended)
+            if t["id"] in later:
+                tasks[-1]["later"] = later[t["id"]]
             # what it built on: earlier rounds' tasks whose lines it changed most (not those it waited for)
             picks = [[u, int(c)] for u, c in t.get("built_on") or []
                      if (round_of.get(u) or 99) < (mine or 0) and u not in (t.get("needs") or []) and is_number(c) and c >= 15]
@@ -3395,8 +3414,9 @@ def main(argv: list[str]) -> int:
         reff = efficiency_data(facts, base, None, rcosts, tasks=ids | {f"final-fix-{n}"}, only_round=n)
         # the cards' costs: the round's own figures, else each task's from the whole run's file (a task is one
         # round's), never the whole run's orchestrator or totals on the round's map
+        late = merged_later(facts)   # from the run's own times, which the view clips to the round
         data, _, paths = map_data(view, base, costs=rcosts or costs, efficiency=reff,
-                                  usage_span=(view["run"]["start"], view["run"]["end"]), round_of=task_rounds(facts))
+                                  usage_span=(view["run"]["start"], view["run"]["end"]), round_of=task_rounds(facts), later=late)
         if not rcosts:
             data.pop("cost", None)
             data["orch"].pop("cost", None)
@@ -3415,7 +3435,7 @@ def main(argv: list[str]) -> int:
             "cost": {"total": rcosts["totals"].get("total"), "incomplete": partial(rcosts["totals"])} if rcosts else None,
             "line": tail,
         }
-        drawn, scope = view, f"round {n}"
+        drawn, scope, elsewhere = view, f"round {n}", {i for i, m in late.items() if i in ids and m != n}
     else:
         data, _, paths = map_data(facts, base, costs=costs, efficiency=eff)
         line = summary(facts)
@@ -3423,8 +3443,8 @@ def main(argv: list[str]) -> int:
         extra = usage_line(usage) if usage else ""
         cost_line = costs.get("paragraph", "") if costs else ""
         eff_line = efficiency_line(eff)
-        drawn, scope = facts, "whole run"
-    (folder / "graph.mmd").write_text(graph(drawn, scope))
+        drawn, scope, elsewhere = facts, "whole run", set()
+    (folder / "graph.mmd").write_text(graph(drawn, scope, elsewhere))
     (folder / "timeline.mmd").write_text(timeline(drawn, scope))
     (folder / "summary.txt").write_text(
         line + "\n"
