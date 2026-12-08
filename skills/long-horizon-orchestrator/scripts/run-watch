@@ -13,7 +13,7 @@ Usage: run-watch <run directory> [--watch <file>|-] [--as <computer>]
 It reads <run directory>/watch.json (or --watch), which the orchestrator writes in Prepare and
 adds each task to at launch:
 
-  {"started": "<the run's start, ISO 8601>", "repo": "<integration checkout>",
+  {"started": "<the run's start, ISO 8601>", "repo": "<integration checkout>", "run": "<optional run ID>",
    "integration_branch": "main", "keep_awake_pid": 123, "sampler_pid": 456,
    "tasks": {"A": {"worktree": "<path>", "harness": "claude-code|codex|<other>",
                    "session": "<optional session ID>", "session_log": "<optional log path>",
@@ -115,7 +115,11 @@ Each line starts with a word saying what it is:
   commit / merged / report <task> <time>   the exact time of each new commit made in a task's
                    worktree, of each merge of its branch into the integration branch, and of each
                    report-back it sent, once each, for the ledger; they are also added to
-                   <run directory>/times.log, so a wake that skimmed them loses none
+                   <run directory>/times.log, so a wake that skimmed them loses none. A report-back is
+                   a line of a call's input (any tool's: a T3 send, or a shell or ssh call that sends
+                   it) that starts with "[long-horizon-orchestrator] run=<this run> task=<this task>";
+                   the run is watch.json's "run", else the run directory's name. The mark anywhere
+                   else on a line, or another run's or task's report, is never one (L-HGTG).
   cleanup <task>   a task with status "merged", no "cleaned" marker in watch.json, and a worktree
                    path still on disk 30 minutes or more after its last turn ended (once when first
                    crossing 30m, then at most hourly while still uncleaned)
@@ -243,6 +247,10 @@ CODEX_SHELL = {"shell", "shell_command", "exec_command", "exec", "local_shell", 
                "unified_exec"}
 AGENT_CLIS = {"codex", "claude", "opencode", "gemini", "agy", "copilot", "cursor-agent", "ccs"}
 REPORT = "[long-horizon-orchestrator]"
+# L-HGTG: a report-back is a line that starts with the mark and names this run and this task, never the mark
+# anywhere else (a test fixture, a heredoc, a quoted example, another run's or task's report in a shared log).
+REPORT_LINE = re.compile(r"^\[long-horizon-orchestrator\][ \t]+run=(\S+)[ \t]+task=(\S+)(.*)$", re.M)
+REPORT_DEPTH = 4   # layers of JSON and shell quoting a report is unwrapped from (a shell call that sends it)
 # Why a "ready" task isn't merged (references/ledger.md lists the same, in this order; the test holds them equal).
 # --update-watch keeps "ready_reason" on a "ready" task, one of these, and on no other; heartbeat reads them from here.
 MERGE_WINDOW_WAIT = "waiting for merge window"
@@ -761,7 +769,50 @@ def find_antigravity_db(task: dict, remembered: str | None) -> str | None:
     return None
 
 
-def claude_calls(path: str) -> tuple[dict, list, list]:
+def report_statuses(value, run: str, task: str, depth: int = 0) -> list[str]:
+    """L-HGTG's one classifier of report-backs, for every log reader: the status of each line in a call's input
+    that starts with the report mark and names this run and this task, whatever the tool (a T3 send, a shell
+    call that sends it, the same over ssh). A string is read as lines; one holding the mark elsewhere on a line
+    is unwrapped once more: as JSON when it is a JSON object or list, else as shell words, of which only a JSON
+    argument (the send's arguments) or a nested script (an ssh or sh -c command) is read again. A quoted string
+    that merely starts with the mark (a test fixture, an echo) is an argument, never a report."""
+    found: list[str] = []
+    if depth > REPORT_DEPTH:
+        return found
+    if isinstance(value, dict):
+        for v in value.values():
+            found += report_statuses(v, run, task, depth)
+        return found
+    if isinstance(value, list):
+        for v in value:
+            found += report_statuses(v, run, task, depth)
+        return found
+    if not isinstance(value, str) or REPORT not in value:
+        return found
+    for m in REPORT_LINE.finditer(value):
+        if m.group(1) == run and m.group(2) == task:
+            st = re.search(r"(?:^|\s)status=(\w+)", m.group(3))
+            found.append(st.group(1) if st else "?")
+    if found or all(line.startswith(REPORT) for line in value.splitlines() if REPORT in line):
+        return found
+    text = value.strip()
+    if text[:1] in "{[":
+        try:
+            return report_statuses(json.loads(text), run, task, depth + 1)
+        except ValueError:
+            pass
+    try:
+        words = shlex.split(value, comments=False, posix=True)
+    except ValueError:
+        return found
+    if words != [value]:
+        for w in words:
+            if REPORT in w and not w.lstrip().startswith(REPORT):
+                found += report_statuses(w, run, task, depth + 1)
+    return found
+
+
+def claude_calls(path: str, run: str = "", task: str = "") -> tuple[dict, list, list]:
     """Open calls (id -> call), report-backs, and when every shell call started, in a Claude Code log."""
     calls, reports, backgrounded, notified, starts = {}, [], {}, set(), []
     try:
@@ -794,10 +845,9 @@ def claude_calls(path: str) -> tuple[dict, list, list]:
                                           "bg": bool(inp.get("run_in_background"))}
                     if c.get("name") in CLAUDE_SHELL:
                         starts.append((c.get("id"), t))
-                    blob = json.dumps(inp)
-                    if REPORT in blob:
-                        m = re.search(r"status=(\w+)", blob)
-                        reports.append((c.get("id"), t, m.group(1) if m else "?"))
+                    said = report_statuses(inp, run, task)
+                    if said:   # one report per call: its first report line
+                        reports.append((c.get("id"), t, said[0]))
                 elif c.get("type") == "tool_result":
                     cid = c.get("tool_use_id")
                     call = calls.get(cid)
@@ -816,7 +866,7 @@ def claude_calls(path: str) -> tuple[dict, list, list]:
     return calls, reports, starts
 
 
-def codex_calls(path: str) -> tuple[dict, list, list]:
+def codex_calls(path: str, run: str = "", task: str = "") -> tuple[dict, list, list]:
     calls, reports, starts = {}, [], []
     try:
         f = open(path, errors="replace")
@@ -840,9 +890,9 @@ def codex_calls(path: str) -> tuple[dict, list, list]:
                                            "shell": name in CODEX_SHELL, "bg": False}
                 if name in CODEX_SHELL:
                     starts.append((p.get("call_id"), t))
-                if REPORT in str(text):
-                    m = re.search(r"status=(\w+)", str(text))
-                    reports.append((p.get("call_id"), t, m.group(1) if m else "?"))
+                said = report_statuses(p.get("arguments") or p.get("input") or p.get("action"), run, task)
+                if said:
+                    reports.append((p.get("call_id"), t, said[0]))
             elif kind.endswith("_output"):
                 calls.pop(p.get("call_id"), None)
     return calls, reports, starts
@@ -1431,9 +1481,18 @@ def locate_session_log(task: dict, kind: str | None, launched: float, procs: dic
     return None
 
 
-def read_session(kind: str | None, log: str) -> tuple[dict, list, list, list]:
-    """A Claude Code or Codex log's open calls, report-backs, the logs read (a Claude log's subagents too) and
-    shell-call starts; nothing for a harness it has no parser for."""
+def run_name(watch: dict, run_dir: str) -> str:
+    """The run's ID, which its report-backs name (run=<ID>): watch.json's "run" (the one an --as check there is
+    sent), else the run directory's name, which is the ledger's."""
+    named = watch.get("run") if isinstance(watch, dict) else None
+    if isinstance(named, str) and named.strip():
+        return named.strip()
+    return os.path.basename(os.path.normpath(os.path.abspath(run_dir)))
+
+
+def read_session(kind: str | None, log: str, run: str = "", task: str = "") -> tuple[dict, list, list, list]:
+    """A Claude Code or Codex log's open calls, report-backs of this run's task (report_statuses), the logs
+    read (a Claude log's subagents too) and shell-call starts; nothing for a harness it has no parser for."""
     if kind not in ("claude", "codex"):
         return {}, [], [], []
     calls, reports, starts = {}, [], []
@@ -1442,7 +1501,7 @@ def read_session(kind: str | None, log: str) -> tuple[dict, list, list, list]:
     if kind == "claude" and os.path.isdir(sub) and "/subagents/" not in log:
         logs += [os.path.join(sub, n) for n in os.listdir(sub) if n.endswith(".jsonl")]
     for path in logs:
-        c, r, st = (claude_calls if kind == "claude" else codex_calls)(path)
+        c, r, st = (claude_calls if kind == "claude" else codex_calls)(path, run, task)
         calls.update(c)
         reports += r
         starts += st
@@ -1565,7 +1624,7 @@ def times_before_finishing(run_dir: str, watch: dict) -> tuple[list[str], list[s
         try:   # one task's unreadable or malformed log never stops the others, nor any reflog
             log = locate_session_log(task, kind, parse_time(task.get("launched")) or started, {}, {}, sessions.get(tid))
             if log and os.access(log, os.R_OK):
-                reports_by_task[tid] = read_session(kind, log)[1]
+                reports_by_task[tid] = read_session(kind, log, run_name(watch, run_dir), tid)[1]
             elif log:
                 unread.append(f"{tid}: its session log {log} can't be read, so its report-backs weren't scanned")
         except Exception as e:   # noqa: BLE001 — another program's file: a row of any shape fails this task alone
@@ -1810,7 +1869,7 @@ def main(argv: list[str]) -> int:
     for name, cfg in remote.items():
         if "error" in cfg:
             continue
-        sub_watch = {"started": iso(started), "computer": name, "tasks": remote_tasks[name],
+        sub_watch = {"started": iso(started), "computer": name, "run": run_name(watch, run_dir), "tasks": remote_tasks[name],
                      "deadline_seconds": max(5, int(SSH_S - SSH_CONNECT_S) - 10),   # after the connect, with room
                      "ack": acks.get(name, [])}   # the one-time lines the last result that arrived carried
         if watch.get("finishing"):
@@ -1889,7 +1948,8 @@ def main(argv: list[str]) -> int:
                          "it sees only the task's processes and files, so read its thread for stuck calls")
             blind_told.add(tid)
         # only a harness it knows, through its own parser
-        calls, reports, logs, starts = read_session(kind, log) if readable else ({}, [], [], [])
+        calls, reports, logs, starts = (read_session(kind, log, run_name(watch, run_dir), tid) if readable
+                                        else ({}, [], [], []))
         reports_by_task[tid] = reports
         if kind == "codex" and log:
             # T3 starts a `codex app-server` per thread; its commands are its descendants, whatever
