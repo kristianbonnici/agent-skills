@@ -72,6 +72,10 @@ Each line starts with a word saying what it is:
   quiet <task>     a running task whose session log (or Antigravity conversation DB and its -wal),
                    worktree and run folder haven't changed for 20 minutes and whose processes
                    are idle
+  failed-run <task> <thread> at <HH:MM>   a running T3 task whose latest run in T3's statev2.sqlite
+                   has status "failed" (with no newer ordinal run started), printing its compact
+                   error summary from payload_json / error turn item (or "run failed") until a newer
+                   run starts or the task leaves running
   blind <task>     (once per task; kept in its state file's "blind" list until its log or
                    conversation DB is found, and for the whole run for a task on another computer)
                    a running task whose session log this script can't read (a harness it doesn't
@@ -132,10 +136,11 @@ Each line starts with a word saying what it is:
                    crossing 30m, then at most hourly while still uncleaned)
   note             watch.json is missing or unreadable (the machine checks still ran)
   watch: <what>    (each wake, until fixed; never in --as mode, nor once "finished") a check watch.json turns
-                   off without a word (L-R233): a top-level key outside WATCH_KEYS (with "did you mean"), one of
+                   off without a word (L-R233, L-8KBM): a top-level key outside WATCH_KEYS (with "did you mean"), one of
                    another type, and, unless "finishing": "repo" without "integration_branch" (or the reverse),
                    <run directory>/usage without "sampler_pid" or usage/sampler.pid, keep-awake.pid without
-                   "keep_awake_pid"
+                   "keep_awake_pid", or an explicit "usage_marks" object that is empty or missing a weekly mark
+                   for a primary provider with running tasks
   unreachable <computer>   (each wake it happens) the SSH check of that computer gave nothing: ssh
                    failed or timed out, no run directory or no copy of run-watch there, a copy
                    older than 5.10.0 (no --as), a Python too old, run-watch out of time there, or
@@ -247,7 +252,7 @@ SHELL_WORD = re.compile(r"-{0,2}[A-Za-z0-9][A-Za-z0-9._/-]*")
 SAFE_NATIVE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 INSTALLED = (".claude/skills", ".agents/skills", ".codex/skills")   # where the hosts read this skill there (install/hosts.tsv)
 # The words whose line names a task or a process right after the word: another computer's name goes after it.
-NAMED = {"hang", "idle", "approval", "quiet", "blind", "commit", "merged", "report", "hog", "vm", "leftover", "slept", "cleanup"}
+NAMED = {"hang", "idle", "approval", "quiet", "failed-run", "blind", "commit", "merged", "report", "hog", "vm", "leftover", "slept", "cleanup"}
 TIMES_SENT_BYTES = 200_000   # the end of times.log there that comes back with each check
 ONCE_KEPT = 300              # one-time lines kept pending there; past that the oldest go (a computer unacknowledged that long)
 ONCE_ID = re.compile(r"\d{1,12}-\d{1,9}")   # "<the run's start>-<its sequence number>"
@@ -325,12 +330,15 @@ def watch_key_faults(watch: dict, keys=None) -> list:
 
 
 def watch_key_lines(watch: dict, run_dir: str) -> list:
-    """L-R233: one "watch:" line on each wake for each check watch.json turns off without a word: a key unknown
-    or of another type, and, while the run is active, a check set up halfway (the repository without its
-    branch, the run's usage/ folder or keep-awake.pid without the process ID the check reads). A whole
+    """L-R233 / L-8KBM: one "watch:" line on each wake for each check watch.json turns off without a word: a key
+    unknown or of another type, and, while the run is active, a check set up halfway (the repository without its
+    branch, the run's usage/ folder or keep-awake.pid without the process ID the check reads, or an explicit
+    "usage_marks" object that is empty or missing a weekly mark for a primary provider with running tasks). A whole
     watch.json gives none, and a finished one none either."""
     import json
+    import math
     import os
+    import re
     if not isinstance(watch, dict) or watch.get("finished"):
         return []
     lines = [f"watch: {fault}: nothing reads it" if fault.startswith("unknown") else f"watch: {fault}: its check is off"
@@ -348,6 +356,43 @@ def watch_key_lines(watch: dict, run_dir: str) -> list:
     if os.path.exists(os.path.join(run_dir, "keep-awake.pid")) and watch.get("keep_awake_pid") is None:
         lines.append(f"watch: {os.path.join(run_dir, 'keep-awake.pid')} is there but no \"keep_awake_pid\": "
                      "the keep-awake isn't checked; record it with --update-watch")
+    marks = watch.get("usage_marks")
+    tasks = watch.get("tasks")
+    if isinstance(marks, dict) and isinstance(tasks, dict):
+        running = [v for v in tasks.values() if isinstance(v, dict) and v.get("status", "running") == "running"]
+        if running:
+            needed = set()
+            for v in running:
+                harness = str(v.get("harness") or "").lower()
+                model = str(v.get("model") or "").lower()
+                slog = str(v.get("session_log") or "")
+                if "antigravity" in harness or (not harness and (slog.endswith(".db") or re.search(r"\bgemini\b", model))):
+                    if re.search(r"\b(claude|opus|sonnet|haiku|fable|gpt)\b", model) or "gpt-" in model:
+                        needed.add("antigravity.claude_and_gpt_models_weekly")
+                    else:
+                        needed.add("antigravity.gemini_models_weekly")
+                elif ("claude" in harness and "api" not in harness) or (
+                        not harness and re.search(r"\b(claude|opus|sonnet|haiku|fable)\b", model)):
+                    needed.add("claude.weekly")
+                    if re.search(r"\bfable\b", model):
+                        needed.add("claude.weekly_fable")
+                elif "codex" in harness or (not harness and (re.search(r"\b(sol|terra)\b", model) or "gpt-" in model)):
+                    needed.add("codex.weekly")
+            def valid_mark(val):
+                return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+            missing = [k for k in sorted(needed) if not valid_mark(marks.get(k))]
+            has_any = any(valid_mark(val) for val in marks.values())
+            if missing:
+                names = ", ".join(json.dumps(k) for k in missing)
+                if not has_any:
+                    lines.append(f'watch: "usage_marks" is empty while tasks run (missing {names}): '
+                                 "weekly thresholds aren't watched; record them with --update-watch")
+                else:
+                    lines.append(f'watch: "usage_marks" is missing {names} for running tasks: '
+                                 "weekly thresholds aren't watched; record them with --update-watch")
+            elif not has_any:
+                lines.append('watch: "usage_marks" is empty while tasks run: '
+                             "weekly thresholds aren't watched; record them with --update-watch")
     return lines
 
 
@@ -374,6 +419,10 @@ def iso(t: float) -> str:
 
 def hm(t: float) -> str:
     return datetime.fromtimestamp(t).astimezone().strftime("%H:%M:%S")
+
+
+def hhmm(t: float) -> str:
+    return datetime.fromtimestamp(t).astimezone().strftime("%H:%M")
 
 
 def parse_time(s) -> float | None:
@@ -862,6 +911,161 @@ def find_antigravity_db(task: dict, remembered: str | None) -> str | None:
         if paths:
             return max(paths, key=antigravity_db_mtime)
     return None
+
+
+def _extract_error_text(payload) -> str:
+    """Extract a compact error message from a T3 run or error turn-item payload_json dict."""
+    if not isinstance(payload, dict):
+        return ""
+    title = payload.get("title") if isinstance(payload.get("title"), str) else ""
+    title = " ".join(title.split())
+    msg = ""
+    failure = payload.get("failure")
+    if isinstance(failure, dict):
+        for k in ("message", "detail", "reason", "summary", "code"):
+            v = failure.get(k)
+            if isinstance(v, str) and v.strip():
+                msg = " ".join(v.split())
+                break
+    elif isinstance(failure, str) and failure.strip():
+        msg = " ".join(failure.split())
+    if not msg:
+        err = payload.get("error")
+        if isinstance(err, dict):
+            for k in ("message", "detail", "reason", "summary", "code"):
+                v = err.get(k)
+                if isinstance(v, str) and v.strip():
+                    msg = " ".join(v.split())
+                    break
+        elif isinstance(err, str) and err.strip():
+            msg = " ".join(err.split())
+    if not msg:
+        for k in ("errorMessage", "error_message", "failureReason", "failure_reason", "reason", "message", "detail"):
+            v = payload.get(k)
+            if isinstance(v, str) and v.strip():
+                msg = " ".join(v.split())
+                break
+    if title and msg:
+        if title.casefold() in msg.casefold():
+            return msg
+        return f"{title}: {msg}"
+    return msg or title
+
+
+def t3_failed_runs(watch: dict, local_tasks: dict) -> dict[str, dict]:
+    """L-UPJP: For every running local T3 task with a thread ID, check its latest run in T3's
+    statev2.sqlite (orchestration_v2_projection_runs ORDER BY ordinal DESC LIMIT 1). Returns
+    {tid: {"thread", "run_id", "ordinal", "when", "summary"}} for tasks whose latest run has
+    status == "failed". Fails open cleanly when statev2.sqlite is absent, locked, or missing
+    tables/columns."""
+    if watch.get("finished"):
+        return {}
+    host = watch.get("host")
+    if host is not None and host != "t3":
+        return {}
+    candidates = [
+        (tid, str(task["thread"]).strip())
+        for tid, task in sorted(local_tasks.items())
+        if task.get("status", "running") == "running"
+        and isinstance(task.get("thread"), str) and task["thread"].strip()
+    ]
+    if not candidates:
+        return {}
+    state_db = os.path.join(t3_userdata(), "statev2.sqlite")
+    if not os.path.isfile(state_db):
+        return {}
+    uri_base = f"file:{quote(os.path.abspath(state_db), safe='/')}?mode=ro"
+    for suffix in ("", "&immutable=1"):
+        con = None
+        try:
+            con = sqlite3.connect(uri_base + suffix, uri=True, timeout=0.5)
+            run_cols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_runs)")}
+            if not {"thread_id", "status", "ordinal"} <= run_cols:
+                return {}
+            select_cols = ["ordinal", "status"]
+            for col in ("run_id", "completed_at", "requested_at", "payload_json"):
+                if col in run_cols:
+                    select_cols.append(col)
+            run_sql = (
+                f"SELECT {', '.join(select_cols)} FROM orchestration_v2_projection_runs "
+                "WHERE thread_id = ? ORDER BY ordinal DESC, rowid DESC LIMIT 1"
+            )
+            item_cols = {r[1] for r in con.execute("PRAGMA table_info(orchestration_v2_projection_turn_items)")}
+            item_sql = None
+            if {"thread_id", "run_id", "type", "payload_json"} <= item_cols:
+                item_order = []
+                if "status" in item_cols:
+                    item_order.append("CASE WHEN status = 'failed' THEN 0 ELSE 1 END")
+                if "ordinal" in item_cols:
+                    item_order.append("ordinal DESC")
+                item_order.append("rowid DESC")
+                item_sql = (
+                    "SELECT payload_json FROM orchestration_v2_projection_turn_items "
+                    f"WHERE thread_id = ? AND run_id = ? AND type = 'error' ORDER BY {', '.join(item_order)} LIMIT 1"
+                )
+            failed: dict[str, dict] = {}
+            for tid, thread_id in candidates:
+                row = con.execute(run_sql, (thread_id,)).fetchone()
+                if not row:
+                    continue
+                rmap = dict(zip(select_cols, row))
+                if str(rmap.get("status") or "").lower() != "failed":
+                    continue
+                payload = None
+                raw_payload = rmap.get("payload_json")
+                if isinstance(raw_payload, str) and raw_payload.strip():
+                    try:
+                        parsed = json.loads(raw_payload)
+                        if isinstance(parsed, dict):
+                            payload = parsed
+                    except ValueError:
+                        payload = None
+                summary = _extract_error_text(payload)
+                run_id = rmap.get("run_id") or (payload.get("id") if isinstance(payload, dict) else None)
+                if not summary and item_sql and isinstance(run_id, str) and run_id:
+                    try:
+                        irow = con.execute(item_sql, (thread_id, run_id)).fetchone()
+                    except sqlite3.Error:
+                        irow = None
+                    if irow and isinstance(irow[0], str):
+                        try:
+                            iparsed = json.loads(irow[0])
+                        except ValueError:
+                            iparsed = None
+                        summary = _extract_error_text(iparsed)
+                ts = None
+                for raw_t in (
+                    rmap.get("completed_at"),
+                    payload.get("completedAt") if isinstance(payload, dict) else None,
+                    rmap.get("requested_at"),
+                    payload.get("requestedAt") if isinstance(payload, dict) else None,
+                ):
+                    ts = parse_time(raw_t)
+                    if ts is not None:
+                        break
+                ordinal = rmap.get("ordinal")
+                failed[tid] = {
+                    "thread": thread_id,
+                    "run_id": str(run_id) if run_id is not None else "",
+                    "ordinal": ordinal,
+                    "when": hhmm(ts) if ts is not None else "?",
+                    "summary": short(summary, 140) if summary else "run failed",
+                }
+            return failed
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "locked" in msg or "busy" in msg or suffix:
+                return {}
+            continue
+        except (sqlite3.Error, OSError):
+            return {}
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+    return {}
 
 
 SEND_TOOL = re.compile(r"(?:^|[_.:/-])t3_thread_send$")      # T3's send, as each harness names the tool
@@ -2059,6 +2263,8 @@ def main(argv: list[str]) -> int:
         sub_watch = {"started": iso(started), "computer": name, "run": run_name(watch, run_dir), "tasks": remote_tasks[name],
                      "deadline_seconds": max(5, int(SSH_S - SSH_CONNECT_S) - 10),   # after the connect, with room
                      "ack": acks.get(name, [])}   # the one-time lines the last result that arrived carried
+        if watch.get("host"):
+            sub_watch["host"] = watch["host"]
         if watch.get("finishing"):
             sub_watch["finishing"] = watch["finishing"]
         if watch.get("finished"):
@@ -2214,6 +2420,14 @@ def main(argv: list[str]) -> int:
         out = run_ok(["lsof", "-a", "-nP", "-iTCP", "-sTCP:ESTABLISHED", "-p", ",".join(map(str, pids))], timeout=15, ok=(0, 1))
         return None if out is None else len(out.splitlines()) > 1
 
+    # L-UPJP: Detect running local T3 tasks whose latest ordinal run in statev2.sqlite failed.
+    local_tasks = {k: v for k, v in all_tasks.items() if k not in elsewhere}
+    failed_runs = t3_failed_runs(watch, local_tasks)
+    for tid, info in sorted(failed_runs.items()):
+        ord_val = info.get("ordinal")
+        run_tag = f" (run {ord_val})" if isinstance(ord_val, int) and not isinstance(ord_val, bool) else ""
+        lines.append(f"failed-run {tid} {info['thread']} at {info['when']}: {info['summary']}{run_tag}")
+
     idle_seen = state.get("idle", {})
     idle_now = {}
     for tid, f in findings.items() if cwd else []:
@@ -2292,7 +2506,7 @@ def main(argv: list[str]) -> int:
                              f"{' '.join(map(str, top))} (check each with ps -p <pid> -o command= first), then tell the task; "
                              "otherwise tell the task what looks stuck and let it decide")
             hung_or_waiting = True
-        if f["quiet"] and not hung_or_waiting:
+        if f["quiet"] and not hung_or_waiting and tid not in failed_runs:
             busy = sum(recent_cpu(pid) for pid in tp) >= BUSY_SHARE or any(gpu_moved(pid) for pid in tp)
             if not busy:
                 lines.append(f"quiet {tid}: its session log, worktree and run folder haven't changed for over {QUIET_MIN:g} min"
@@ -2770,6 +2984,11 @@ def main(argv: list[str]) -> int:
     state.update({"last_run": iso(t0), "samples": keep, "sessions": sessions,
                   "blind": sorted(blind_told), "told": told, "idle": idle_now,
                   "hogs": sorted(hogs_told)})
+    failed_runs_state = {tid: (info["run_id"] or str(info["ordinal"])) for tid, info in sorted(failed_runs.items())}
+    if failed_runs_state:
+        state["failed_runs"] = failed_runs_state
+    else:
+        state.pop("failed_runs", None)
     if cleanup_told:
         state["cleanup_told"] = cleanup_told
     else:

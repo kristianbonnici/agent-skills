@@ -2157,6 +2157,260 @@ def sc_watch_keys():
                   env=dict(env, RUN_WATCH_COMPUTER="studio-mac"), timeout=120)
     assert res.returncode == 0 and "watch:" not in res.stdout, (res.returncode, res.stdout, res.stderr)
 
+    # L-8KBM: explicit usage_marks missing weekly mark for active primary providers, or empty while tasks run
+    base_ok = dict(whole, keep_awake_pid=123, sampler_pid=456)
+    assert watch_lines(dict(base_ok, usage_marks={}, tasks={"A": {"worktree": "/wt/a", "harness": "claude-code", "status": "merged"}})) == []
+    assert watch_lines(dict(base_ok, tasks={"A": {"worktree": "/wt/a", "harness": "claude-code", "status": "running"}})) == []
+    # Empty usage_marks with running Claude task names missing claude.weekly
+    said = watch_lines(dict(base_ok, usage_marks={}, tasks={"A": {"worktree": "/wt/a", "harness": "claude-code", "status": "running"}}))
+    assert said == ['watch: "usage_marks" is empty while tasks run (missing "claude.weekly"): weekly thresholds aren\'t watched; record them with --update-watch'], said
+    # Multiple primary providers running, only Claude set -> warns only about missing Antigravity & Codex marks
+    multi_tasks = {
+        "A": {"worktree": "/wt/a", "harness": "claude-code", "model": "claude-fable-5-2", "status": "running"},
+        "B": {"worktree": "/wt/b", "harness": "antigravity", "model": "gemini-4-neon", "status": "running"},
+        "C": {"worktree": "/wt/c", "harness": "antigravity", "model": "claude-sonnet-5-5", "status": "running"},
+        "D": {"worktree": "/wt/d", "harness": "codex", "model": "gpt-6.2-sol", "status": "running"},
+    }
+    said = watch_lines(dict(base_ok, usage_marks={"claude.weekly": 55}, tasks=multi_tasks))
+    assert len(said) == 1 and '"antigravity.claude_and_gpt_models_weekly"' in said[0] \
+        and '"antigravity.gemini_models_weekly"' in said[0] and '"claude.weekly_fable"' in said[0] \
+        and '"codex.weekly"' in said[0] and '"claude.weekly",' not in said[0], said
+    # Non-numeric / bool mark value counts as missing
+    said = watch_lines(dict(base_ok, usage_marks={"claude.weekly": True},
+                            tasks={"A": {"worktree": "/wt/a", "harness": "claude-code", "status": "running"}}))
+    assert len(said) == 1 and '"claude.weekly"' in said[0], said
+    # Silent pass once all active primary weekly marks are set
+    full_marks = {
+        "claude.weekly": 55,
+        "claude.weekly_fable": 20,
+        "antigravity.gemini_models_weekly": 35,
+        "antigravity.claude_and_gpt_models_weekly": 40,
+        "codex.weekly": 70,
+    }
+    assert watch_lines(dict(base_ok, usage_marks=full_marks, tasks=multi_tasks)) == []
+    # Empty usage_marks on an active non-primary / unspecified harness still warns; any valid mark satisfies it
+    said = watch_lines(dict(base_ok, usage_marks={}, tasks={"A": {"worktree": "/wt/a", "harness": "opencode", "status": "running"}}))
+    assert said == ['watch: "usage_marks" is empty while tasks run: weekly thresholds aren\'t watched; record them with --update-watch'], said
+    assert watch_lines(dict(base_ok, usage_marks={"codex.weekly": 70},
+                            tasks={"A": {"worktree": "/wt/a", "harness": "opencode", "status": "running"},
+                                   "B": {"worktree": "/wt/b", "harness": "claudeAgent_claude_api", "status": "running"}})) == []
+    # Finishing / finished suppress missing usage_marks diagnostic
+    assert watch_lines(dict(base_ok, usage_marks={}, finishing=stamp(time.time()), tasks=multi_tasks)) == []
+    assert watch_lines(dict(base_ok, usage_marks={}, finished=stamp(time.time()), tasks=multi_tasks)) == []
+
+
+def sc_failed_run():
+    """L-UPJP: Immediate failed-run detection from T3 statev2.sqlite across harnesses, watch-wait wake &
+    dedup per (task, run), clearing on newer ordinal run, and fail-open on missing/locked/partial DB."""
+    sub = os.path.join(work, "sc-failed-run")
+    run_dir = os.path.join(sub, "run")
+    t3_dir = os.path.join(sub, "t3")
+    wt_ag = os.path.join(sub, "wt-ag")
+    wt_cl = os.path.join(sub, "wt-cl")
+    wt_done = os.path.join(sub, "wt-done")
+    for p in (run_dir, t3_dir, wt_ag, wt_cl, wt_done, os.path.join(run_dir, "AG"), os.path.join(run_dir, "CL")):
+        os.makedirs(p, exist_ok=True)
+    old_t = time.time() - 3600
+    for p in (wt_ag, os.path.join(run_dir, "AG")):
+        os.utime(p, (old_t, old_t))
+    env = base_env(sub, T3_USERDATA=t3_dir, RUN_WATCH_QUIET_MINUTES="0.5", RUN_WATCH_HANG_MINUTES="0.05")
+    wpath = os.path.join(run_dir, "watch.json")
+    db_path = os.path.join(t3_dir, "statev2.sqlite")
+    con = sqlite3.connect(db_path)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute(
+        "CREATE TABLE orchestration_v2_projection_runs ("
+        "run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL, "
+        "provider TEXT NOT NULL, status TEXT NOT NULL, requested_at TEXT NOT NULL, "
+        "completed_at TEXT, payload_json TEXT NOT NULL)"
+    )
+    con.execute(
+        "CREATE TABLE orchestration_v2_projection_turn_items ("
+        "turn_item_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, "
+        "ordinal INTEGER NOT NULL, type TEXT NOT NULL, status TEXT NOT NULL, "
+        "updated_at TEXT NOT NULL, payload_json TEXT NOT NULL)"
+    )
+    con.execute(
+        "CREATE TABLE orchestration_v2_projection_runtime_requests ("
+        "runtime_request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, kind TEXT, "
+        "status TEXT NOT NULL, created_at TEXT NOT NULL, payload_json TEXT)"
+    )
+    con.execute(
+        "CREATE TABLE orchestration_v2_projection_threads ("
+        "thread_id TEXT PRIMARY KEY, payload_json TEXT NOT NULL)"
+    )
+    con.execute(
+        "CREATE TABLE orchestration_v2_projection_subagents ("
+        "thread_id TEXT NOT NULL, child_thread_id TEXT)"
+    )
+    fail_ts = "2026-12-09T10:15:00Z"
+    con.execute(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("run:ag:1", "mcp:launch:ag-fail", 1, "antigravity", "failed", fail_ts, fail_ts,
+         json.dumps({"id": "run:ag:1", "status": "failed", "completedAt": fail_ts})),
+    )
+    con.execute(
+        "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("item:ag:err1", "mcp:launch:ag-fail", "run:ag:1", 100, "error", "failed", fail_ts,
+         json.dumps({"type": "error", "title": "Provider error",
+                     "failure": {"class": "provider_error", "message": "Request contains an invalid argument."}})),
+    )
+    con.execute(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("run:cl:1", "mcp:launch:cl-fail", 1, "claudeAgent", "failed", fail_ts, fail_ts,
+         json.dumps({"id": "run:cl:1", "error": {"message": "400 Bad Request"}})),
+    )
+    con.execute(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("run:cx:1", "mcp:launch:cx-fail", 1, "codex", "failed", fail_ts, fail_ts, "{}"),
+    )
+    con.execute(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("run:done:1", "mcp:launch:done-fail", 1, "antigravity", "failed", fail_ts, fail_ts,
+         json.dumps({"error": "old error"})),
+    )
+    con.commit()
+    con.close()
+
+    tasks = {
+        "AG": {"worktree": wt_ag, "harness": "antigravity", "thread": "mcp:launch:ag-fail", "status": "running", "launched": stamp(old_t)},
+        "CL": {"worktree": wt_cl, "harness": "claude-code", "thread": "mcp:launch:cl-fail", "status": "running", "launched": stamp(old_t)},
+        "CX": {"harness": "codex", "thread": "mcp:launch:cx-fail", "status": "running", "launched": stamp(old_t)},
+        "DONE": {"worktree": wt_done, "harness": "antigravity", "thread": "mcp:launch:done-fail", "status": "merged", "launched": stamp(old_t)},
+    }
+    json.dump({"started": stamp(old_t), "host": "t3", "tasks": tasks}, open(wpath, "w"))
+    out = run_watch(run_dir, env)
+    fr_lines = [l for l in out if l.startswith("failed-run ")]
+    assert len(fr_lines) == 3, out
+    ag_line = [l for l in fr_lines if l.startswith("failed-run AG mcp:launch:ag-fail at ")][0]
+    assert "Provider error: Request contains an invalid argument." in ag_line and "(run 1)" in ag_line, ag_line
+    # failed-run suppresses redundant quiet for AG
+    assert not lines_for(out, "quiet", "AG"), out
+    cl_line = [l for l in fr_lines if l.startswith("failed-run CL mcp:launch:cl-fail at ")][0]
+    assert "400 Bad Request" in cl_line and "(run 1)" in cl_line, cl_line
+    cx_line = [l for l in fr_lines if l.startswith("failed-run CX mcp:launch:cx-fail at ")][0]
+    assert ": run failed (run 1)" in cx_line, cx_line
+    assert not any("DONE" in l for l in fr_lines), fr_lines
+    st = json.load(open(os.path.join(run_dir, "run-watch.state.json")))
+    assert st.get("failed_runs") == {"AG": "run:ag:1", "CL": "run:cl:1", "CX": "run:cx:1"}, st
+
+    # Non-T3 host ignores T3 DB completely
+    json.dump({"started": stamp(old_t), "host": "claude-code", "tasks": tasks}, open(wpath, "w"))
+    out_nont3 = run_watch(run_dir, env)
+    assert not any(l.startswith("failed-run ") for l in out_nont3), out_nont3
+
+    # Restore T3 host with only AG (cleanly isolated) and verify watch-wait + heartbeat end-to-end
+    scripts_dir = os.path.dirname(script)
+    hb_script = os.path.join(scripts_dir, "heartbeat")
+    ww_script = os.path.join(scripts_dir, "watch-wait")
+    ww_run = os.path.join(sub, "ww-run")
+    os.makedirs(os.path.join(ww_run, "usage"), exist_ok=True)
+    open(os.path.join(ww_run, "usage", "providers.jsonl"), "w").write(
+        json.dumps({"t": stamp(time.time()), "providers": {"antigravity": {"windows": {"gemini_models_weekly": {"used": 10.0}}}}}) + "\n"
+    )
+    # Give AG an active conversation DB so it isn't blind (only failed-run triggers action)
+    ag_conv = os.path.join(t3_dir, "providers", "antigravity", "prof-fr", "antigravity-acp", "conversations")
+    os.makedirs(ag_conv, exist_ok=True)
+    ag_db = os.path.join(ag_conv, "ag-fail-conv.db")
+    make_ag_db(ag_db, time.time())
+    json.dump({
+        "started": stamp(old_t),
+        "host": "t3",
+        "usage_marks": {"antigravity.gemini_models_weekly": 50},
+        "tasks": {"AG": {"worktree": wt_ag, "harness": "antigravity", "thread": "mcp:launch:ag-fail",
+                         "session_log": ag_db, "status": "running", "launched": stamp(old_t)}},
+    }, open(os.path.join(ww_run, "watch.json"), "w"))
+    # First watch-wait wakes immediately on failed-run
+    fake_pu = os.path.join(sub, "fake-provider-usage")
+    with open(fake_pu, "w") as f:
+        f.write(
+            "#!/bin/sh\n"
+            'printf \'{"generated_at":"2026-12-09T10:20:00Z","providers":{"antigravity":{"windows":{"gemini_models_weekly":{"used_percent":10.0}}}}}\n\'\n'
+        )
+    os.chmod(fake_pu, 0o755)
+    ww_env = dict(env, HEARTBEAT_RUN_WATCH=script, HEARTBEAT_PROVIDER_USAGE=fake_pu)
+    r1 = run_cmd([sys.executable, "-I", ww_script, ww_run, "--every", "0.15", "--max", "5", "--now"], env=ww_env, timeout=60)
+    assert r1.returncode == 0 and "act on heartbeat's lines below" in r1.stdout and "failed-run AG mcp:launch:ag-fail at " in r1.stdout, (r1.returncode, r1.stdout, r1.stderr)
+    # Immediate second watch-wait stays quiet (deduplicated per (task, thread, run)) while heartbeat keeps alerting!
+    r2 = run_cmd([sys.executable, "-I", ww_script, ww_run, "--every", "0.15", "--max", "0.4", "--now"], env=ww_env, timeout=60)
+    assert r2.returncode == 0 and "nothing new to act on" in r2.stdout, (r2.returncode, r2.stdout, r2.stderr)
+    hb_still = run_cmd([sys.executable, "-I", hb_script, ww_run, "--no-ledger", "--no-live"], env=ww_env, timeout=60)
+    assert hb_still.returncode == 0 and "act on the lines below" in hb_still.stdout and "failed-run AG mcp:launch:ag-fail at " in hb_still.stdout, (hb_still.returncode, hb_still.stdout, hb_still.stderr)
+    # A second failed run (ordinal 2, same minute, same error!) wakes watch-wait immediately again!
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("run:ag:2", "mcp:launch:ag-fail", 2, "antigravity", "failed", fail_ts, fail_ts,
+         json.dumps({"id": "run:ag:2", "status": "failed", "completedAt": fail_ts})),
+    )
+    con.execute(
+        "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("item:ag:err2", "mcp:launch:ag-fail", "run:ag:2", 200, "error", "failed", fail_ts,
+         json.dumps({"type": "error", "title": "Provider error",
+                     "failure": {"class": "provider_error", "message": "Request contains an invalid argument."}})),
+    )
+    con.commit()
+    con.close()
+    r3 = run_cmd([sys.executable, "-I", ww_script, ww_run, "--every", "0.15", "--max", "5", "--now"], env=ww_env, timeout=60)
+    assert r3.returncode == 0 and "act on heartbeat's lines below" in r3.stdout and "(run 2)" in r3.stdout, (r3.returncode, r3.stdout, r3.stderr)
+
+    # Newer ordinal run starts as running -> failed-run clears completely
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("run:ag:3", "mcp:launch:ag-fail", 3, "antigravity", "running", stamp(time.time()), None, "{}"),
+    )
+    con.commit()
+    con.close()
+    out_running = run_watch(ww_run, env)
+    assert not any(l.startswith("failed-run ") for l in out_running), out_running
+    st_clr = json.load(open(os.path.join(ww_run, "run-watch.state.json")))
+    assert "failed_runs" not in st_clr, st_clr
+
+    # Completed newer ordinal also stays clear
+    con = sqlite3.connect(db_path)
+    con.execute("UPDATE orchestration_v2_projection_runs SET status = 'completed' WHERE run_id = 'run:ag:3'")
+    con.commit()
+    con.close()
+    assert not any(l.startswith("failed-run ") for l in run_watch(ww_run, env))
+
+    # Fail-open checks: locked DB, missing runs table, missing DB (never creates DB)
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("run:ag:4", "mcp:launch:ag-fail", 4, "antigravity", "failed", fail_ts, fail_ts, "not-json"),
+    )
+    con.commit()
+    con.close()
+    # Corrupt payload_json falls back cleanly to "run failed"
+    out_corrupt = run_watch(ww_run, env)
+    assert any(l.startswith("failed-run AG mcp:launch:ag-fail at ") and ": run failed (run 4)" in l for l in out_corrupt), out_corrupt
+    # Locked DB fails open cleanly
+    lock_con = sqlite3.connect(db_path, isolation_level=None)
+    lock_con.execute("PRAGMA journal_mode=DELETE")
+    lock_con.execute("BEGIN EXCLUSIVE")
+    try:
+        res_locked = run_cmd([sys.executable, "-I", script, ww_run], env=env, timeout=60)
+        assert res_locked.returncode == 0 and "Traceback" not in res_locked.stderr, (res_locked.returncode, res_locked.stderr)
+        assert not any(l.startswith("failed-run ") for l in res_locked.stdout.splitlines()), res_locked.stdout
+    finally:
+        lock_con.rollback()
+        lock_con.close()
+    # Missing table fails open cleanly
+    con = sqlite3.connect(db_path)
+    con.execute("DROP TABLE orchestration_v2_projection_runs")
+    con.commit()
+    con.close()
+    res_notbl = run_cmd([sys.executable, "-I", script, ww_run], env=env, timeout=60)
+    assert res_notbl.returncode == 0 and "Traceback" not in res_notbl.stderr, (res_notbl.returncode, res_notbl.stderr)
+    # Missing DB fails open cleanly and does not create statev2.sqlite
+    for sfx in ("", "-wal", "-shm"):
+        if os.path.exists(db_path + sfx):
+            os.remove(db_path + sfx)
+    res_nodb = run_cmd([sys.executable, "-I", script, ww_run], env=env, timeout=60)
+    assert res_nodb.returncode == 0 and "Traceback" not in res_nodb.stderr, (res_nodb.returncode, res_nodb.stderr)
+    assert not os.path.exists(db_path), "run-watch created statev2.sqlite"
+
 
 def sc_ready_reason():
     """L-RUAU: --update-watch keeps a canonical ready_reason on each touched "ready" task and on no other;
@@ -2811,6 +3065,7 @@ def main():
         sc_times_retry,
         sc_ready_reason,
         sc_watch_keys,
+        sc_failed_run,
         sc_finishing_times,
         sc_report_matching,
         sc_antigravity_ro,
