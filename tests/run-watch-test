@@ -2157,12 +2157,19 @@ def sc_watch_keys():
                   env=dict(env, RUN_WATCH_COMPUTER="studio-mac"), timeout=120)
     assert res.returncode == 0 and "watch:" not in res.stdout, (res.returncode, res.stdout, res.stderr)
 
-    # L-8KBM: explicit usage_marks missing weekly mark for active primary providers, or empty while tasks run
+    # L-8KBM: explicit usage_marks missing never-set weekly mark for active primary providers, or empty while tasks run;
+    # keys previously set or explicitly cleared with null stay silent (documented crossed-mark / final-5h removal).
+    def fresh_watch_lines(tag, watch):
+        d = os.path.join(sub, f"run-marks-{tag}")
+        os.makedirs(d, exist_ok=True)
+        json.dump(watch, open(os.path.join(d, "watch.json"), "w"))
+        return [l for l in run_watch(d, env) if l.startswith("watch:")], d
+
     base_ok = dict(whole, keep_awake_pid=123, sampler_pid=456)
-    assert watch_lines(dict(base_ok, usage_marks={}, tasks={"A": {"worktree": "/wt/a", "harness": "claude-code", "status": "merged"}})) == []
-    assert watch_lines(dict(base_ok, tasks={"A": {"worktree": "/wt/a", "harness": "claude-code", "status": "running"}})) == []
+    assert fresh_watch_lines("merged", dict(base_ok, usage_marks={}, tasks={"A": {"worktree": "/wt/a", "harness": "claude-code", "status": "merged"}}))[0] == []
+    assert fresh_watch_lines("omitted", dict(base_ok, tasks={"A": {"worktree": "/wt/a", "harness": "claude-code", "status": "running"}}))[0] == []
     # Empty usage_marks with running Claude task names missing claude.weekly
-    said = watch_lines(dict(base_ok, usage_marks={}, tasks={"A": {"worktree": "/wt/a", "harness": "claude-code", "status": "running"}}))
+    said, _ = fresh_watch_lines("cl-empty", dict(base_ok, usage_marks={}, tasks={"A": {"worktree": "/wt/a", "harness": "claude-code", "status": "running"}}))
     assert said == ['watch: "usage_marks" is empty while tasks run (missing "claude.weekly"): weekly thresholds aren\'t watched; record them with --update-watch'], said
     # Multiple primary providers running, only Claude set -> warns only about missing Antigravity & Codex marks
     multi_tasks = {
@@ -2171,14 +2178,19 @@ def sc_watch_keys():
         "C": {"worktree": "/wt/c", "harness": "antigravity", "model": "claude-sonnet-5-5", "status": "running"},
         "D": {"worktree": "/wt/d", "harness": "codex", "model": "gpt-6.2-sol", "status": "running"},
     }
-    said = watch_lines(dict(base_ok, usage_marks={"claude.weekly": 55}, tasks=multi_tasks))
+    said, _ = fresh_watch_lines("multi-part", dict(base_ok, usage_marks={"claude.weekly": 55}, tasks=multi_tasks))
     assert len(said) == 1 and '"antigravity.claude_and_gpt_models_weekly"' in said[0] \
         and '"antigravity.gemini_models_weekly"' in said[0] and '"claude.weekly_fable"' in said[0] \
         and '"codex.weekly"' in said[0] and '"claude.weekly",' not in said[0], said
-    # Non-numeric / bool mark value counts as missing
-    said = watch_lines(dict(base_ok, usage_marks={"claude.weekly": True},
-                            tasks={"A": {"worktree": "/wt/a", "harness": "claude-code", "status": "running"}}))
-    assert len(said) == 1 and '"claude.weekly"' in said[0], said
+    # Non-numeric / bool mark value counts as missing even if key was previously seen
+    said, d_bool = fresh_watch_lines("bool-mark", dict(base_ok, usage_marks={"claude.weekly": 55},
+                                                       tasks={"A": {"worktree": "/wt/a", "harness": "claude-code", "status": "running"}}))
+    assert said == [], said
+    json.dump(dict(base_ok, usage_marks={"claude.weekly": True},
+                   tasks={"A": {"worktree": "/wt/a", "harness": "claude-code", "status": "running"}}),
+              open(os.path.join(d_bool, "watch.json"), "w"))
+    said_bool = [l for l in run_watch(d_bool, env) if l.startswith("watch:")]
+    assert len(said_bool) == 1 and '"claude.weekly"' in said_bool[0], said_bool
     # Silent pass once all active primary weekly marks are set
     full_marks = {
         "claude.weekly": 55,
@@ -2187,16 +2199,37 @@ def sc_watch_keys():
         "antigravity.claude_and_gpt_models_weekly": 40,
         "codex.weekly": 70,
     }
-    assert watch_lines(dict(base_ok, usage_marks=full_marks, tasks=multi_tasks)) == []
+    assert fresh_watch_lines("multi-full", dict(base_ok, usage_marks=full_marks, tasks=multi_tasks))[0] == []
+    # Documented mark removal (Codex crosses 80% -> remove codex.weekly via --update-watch null) stays silent!
+    d_rm = os.path.join(sub, "run-marks-remove")
+    os.makedirs(d_rm, exist_ok=True)
+    assert update_watch(d_rm, env, dict(base_ok, usage_marks={"codex.five_hour": 60, "codex.weekly": 70},
+                                        tasks={"C": {"worktree": "/wt/c", "harness": "codex", "status": "running"}})).returncode == 0
+    assert [l for l in run_watch(d_rm, env) if l.startswith("watch:")] == []
+    assert update_watch(d_rm, env, {"usage_marks": {"codex.weekly": None}}).returncode == 0
+    assert [l for l in run_watch(d_rm, env) if l.startswith("watch:")] == []
+    # Removing the last remaining mark too (usage_marks becomes {}) stays silent once codex.weekly was seen
+    assert update_watch(d_rm, env, {"usage_marks": {"codex.five_hour": None}}).returncode == 0
+    assert [l for l in run_watch(d_rm, env) if l.startswith("watch:")] == []
+    # Launching a new primary provider whose weekly mark was never set STILL warns
+    assert update_watch(d_rm, env, {"tasks": {"G": {"worktree": "/wt/g", "harness": "antigravity", "status": "running"}}}).returncode == 0
+    said_new = [l for l in run_watch(d_rm, env) if l.startswith("watch:")]
+    assert len(said_new) == 1 and '"antigravity.gemini_models_weekly"' in said_new[0] and '"codex.weekly"' not in said_new[0], said_new
+    # Explicit null clear via --update-watch before any wake (e.g. final ~5h) stays silent immediately
+    d_f5 = os.path.join(sub, "run-marks-final5h")
+    os.makedirs(d_f5, exist_ok=True)
+    assert update_watch(d_f5, env, dict(base_ok, usage_marks={"claude.weekly": None},
+                                        tasks={"A": {"worktree": "/wt/a", "harness": "claude-code", "status": "running"}})).returncode == 0
+    assert [l for l in run_watch(d_f5, env) if l.startswith("watch:")] == []
     # Empty usage_marks on an active non-primary / unspecified harness still warns; any valid mark satisfies it
-    said = watch_lines(dict(base_ok, usage_marks={}, tasks={"A": {"worktree": "/wt/a", "harness": "opencode", "status": "running"}}))
+    said, _ = fresh_watch_lines("opencode-empty", dict(base_ok, usage_marks={}, tasks={"A": {"worktree": "/wt/a", "harness": "opencode", "status": "running"}}))
     assert said == ['watch: "usage_marks" is empty while tasks run: weekly thresholds aren\'t watched; record them with --update-watch'], said
-    assert watch_lines(dict(base_ok, usage_marks={"codex.weekly": 70},
+    assert fresh_watch_lines("opencode-ok", dict(base_ok, usage_marks={"codex.weekly": 70},
                             tasks={"A": {"worktree": "/wt/a", "harness": "opencode", "status": "running"},
-                                   "B": {"worktree": "/wt/b", "harness": "claudeAgent_claude_api", "status": "running"}})) == []
+                                   "B": {"worktree": "/wt/b", "harness": "claudeAgent_claude_api", "status": "running"}}))[0] == []
     # Finishing / finished suppress missing usage_marks diagnostic
-    assert watch_lines(dict(base_ok, usage_marks={}, finishing=stamp(time.time()), tasks=multi_tasks)) == []
-    assert watch_lines(dict(base_ok, usage_marks={}, finished=stamp(time.time()), tasks=multi_tasks)) == []
+    assert fresh_watch_lines("finishing", dict(base_ok, usage_marks={}, finishing=stamp(time.time()), tasks=multi_tasks))[0] == []
+    assert fresh_watch_lines("finished", dict(base_ok, usage_marks={}, finished=stamp(time.time()), tasks=multi_tasks))[0] == []
 
 
 def sc_failed_run():
@@ -2382,9 +2415,33 @@ def sc_failed_run():
     )
     con.commit()
     con.close()
-    # Corrupt payload_json falls back cleanly to "run failed"
+    # Corrupt payload_json and deeply nested JSON (RecursionError) fall back cleanly to "run failed"
     out_corrupt = run_watch(ww_run, env)
     assert any(l.startswith("failed-run AG mcp:launch:ag-fail at ") and ": run failed (run 4)" in l for l in out_corrupt), out_corrupt
+    deep_json = "[" * 1500 + "]" * 1500
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("run:ag:5", "mcp:launch:ag-fail", 5, "antigravity", "failed", fail_ts, fail_ts, deep_json),
+    )
+    con.execute(
+        "INSERT INTO orchestration_v2_projection_turn_items VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("item:ag:err5", "mcp:launch:ag-fail", "run:ag:5", 500, "error", "failed", fail_ts, deep_json),
+    )
+    con.commit()
+    con.close()
+    res_deep = run_cmd([sys.executable, "-I", script, ww_run], env=env, timeout=60)
+    assert res_deep.returncode == 0 and "Traceback" not in res_deep.stderr, (res_deep.returncode, res_deep.stderr)
+    assert any(l.startswith("failed-run AG mcp:launch:ag-fail at ") and ": run failed (run 5)" in l for l in res_deep.stdout.splitlines()), res_deep.stdout
+    # Remote on_computer tagging + watch-wait line_key (remote with ordinal, local without ordinal)
+    rw_mod = load_run_watch()
+    ww_ns = {"__name__": "lho_watch_wait_test", "__file__": ww_script}
+    exec(compile(open(ww_script, encoding="utf-8").read(), ww_script, "exec"), ww_ns)
+    remote_line = rw_mod["on_computer"]("failed-run AG mcp:launch:ag-fail at 10:15: Provider error (run 2)", "studio-mac")
+    assert remote_line == "failed-run AG on studio-mac mcp:launch:ag-fail at 10:15: Provider error (run 2)", remote_line
+    assert ww_ns["line_key"](remote_line) == "failed-run:studio-mac:AG:mcp:launch:ag-fail:2", ww_ns["line_key"](remote_line)
+    no_ord = "failed-run AG mcp:launch:ag-fail at 10:15: run failed"
+    assert ww_ns["line_key"](no_ord) == no_ord, ww_ns["line_key"](no_ord)
     # Locked DB fails open cleanly
     lock_con = sqlite3.connect(db_path, isolation_level=None)
     lock_con.execute("PRAGMA journal_mode=DELETE")
