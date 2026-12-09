@@ -870,6 +870,13 @@ Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers
 
 → *review-gate 8.23.0 (orchestrated run, 2026-12-08, `L-5BJV`, `L-WEMZ`, `L-XTN5`, `L-947R`).*
 
+## Local single-user script race carve-out and 0-blocker follow-up cap visibility (2026-12-09, L-P37H)
+
+- **Same-user mid-run file-swap races on local research or experiment scripts (`L-P37H`):** in multi-round Standard gates on local single-user research and experiment scripts, reviewers repeatedly held merges for 4–5 rounds demanding same-user mid-run TOCTOU, symlink-swap, and atomic-rename race hardening (such as `renameatx_np`, directory-descriptor walks, and staged-directory rollbacks) even though only the owner's own user runs those scripts on their own files. Stating the carve-out directly in both `SKILL.md` §4 and both templates of `references/reviewer-brief.md` (the round brief and the tag-question template) downgrades same-user mid-run file-swap races in those local single-user scripts to `follow-up` rather than `blocker`, while keeping root confinement, no clobbering, and not following symlinks as blockers and explicitly leaving production app code, shared or privileged code, and external trust boundaries untouched.
+- **Closing the 0-blocker round-1 follow-up gap:** in a recent orchestrated run, two tasks still committed a follow-up fix in a 0-blocker round 1 despite `review-records`'s shared `cap_diagnostics` classifier. Two structural gaps let that happen: (1) `SKILL.md` §4 stated `alongside ≥ 1 round-1 blocker` only at the end of a long paragraph defining "cheap", rather than stating `0 blockers = fix 0 follow-ups` plainly at the fix decision point; and (2) `scripts/review-records check-next` only runs before launching round 2+, so a 0-blocker round 1 skips `check-next` and goes straight to `table`, which exited `0` with empty `stderr` and buried `*Non-blocker cap exceeded: ...*` inside stdout Markdown. Putting `0 blockers = fix 0 follow-ups` right in §4 and having `table` emit a `warning: non-blocker cap exceeded: ...` line on `stderr` for every `gate >= 8.16.0` cap breach (while still exiting `0` so reporting is never blocked, and instructing authors in §6 to undo unreviewed out-of-cap follow-up fixes before merging) closes both gaps cleanly.
+
+→ *review-gate 8.25.0 (orchestrated run, 2026-12-09, `L-P37H`).*
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change:
