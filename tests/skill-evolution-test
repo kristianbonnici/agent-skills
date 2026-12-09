@@ -4,7 +4,8 @@
 #    clones), each entry its own file with an ID that never changes, adds on both at once, an
 #    offline add sent later with its ID unchanged, status and incident updates seen on the other
 #    computer, only the lessons' files ever committed, no rebase left behind, the lock, bad input
-#    (malformed entries refused before anything is written), and a computer without a state repository.
+#    (malformed entries and >3 proposed entries per batch without --allow-more refused before
+#    anything is written, plus CLI option checks), and a computer without a state repository.
 # 2. scripts/audit-run: read-only post-run efficiency and sanity audit across clean runs, reviewer
 #    tail/zero-yield slots (single-round, multi-round attribution gap, per-pass timing, null per-pass
 #    timing, multi-round free reviewer is_exact, paid-vs-paid >=3x and >5m skew), gate churn with
@@ -312,6 +313,91 @@ done = lessons("a", "add", full, seen_only)
 assert done.returncode == 0 and len(ids(done.stdout)) == 2, (done.stdout, done.stderr)
 listed = lessons("a", "show").stdout
 assert f"{ids(done.stdout)[0]}  proposed  x: a full proposal" in listed and f"{ids(done.stdout)[1]}  seen  x: only seen" in listed, listed
+
+# Mechanical 3-proposal-per-batch cap in `lessons add` (`seen` unlimited) + `--allow-more` option handling.
+cap_props = [
+    entry("a", f"x: cap proposal {i}", f"- Status: proposed{'   ' if i == 2 else ''}\n- Incidents: 2026-12-09 run: cost {i}h\n")
+    for i in range(1, 5)
+]
+cap_seens = [
+    entry("a", f"x: cap seen {i}", "- Status: seen\n- Incidents: 2026-12-09 run: minor slip\n")
+    for i in range(1, 5)
+]
+# 3 proposed + 4 seen -> succeeds.
+done = lessons("a", "add", *cap_props[:3], *cap_seens)
+assert done.returncode == 0 and len(ids(done.stdout)) == 7, (done.stdout, done.stderr)
+
+# 4 proposed (alone, mixed with seen, and repeated file path) without --allow-more -> exit 64, nothing written.
+before_cap = sorted(os.listdir(os.path.join(clone["a"], "skill-evolution", "lessons")))
+for label, batch in (
+    ("4 proposed", cap_props),
+    ("4 proposed + 2 seen", cap_props + cap_seens[:2]),
+    ("duplicate path reaching 4 proposed", [cap_props[0], cap_props[1], cap_props[2], cap_props[2]]),
+):
+    done = lessons("a", "add", *batch)
+    assert done.returncode == 64, (label, done.stdout, done.stderr)
+    assert "added:" not in done.stdout, (label, done.stdout)
+    assert "batch has 4 proposed entries (cap is 3)" in done.stderr and "nothing written" in done.stderr, (label, done.stderr)
+    assert "real prevented cost" in done.stderr and "--allow-more" in done.stderr, (label, done.stderr)
+    assert sorted(os.listdir(os.path.join(clone["a"], "skill-evolution", "lessons"))) == before_cap, label
+assert git(clone["a"], "status", "--porcelain") == ""
+assert git(clone["a"], "rev-list", "--count", "@{u}..HEAD").strip() == "0"
+
+# 4 proposed with --allow-more before, after, and between file args -> all succeed.
+for pos, make_args in (
+    ("before", lambda fs: ["--allow-more", *fs]),
+    ("after", lambda fs: [*fs, "--allow-more"]),
+    ("between", lambda fs: [fs[0], fs[1], "--allow-more", fs[2], fs[3]]),
+):
+    batch = [entry("a", f"x: allow-more {pos} {i}") for i in range(1, 5)]
+    done = lessons("a", "add", *make_args(batch))
+    assert done.returncode == 0 and len(ids(done.stdout)) == 4 and "pushed" in done.stdout, (pos, done.stdout, done.stderr)
+
+# End-of-options `--` lets dash-prefixed filenames pass and stops `--allow-more` from acting as a flag.
+dash_dir = os.path.join(work, "dash-files")
+os.makedirs(dash_dir, exist_ok=True)
+dash_entry = os.path.join(dash_dir, "-dash-entry.md")
+open(dash_entry, "w").write("## L?. x: dash filename\n- Status: seen\n- Incidents: 2026-12-09 run: ok\n")
+done = subprocess.run([sys.executable, "-I", script, "add", "--", "-dash-entry.md"],
+                      capture_output=True, text=True, env=env["a"], cwd=dash_dir, timeout=120)
+assert done.returncode == 0 and len(ids(done.stdout)) == 1, (done.stdout, done.stderr)
+literal_flag_file = os.path.join(dash_dir, "--allow-more")
+open(literal_flag_file, "w").write("## L?. x: literal flag name\n- Status: proposed\n- Incidents: 2026-12-09 run: cost\n")
+before_ddash = sorted(os.listdir(os.path.join(clone["a"], "skill-evolution", "lessons")))
+done = subprocess.run([sys.executable, "-I", script, "add", "--", *cap_props[:3], "--allow-more"],
+                      capture_output=True, text=True, env=env["a"], cwd=dash_dir, timeout=120)
+assert done.returncode == 64 and "batch has 4 proposed entries (cap is 3)" in done.stderr, (done.stdout, done.stderr)
+assert sorted(os.listdir(os.path.join(clone["a"], "skill-evolution", "lessons"))) == before_ddash
+
+# CLI option checks: --allow-more rejected on non-add subcommands, unknown flags rejected, bare --allow-more rejected.
+before_cli = sorted(os.listdir(os.path.join(clone["a"], "skill-evolution", "lessons")))
+bad_cli_cases = (
+    (["add", "--allow-more"], "usage:"),
+    (["add", "--allow-more", "--"], "usage:"),
+    (["add", "--unknown", cap_props[0]], "unknown option for add"),
+    (["show", "--allow-more"], "--allow-more is only valid with add"),
+    (["show", "--all", "--allow-more"], "--allow-more is only valid with add"),
+    (["show", first, "--allow-more"], "--allow-more is only valid with add"),
+    (["show", "--unknown"], "unknown option for show"),
+    (["set", "--allow-more", first, "declined 2026-12-09"], "--allow-more is only valid with add"),
+    (["set", first, "declined 2026-12-09", "--allow-more"], "--allow-more is only valid with add"),
+    (["set", "--allow-more", "declined 2026-12-09"], "--allow-more is only valid with add"),
+    (["set", first, "--allow-more"], "--allow-more is only valid with add"),
+    (["set", "--unknown", "declined 2026-12-09"], "unknown option for set"),
+    (["note", "--allow-more", first, "repeat"], "--allow-more is only valid with add"),
+    (["note", first, "repeat", "--allow-more"], "--allow-more is only valid with add"),
+    (["note", "--allow-more", "repeat"], "--allow-more is only valid with add"),
+    (["note", first, "--allow-more"], "--allow-more is only valid with add"),
+    (["note", "--unknown", "repeat"], "unknown option for note"),
+    (["--allow-more", "add", cap_props[0]], "usage:"),
+)
+for cli_args, expected_err in bad_cli_cases:
+    done = lessons("a", *cli_args)
+    assert done.returncode == 64 and expected_err in done.stderr, (cli_args, done.stdout, done.stderr)
+assert sorted(os.listdir(os.path.join(clone["a"], "skill-evolution", "lessons"))) == before_cli
+# Free-text incident starting with a dash is still accepted by note.
+assert lessons("a", "note", first, "- dash-leading incident text").returncode == 0
+assert "- dash-leading incident text" in lessons("a", "show", first).stdout
 
 # No state repository: plain local files.
 env["c"] = dict(os.environ, AGENT_SKILLS_STATE=os.path.join(work, "c", "not-a-repo"), XDG_STATE_HOME=os.path.join(work, "c", "state"))

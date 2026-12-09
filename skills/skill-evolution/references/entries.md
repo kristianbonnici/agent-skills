@@ -14,6 +14,7 @@ Write a new entry to a file of your own, in this form, and pass it to `lessons a
 ```
 
 - **The form is checked:** `add` refuses the whole batch, writing nothing, when an entry's heading isn't `## L?. <skill>: <title>`, a field lacks its `- ` bullet (`Status: seen`), a field appears twice, the status isn't `proposed` or `seen`, or it carries a `Recorded:` line.
+- **Batch proposal cap:** `add` refuses a batch containing more than 3 `proposed` entries (exit 64, writing nothing; `seen` entries are unlimited). Rank candidates by real prevented cost, keep at most the top 3 as `proposed`, and downgrade the rest to `seen`. Pass `--allow-more` (before or after file paths; valid on `add` only) only for deliberate multi-run or council reviews.
 - **The ID:** `add` replaces `L?` with the entry's ID (`L-K7QM`) and adds a `Recorded:` date. The ID never changes, so the owner can answer "apply L-K7QM" days later, from any computer.
 - **Outside evidence** is an incident line of its own: `<date> evidence: <title, linked, date>: <what it found>` (in `lessons note`, without the date, which the script adds).
 - **A newer model** is an incident line of its own too: `<date> model: <model>: <the rule, and why it looks written for an older model>` (in `lessons note`, without the date).

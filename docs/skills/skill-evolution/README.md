@@ -16,8 +16,10 @@ flowchart TD
   help -->|no| seen["Record as seen<br/>(a repeat later is evidence)"]
   help -->|yes| past{Already in the lessons?}
   past -->|"declined, nothing new"| seen
-  past -->|"new, a repeat, or an applied<br/>change that recurred"| prop["Pick mechanism first (script, delete<br/>prose, prose last); write it small"]
-  prop --> top["Propose every change worth making:<br/>the top three in full, the rest one line each"]
+  past -->|"new, a repeat, or an applied<br/>change that recurred"| gate{"3-question kill gate<br/>(real cost, cross-project,<br/>complexity pays rent)?"}
+  gate -->|no| seen
+  gate -->|yes| prop["Pick mechanism first (script, delete<br/>prose, prose last); write it small"]
+  prop --> top["Keep at most 3 new proposed per run<br/>(lessons add enforces cap; rest seen);<br/>show top 3 in full, rest one line each"]
   top --> owner{The owner}
   owner -->|"apply L-K7QM"| apply["Change, version, changelog,<br/>checks, review gate, tag;<br/>no push"]
   owner -->|"skip L-M3DX"| declined["Recorded as declined"]
