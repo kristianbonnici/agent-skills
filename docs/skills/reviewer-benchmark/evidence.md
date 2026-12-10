@@ -166,6 +166,15 @@ Running three OpenCode Go models at their `max` reasoning variant on set 1.8 (16
   readable by every reviewer on the same computer. → *`bench setup`'s copy with no history; each host keeps
   its reviewer to the copy where it can, and `bench blind` voids a report that quotes the key or names a
   commit its copy doesn't show.*
+- **Anthropic, [Our PRs doubled every 45 days. Here's how code review kept up.](https://claude.dev/blog/our-prs-doubled-every-45-days/)**
+  (Mohamed Hegazy, 8 December 2026): Anthropic initially tried building its Code Review eval from past code
+  review comments and abandoned it ("code review comments can be subjective. They also tend to not be
+  consistent or exhaustive, so it is hard to build an eval on top of them"). Switching to 12 months of
+  production outcomes — user-impacting incidents, trending GitHub issues, reverts, fix-forwards, and CLI
+  canary promotion blockers — gave a single source of truth; by late September, Code Review caught "close
+  to 80% of the real incidents in our eval." → *preferring outcome-sourced ground truth (reverts,
+  fix-forwards, and post-merge bugs) alongside first-round review findings when growing the benchmark set,
+  and re-confirming defects against the code rather than trusting comment wording alone.*
 
 ## The read limits, shown (2026-11-29)
 
