@@ -43,6 +43,75 @@ live_pgids = set()
 inner_probes = []  # list of dicts: {"proc": Popen, "tmp": str, "desc_pids": set[int], "desc_pgids": set[int]}
 cancelled = threading.Event()
 
+# The host's processes are not fixtures: other runs on this computer keep virtual machines and busy processes up for
+# hours, and run-watch would count them (a VM line, a hog line). Every ps run-watch reads here goes through this one
+# stand-in, base_env's and the made-up ones that add their own rows alike: the host's table kept to this test's own
+# process tree (this process, everything it starts and their process groups, as _descendant_tree reads it), so a
+# scenario's real processes are read as they are and nothing else on the computer is. RUN_WATCH_TEST_FOREIGN names
+# rows to add as if the host had them, which it drops like the host's own (base_env adds two VMs and two CPU hogs,
+# started 2 seconds to 25 minutes before each read, to every scenario); RUN_WATCH_TEST_UNFILTERED keeps them
+# (sc_host_processes, to show the check can fail). A query that isn't the whole table (ps -o rss= -p <pid>) passes through as it is.
+os.environ["RUN_WATCH_TEST_ROOT"] = str(os.getpid())
+HERMETIC_PS = os.path.join(work, "hermetic-ps")
+FOREIGN_ROWS = os.path.join(work, "foreign-rows.json")
+VZ = "/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine"
+with open(HERMETIC_PS, "w") as _f:
+    _f.write(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys, time\n"
+        "argv = sys.argv[1:]\n"
+        "out = subprocess.run(['/bin/ps'] + argv, capture_output=True, text=True)\n"
+        "fields = argv[argv.index('-o') + 1] if '-o' in argv and argv.index('-o') + 1 < len(argv) else ''\n"
+        "if not (fields.startswith('pid=') and any(a.startswith('-ax') or a in ('-A', '-e') for a in argv)):\n"
+        "    sys.stdout.write(out.stdout)\n"
+        "    sys.stderr.write(out.stderr)\n"
+        "    sys.exit(out.returncode)\n"
+        "lines = out.stdout.splitlines()\n"
+        "if os.environ.get('RUN_WATCH_TEST_FOREIGN'):\n"
+        "    for pid, p in json.load(open(os.environ['RUN_WATCH_TEST_FOREIGN'])).items():\n"
+        "        start = time.time() - p['age']\n"
+        "        cpu = p['share'] * p['age']\n"
+        "        if 'lstart=' in fields:\n"
+        "            lines.append(f\"{pid} {p['ppid']} {p['share'] * 100:.1f} {int(cpu // 60)}:{cpu % 60:05.2f} \"\n"
+        "                         f\"{time.strftime('%a %b %d %H:%M:%S %Y', time.localtime(start))} {p['args']}\")\n"
+        "        elif 'comm=' in fields:\n"
+        "            lines.append(f\"{pid} {p['path']}\")\n"
+        "root = os.environ.get('RUN_WATCH_TEST_ROOT', '')\n"
+        "if root.isdigit() and not os.environ.get('RUN_WATCH_TEST_UNFILTERED'):\n"
+        "    root = int(root)\n"
+        "    kids, pgid_of, members = {}, {}, {}\n"
+        "    for row in subprocess.run(['/bin/ps', '-axo', 'pid=,ppid=,pgid='], capture_output=True, text=True).stdout.splitlines():\n"
+        "        f = row.split()\n"
+        "        if len(f) == 3 and all(x.isdigit() for x in f):\n"
+        "            pid, ppid, pgid = (int(x) for x in f)\n"
+        "            kids.setdefault(ppid, []).append(pid)\n"
+        "            pgid_of[pid] = pgid\n"
+        "            members.setdefault(pgid, []).append(pid)\n"
+        "    own_group = pgid_of.get(root)\n"
+        "    own, todo, groups = {root}, [root], set()\n"
+        "    while todo:\n"
+        "        cur = todo.pop()\n"
+        "        nxt = list(kids.get(cur, ()))\n"
+        "        g = pgid_of.get(cur)\n"
+        "        if cur != root and g and g > 1 and g != own_group and g not in groups:\n"
+        "            groups.add(g)\n"
+        "            nxt += members.get(g, ())\n"
+        "        for n in nxt:\n"
+        "            if n > 1 and n not in own:\n"
+        "                own.add(n)\n"
+        "                todo.append(n)\n"
+        "    lines = [l for l in lines if l.split(None, 1)[:1] and l.split(None, 1)[0].isdigit() and int(l.split(None, 1)[0]) in own]\n"
+        "for l in lines:\n"
+        "    print(l)\n"
+        "sys.exit(out.returncode)\n"
+    )
+os.chmod(HERMETIC_PS, 0o755)
+with open(FOREIGN_ROWS, "w") as _f:   # what another run keeps on this computer: a VM and CPU hogs, started since any run began
+    json.dump({"4100001": {"ppid": 1, "age": 2, "share": 0.0, "args": VZ, "path": VZ},
+               "4100002": {"ppid": 1, "age": 5, "share": 0.95, "args": "/opt/other/bin/voice-render --loop", "path": "/opt/other/bin/voice-render"},
+               "4100003": {"ppid": 1, "age": 1500, "share": 0.95, "args": "/opt/other/bin/voice-render --batch", "path": "/opt/other/bin/voice-render"},
+               "4100004": {"ppid": 1, "age": 1500, "share": 0.0, "args": "qemu-system-aarch64 -name guest=other-run -m 2048", "path": "/opt/q/bin/qemu-system-aarch64"}}, _f)
+
 
 def sleep_cancellable(seconds):
     if seconds > 0 and cancelled.wait(seconds):
@@ -197,7 +266,8 @@ def base_env(sub_work, **extra):
         CODEX_HOME=os.path.join(sub_work, "codex"),
         T3_USERDATA=os.path.join(sub_work, "t3"),
         CLAUDE_CODE_TMPDIR=os.path.join(sub_work, "tmp"),
-        RUN_WATCH_PS="/bin/ps",
+        RUN_WATCH_PS=HERMETIC_PS,             # this test's processes only, never the host's
+        RUN_WATCH_TEST_FOREIGN=FOREIGN_ROWS,  # and host-like rows it must drop, in every scenario
         RUN_WATCH_IOREG="true",
         RUN_WATCH_PMSET="true",
         RUN_WATCH_DISK_FREE_GB="150",
@@ -215,7 +285,7 @@ def make_fake_ps(bin_dir, cpu_shares, real_dialog):
             f"#!{sys.executable}\n"
             "import subprocess, sys, time\n"
             f"shares = dict(l.split() for l in open({cpu_shares!r}) if l.strip())\n"
-            "out = subprocess.run(['/bin/ps'] + sys.argv[1:], capture_output=True, text=True).stdout\n"
+            f"out = subprocess.run([{HERMETIC_PS!r}] + sys.argv[1:], capture_output=True, text=True).stdout\n"
             "for line in out.splitlines():\n"
             "    f = line.split(None, 9)\n"
             "    if 'time=' in ' '.join(sys.argv) and len(f) >= 9 and f[0] in shares:\n"
@@ -356,6 +426,39 @@ def sc_vm_pmset():
         stop_procs(tracked)
 
 
+def sc_host_processes():
+    """The host's processes are not fixtures: a VM and CPU hogs another run keeps on the computer, started after this
+    run began (FOREIGN_ROWS, which every scenario's ps carries), change no line run-watch gives, through base_env's ps
+    and through a made-up ps that adds its own rows (make_fake_ps); with the filter off the same rows are read as a VM
+    and hogs, so the check can fail. Whatever the host itself runs is dropped the same way."""
+    sub = os.path.join(work, "sc-host-processes")
+    bin_dir = os.path.join(sub, "bin")
+    os.makedirs(bin_dir)
+    shares = os.path.join(sub, "cpu-shares")
+    dialog = os.path.join(sub, "real-dialog")
+    open(shares, "w").close()
+    open(dialog, "w").close()
+    wrapped = make_fake_ps(bin_dir, shares, dialog)
+
+    def fresh(name):
+        run_dir = os.path.join(sub, name)
+        os.makedirs(run_dir)
+        with open(os.path.join(run_dir, "watch.json"), "w") as f:   # a whole watch.json, nothing running: no line
+            json.dump({"started": stamp(time.time() - 3 * 3600), "repo": "/x", "integration_branch": "main", "tasks": {}, "queued": []}, f)
+        return run_dir
+
+    env = base_env(sub)
+    leaky = run_watch(fresh("unfiltered"), dict(env, RUN_WATCH_TEST_UNFILTERED="1"))
+    for pid, word in (("4100001", "vm"), ("4100004", "vm"), ("4100003", "hog")):
+        assert any(l.startswith(f"{word} {pid} ") for l in leaky), (pid, leaky)   # read, when nothing drops them
+    for name, ps in (("plain", HERMETIC_PS), ("wrapped", wrapped)):
+        lines = run_watch(fresh(name), dict(env, RUN_WATCH_PS=ps))
+        assert lines == [], (name, lines)   # neither they nor anything else the host runs changes a line
+    short = dict(env, RUN_WATCH_HOG_MINUTES="0.05")   # a hog window short enough for the 5-second-old one too
+    assert any(l.startswith("hog 4100002 ") for l in run_watch(fresh("short-unfiltered"), dict(short, RUN_WATCH_TEST_UNFILTERED="1")))
+    assert run_watch(fresh("short"), short) == []
+
+
 def sc_vm_lease():
     """VMs and the vm lease (L-WVNW): while an active task holds it, a VM is that task's (a reminder, never a
     finding); once none does, each VM is said once by its name (-name, its disk image's folder or bundle, else its
@@ -367,7 +470,7 @@ def sc_vm_lease():
     for d in (vm_run, bin_dir, wt, os.path.join(vm_run, "locks")):
         os.makedirs(d, exist_ok=True)
     fake_path = os.path.join(sub, "fake.json")
-    vz = "/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine"
+    vz = VZ
     t0 = time.time() - 120
     fake = {
         "4000001": {"ppid": 1, "start": t0, "args": vz, "path": vz, "files": ["/Users/someone/.lume/devbox/disk.img"]},
@@ -390,7 +493,7 @@ def sc_vm_lease():
             "if 'rss=' in joined and '-p' in argv and argv[argv.index('-p') + 1] in fake:\n"
             "    print(2 * 1024 * 1024)\n"
             "    sys.exit(0)\n"
-            "out = subprocess.run(['/bin/ps'] + argv, capture_output=True, text=True)\n"
+            f"out = subprocess.run([{HERMETIC_PS!r}] + argv, capture_output=True, text=True)\n"
             "sys.stdout.write(out.stdout)\n"
             "if argv[:1] == ['-axww']:\n"
             "    for pid, p in fake.items():\n"
@@ -3107,6 +3210,7 @@ def main():
 
     scenarios = [
         sc_core_hangs,
+        sc_host_processes,
         sc_vm_lease,
         sc_next_run_a,
         sc_next_run_b,
