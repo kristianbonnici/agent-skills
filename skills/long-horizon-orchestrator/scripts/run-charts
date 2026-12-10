@@ -140,8 +140,9 @@ been rendered. run-map.html is the same map on its own, to open in a browser.
 
 summary.txt gets the report's run-time line: how long the run took, how much of it was paused,
 how long the orchestrator and the tasks worked, and how many tasks ran at once at most. With a
-usage folder, a second line says each subscription's use from start to end and the Mac's peaks,
-where sampling ended if it ended before the run did, and, when the run spent some of the owner's Claude API credits, a grant of them expired during it, or
+usage folder, a second line says each subscription's use from start to end and the Mac's peaks (the end, a
+time to the minute, runs through that minute, so a finish sample taken in it is the end reading; a round's last
+minute is the next round's when it starts then), where sampling ended if it ended before the run did, and, when the run spent some of the owner's Claude API credits, a grant of them expired during it, or
 an estimate was incomplete, their estimated dollars left in whole dollars, with what isn't plain
 spending named: what expired, the spend beside it, a corrected balance ("Claude API credits $314 → $200
 left (estimate; $114 expired at 02:00)"; "$158 → $160 left (estimate; $43 spent, balance corrected
@@ -764,6 +765,35 @@ def render(folder: Path, names: list[str], puppeteer_config: str | None) -> set[
     return drawn
 
 
+# --- the end of a span: one rule, word for word the same in run-charts and run-costs (each script runs on its own,
+# and is copied alone to another computer whose copy is old), which tests/orchestrator-scripts-test holds to
+MINUTE_ONLY = re.compile(r"(?:^|[ T])\d{1,2}:\d{2}(?:Z|[+-]\d{2}:?\d{2})?$")   # "HH:MM", "YYYY-MM-DD HH:MM", ISO to the minute
+
+
+def span_end(given, at: float, minute: float, taken_from: float | None = None) -> tuple[float, bool]:
+    """Where a span ends, and whether that point is outside it: given is the end as written, at that time in the
+    caller's unit, of which minute is one minute (60 for seconds, 1 for minutes). A time to the minute runs through
+    the end of its minute, so the span stops where the next minute begins, outside it: a reading at :01 or :59 of
+    that minute is in, one in the next minute out. Any other end (with seconds, a reading's own time, a number) is
+    exact and inside. taken_from is where the next span begins (the next round's start), which owns its moments:
+    the span stops there, outside, when it would reach it."""
+    if isinstance(given, str) and MINUTE_ONLY.search(given.strip()):
+        end, outside = at + minute, True
+    else:
+        end, outside = at, False
+    if taken_from is not None and taken_from <= end:
+        return taken_from, True
+    return end, outside
+# --- end of the shared rule
+
+
+def in_span(m: float, span: tuple[float, float, bool]) -> bool:
+    """Whether a moment (in minutes) lies in a span (start, end, whether the end is outside), its end as span_end
+    resolved it."""
+    t0, end, outside = span
+    return t0 <= m < end if outside else t0 <= m <= end
+
+
 # --- usage: the samples scripts/usage-sampler wrote, drawn under the timeline -------------------
 
 PROVIDER_NAMES = {"claude": "Claude", "codex": "Codex", "antigravity": "Antigravity", "copilot": "Copilot", "opencode_go": "OpenCode Go"}
@@ -917,14 +947,14 @@ def clock_of(records: list[dict]):
     return read
 
 
-def mac_of(records: list[dict], minute, t0: float, t1: float, start: int, count: int, when=local_time) -> dict | None:
-    """One computer's samples per minute of the axis: each measure's average and peak (the lowest for free
+def mac_of(records: list[dict], minute, span: tuple[float, float, bool], start: int, count: int, when=local_time) -> dict | None:
+    """One computer's samples per minute of the span (in_span): each measure's average and peak (the lowest for free
     disk), the memory's total and the number of samples; a measure with no reading at all (GPU on a Mac
-    that doesn't report it) is left out, never drawn as zero. None when no sample falls on the axis."""
+    that doesn't report it) is left out, never drawn as zero. None when no sample falls in the span."""
     buckets: dict[int, list[dict]] = {}
     for record in records:
         m = minute(when(record["t"]))
-        if m is not None and t0 <= m < t1 + 1:
+        if m is not None and in_span(m, span):
             buckets.setdefault(int(m // 1) - start, []).append(record)
     if not buckets:
         return None
@@ -964,11 +994,15 @@ def peaks_of(mac: dict) -> dict:
 
 def usage_data(folder: Path, dated: bool, first, span: tuple[float, float] | None, makers: list[dict], mark_of,
                used: set[str] = frozenset(), labels: str = "", asleep: list[tuple] = (),
-               computers: list[dict] = ()) -> dict | None:
+               computers: list[dict] = (), close: tuple[float, bool] | None = None) -> dict | None:
     """The usage panel's data: minutes on the facts' own axis (as the map's times), the Mac's samples
     aggregated per minute (average and peak), each subscription's weekly or monthly windows as runs
-    of points in percent left (its 5-hour window isn't drawn), and when sampling began and ended.
-    span is the timeline's (start, end) in minutes, or None; mark_of(entry) gives a mark's file index;
+    of points in percent left (its 5-hour window isn't drawn) with their readings at the span's start and end,
+    and when sampling began and ended.
+    span is the timeline's (start, end) in minutes, or None (the samples' own, exact); close is where its end stops
+    and whether that point is outside it, as span_end resolved the facts' end (a facts time is to the minute, so the
+    span runs through its last minute); every reading, reset and sample is kept by in_span against that end, so a
+    finish reading taken seconds into the last minute counts; mark_of(entry) gives a mark's file index;
     used names the subscriptions that get a line even if they stayed flat; labels is the facts' agent and
     helper labels, which name the models whose separate limits get a line too; asleep lists the stretches
     the Mac slept, whose samples (taken in dark wakes) are left out. computers, for a run on several: each
@@ -1010,11 +1044,15 @@ def usage_data(folder: Path, dated: bool, first, span: tuple[float, float] | Non
     if not seen:
         return None
     t0, t1 = span if span else (min(seen), max(min(seen) + 1, max(seen)))
-    start, count = int(t0 // 1), int(t1 // 1) - int(t0 // 1) + 1
-    near = [m for m in seen if t0 - 10 <= m <= t1 + 10]   # what the panel draws from: the run's own samples
+    start, count = int(t0 // 1), int(t1 // 1) - int(t0 // 1) + 1   # the axis: t1 is its last minute
+    # where the span stops: the facts' end as map_data resolved it with span_end, else (the samples' own span, or no
+    # end given) t1 itself, exact
+    end, outside = close if span and close else span_end(None, t1, 1)
+    within = (t0, end, outside)   # what counts: every filter below reads the end from here
+    near = [m for m in seen if t0 - 10 <= m <= end + 10]   # what the panel draws from: the run's own samples
 
     # the Mac: per minute, the average and the peak of the samples in it
-    mac = mac_of(machine, minute, t0, t1, start, count)
+    mac = mac_of(machine, minute, within, start, count)
 
     # the subscriptions: the weekly or monthly window as runs of points, one run per reset period
     found: dict[str, dict] = {}
@@ -1023,7 +1061,7 @@ def usage_data(folder: Path, dated: bool, first, span: tuple[float, float] | Non
     for record in reads:
         moment = local_time(record["t"])
         m = minute(moment)
-        if m is None or not (t0 - 10 <= m <= t1 + 10):
+        if m is None or not (t0 - 10 <= m <= end + 10):
             continue
         try:
             zone = datetime.fromisoformat(record["t"].replace("Z", "+00:00")).tzinfo
@@ -1133,15 +1171,17 @@ def usage_data(folder: Path, dated: bool, first, span: tuple[float, float] | Non
                 group, prior = (reset_at, over), reset_at
             # a reset just after the last reading, inside the run, is marked too (later ones would be a guess)
             last, tail = points[-1][0], points[-1][2]
-            if runs and tail is not None and not points[-1][3] and last <= tail <= last + 10 and t0 <= tail <= t1:
+            if runs and tail is not None and not points[-1][3] and last <= tail <= last + 10 and in_span(tail, within):
                 resets.append(round(tail, 2))
-            resets = sorted({r for r in resets if t0 <= r <= t1})
+            resets = sorted({r for r in resets if in_span(r, within)})
             segs = [[[m, round(100 - used, 1)] for m, used in run] for run in runs]
-            return {"id": key, "label": window_name(key), "segs": segs, "resets": resets}
+            slot = {"id": key, "label": window_name(key), "segs": segs, "resets": resets}
+            slot["ends"] = window_ends(slot, within)
+            return slot
 
         def moved(slot: dict) -> bool:
             """Whether the run used the window: it changed during the run, or reset."""
-            return bool(slot["resets"]) or len({v for run in slot["segs"] for m, v in run if t0 <= m <= t1}) > 1
+            return bool(slot["resets"]) or len({v for run in slot["segs"] for m, v in run if in_span(m, within)}) > 1
 
         def named(key: str) -> bool:
             """Whether the facts name the model a separate limit is for ("Fable" for Claude's weekly_fable)
@@ -1170,15 +1210,15 @@ def usage_data(folder: Path, dated: bool, first, span: tuple[float, float] | Non
             mark, ink = mark_of(entry) if entry else (None, None)
             providers.append({"id": name, "name": PROVIDER_NAMES.get(name, name.title()), "plan": info["plan"],
                               "colour": line_colour(entry), "mark": mark, "ink": ink, **picked})
-    api = api_credits(api_reads, t0, t1, next((e for e in makers if e.get("harnesses") and re.search(e["harnesses"], "claude", re.I)), None), mark_of)
+    api = api_credits(api_reads, within, next((e for e in makers if e.get("harnesses") and re.search(e["harnesses"], "claude", re.I)), None), mark_of)
     sampled = [round(min(near), 2), round(max(near), 2)] if near else [t0, t1]
     machines = []   # a run on several computers: each one's Mac, yours first
     if others:
         own = list(computers)[0]
         machines.append({"name": own["name"], "role": own.get("role", ""), "mac": mac, "sampled": sampled})
         for c, rows in others:
-            theirs = [m for m in (minute(ours(r["t"])) for r in rows) if m is not None and t0 - 10 <= m <= t1 + 10]
-            machines.append({"name": c["name"], "role": c.get("role", ""), "mac": mac_of(rows, minute, t0, t1, start, count, ours),
+            theirs = [m for m in (minute(ours(r["t"])) for r in rows) if m is not None and t0 - 10 <= m <= end + 10]
+            machines.append({"name": c["name"], "role": c.get("role", ""), "mac": mac_of(rows, minute, within, start, count, ours),
                              "sampled": [round(min(theirs), 2), round(max(theirs), 2)] if theirs else None})
         for m in machines:
             if m["mac"]:
@@ -1198,7 +1238,7 @@ def usage_data(folder: Path, dated: bool, first, span: tuple[float, float] | Non
     return data
 
 
-def api_credits(reads: list[tuple], t0: float, t1: float, entry: dict | None, mark_of) -> dict | None:
+def api_credits(reads: list[tuple], span: tuple[float, float, bool], entry: dict | None, mark_of) -> dict | None:
     """The Claude API credits' line: the dollars left of every unexpired grant (provider-usage's estimate,
     as the sampler recorded it) as runs of (minute, dollars), and the minutes where a grant expires inside
     the run. What happened in the run is worked out interval by interval between consecutive samples in it,
@@ -1221,7 +1261,7 @@ def api_credits(reads: list[tuple], t0: float, t1: float, entry: dict | None, ma
     latest = {r[0]: r for r in sorted(reads, key=lambda r: r[0])}   # two readings at the same moment: the later one
     readings = sorted(latest.values(), key=lambda r: r[0])
     points = [(r[0], r[1]) for r in readings]
-    inside = [r for r in readings if t0 <= r[0] <= t1]
+    inside = [r for r in readings if in_span(r[0], span)]   # a finish reading in a minute-only end's last minute is in
     if not inside:
         return None
     spent, expired, corrections = 0.0, {}, []   # expired: expiry minute -> dollars; corrections: [minute, signed dollars]
@@ -1284,7 +1324,7 @@ def api_credits(reads: list[tuple], t0: float, t1: float, entry: dict | None, ma
             segs[-1].append([round(m, 2), round(v, 2)])
         else:
             segs.append([[round(m, 2), round(v, 2)]])
-    marks = sorted({round(e, 2) for r in inside for e, _, _ in r[2] if t0 <= e <= t1})
+    marks = sorted({round(e, 2) for r in inside for e, _, _ in r[2] if in_span(e, span)})
     mark, ink = mark_of(entry) if entry else (None, None)
     return {"id": "claude_api", "name": "Claude API credits", "colour": line_colour(entry), "mark": mark, "ink": ink,
             "segs": segs, "expiries": marks, "first": usable[0][1], "last": usable[-1][1], "top": max(v for _, v in points),
@@ -1324,11 +1364,13 @@ def said(slot: dict) -> str:
     return label.lower() if label in ("Weekly", "Monthly") else label
 
 
-def window_ends(slot: dict, t0: float, t1: float) -> tuple[float, float, int]:
-    """A window's use at the start and at the end of the run, and the resets between."""
+def window_ends(slot: dict, span: tuple[float, float, bool]) -> list[float] | None:
+    """A window's percent left at the start and at the end of the span (in_span: a reading in the last minute of a
+    span that ends to the minute is its end reading), from its readings in the span, else from all of them; None
+    with no reading. Kept on the slot as "ends", which summary.txt, usage.mmd and the map's usage panel all read."""
     points = [p for run in slot["segs"] for p in run]
-    inside = [p for p in points if t0 <= p[0] <= t1] or points
-    return inside[0][1], inside[-1][1], len(slot["resets"])
+    inside = [p for p in points if in_span(p[0], span)] or points
+    return [inside[0][1], inside[-1][1]] if inside else None
 
 
 LATE_SAMPLING_MIN = 20
@@ -1367,7 +1409,7 @@ def usage_line(usage: dict, label: str = "Usage") -> str:
     for p in usage["providers"]:
         bits = []
         for slot in [p["long"]] + p.get("more", []) if p.get("long") else []:
-            a, b, resets = window_ends(slot, usage["t0"], usage["t1"])
+            (a, b), resets = slot["ends"], len(slot["resets"])
             bits.append(f"{said(slot)} {pct(a)} → {pct(b)} left"
                         + (f" (reset {resets}×)" if resets else ""))
         if bits:
@@ -1463,7 +1505,7 @@ def usage_mermaid(usage: dict, facts: dict) -> dict[str, str]:
         colour = p["colour"] or NEUTRAL
         lines.append("    line [" + ", ".join(f"{v:g}" for v in values) + "]")
         colours.append(colour)
-        a, b, _ = window_ends(slot, t0, t1)
+        a, b = slot["ends"]
         names.append(f"{p['name']} {colour_names.get(colour, colour)} {said(slot)} {pct(a)} → {pct(b)} left")
     api, subs = usage.get("api"), len(lines)
     if api:  # the credits' dollars as a share of their highest reading, in a darker orange than the subscription's line (a chart can't dash it)
@@ -2959,7 +3001,7 @@ def efficiency_line(eff: dict | None, label: str = "Efficiency") -> str:
     return f"{label}: {rev} | {gates} | {avg} | {extra} | {wait}"
 
 
-def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_span: tuple[str, str] | None = None,
+def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_span: tuple | None = None,
              merges: dict | None = None) -> tuple[dict, list[str], list[str]]:
     """The run map's data, with every time in minutes from the start of the run's first day, and
     the files it draws (marks, pictures) by index: once as the standalone page loads them, once as
@@ -3173,8 +3215,16 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
         ends += [v for t in tasks if t["launched"] is not None and t["ended"] is not None for v in (t["launched"], t["ended"])]
         has_timeline = any(t["launched"] is not None and t["ended"] is not None for t in tasks)
         span_ = (min(ends), max(min(ends) + 1, *ends)) if ends and has_timeline else None
-        if usage_span:   # a round's own span, whatever its tasks' times
+        close = None   # where the span stops, from its end as the facts write it, by the one rule (span_end)
+        if span_:
+            written = [run.get("start"), run.get("end")] + [t.get(k) for t in facts["tasks"] for k in ("launched", "ended")]
+            given = next((v for v in written if v and minute(v) == max(ends)), None)
+            close = span_end(given, max(ends), 1)
+        if usage_span:   # a round's own span, whatever its tasks' times; the next round, when it starts on the
+            # round's last minute, owns that minute (usage_span's third value is the next round's start)
             span_ = (minute(usage_span[0]), max(minute(usage_span[0]) + 1, minute(usage_span[1])))
+            taken = minute(usage_span[2]) if len(usage_span) > 2 and usage_span[2] else None
+            close = span_end(usage_span[1], minute(usage_span[1]), 1, taken)
         listed = (facts.get("usage") or {}).get("computers") or []
         computers = []
         for n, c in enumerate(listed if len(listed) > 1 else []):
@@ -3182,7 +3232,7 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
             place = Path(given).expanduser() if given else (folder if n == 0 else folder.parent / "computers" / c["name"] / "usage")
             computers.append({"name": c["name"], "role": c.get("role", ""), "folder": place if place.is_absolute() else base / place})
         usage = usage_data(folder, clock.dated, first, span_, makers, lambda entry: mark_of(entry), subscriptions_used(facts), facts_labels(facts),
-                           [(z["start"], z["end"]) for z in asleep], computers)
+                           [(z["start"], z["end"]) for z in asleep], computers, close)
         if usage:
             data["usage"] = usage
         else:
@@ -3652,8 +3702,11 @@ def main(argv: list[str]) -> int:
         # the cards' costs: the round's own figures, else each task's from the whole run's file (a task is one
         # round's), never the whole run's orchestrator or totals on the round's map
         merges = round_merges(facts)   # from the run's own times, which the view clips to the round
+        at = lambda v: datetime.strptime(v, clock.format)
+        later = [r["start"] for r in facts["rounds"] if r.get("start") and at(r["start"]) > at(focus["start"])]
         data, _, paths = map_data(view, base, costs=rcosts or costs, efficiency=reff,
-                                  usage_span=(view["run"]["start"], view["run"]["end"]), merges=merges)
+                                  usage_span=(view["run"]["start"], view["run"]["end"], min(later, key=at) if later else None),
+                                  merges=merges)
         if not rcosts:
             data.pop("cost", None)
             data["orch"].pop("cost", None)

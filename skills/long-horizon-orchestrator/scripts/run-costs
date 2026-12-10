@@ -11,9 +11,11 @@ The run: <run directory>/watch.json gives the tasks' thread IDs ("tasks": {"A": 
 run's start ("started") and, when the orchestrator recorded them, its own thread ("orchestrator_thread")
 and the run's end ("finished"). --orchestrator, --from and --to override them; the end defaults to now.
 Only tokens used between the start and the end count, since one orchestrator thread may serve several
-runs. --task names a task's thread instead, for a computer without the run's watch.json: on a run's
-other computer, its finish steps run run-costs with --from, --task for each task that ran there and
---json <run directory>/costs.json, and share-usage sends that file to the orchestrator's computer.
+runs. An end given to the minute ("2026-12-10T20:24", with a zone or none) counts through the end of that
+minute, the rule run-charts reads the facts' end by; one with seconds is exact. --task names a task's thread
+instead, for a computer without the run's watch.json: on a run's other computer, its finish steps run
+run-costs with --from, --task for each task that ran there and --json <run directory>/costs.json, and
+share-usage sends that file to the orchestrator's computer.
 
 A run in rounds: --round <N|latest> also counts one round on its own, from the rounds in the run's facts file
 (--facts, by default <run directory>/facts.json: "rounds" with each "n", "start" and "end", as local
@@ -43,7 +45,10 @@ arrive"), and so is a task whose computer's file leaves it out ("ran on <name>, 
 Where the numbers come from (T3 Code's records; T3_USERDATA moves its folder, ~/.t3/userdata by default):
   - the threads: T3's statev2.sqlite, read only: each thread's title, model and parent (a reviewer or
     helper a task started with delegate_task hangs under the task's thread), and the provider's own
-    session or thread ID for it;
+    session or thread ID for it. A reviewer is a thread the review gate's records name (threads.txt,
+    review.json in <run directory>/<task>/review*/) or whose ID carries review-gate's marker; its title
+    counts only under a task whose records name no thread, never for a fork or side chat, nor under
+    the orchestrator;
   - Claude (Claude Code under T3): the result lines T3 logs for each turn (logs/provider/events.*.log),
     with each model's tokens since the last result, subagents included (1-hour cache writes apart);
     Claude Code's own cost figure on those lines is kept as a cross-check;
@@ -182,6 +187,7 @@ def load_threads(db: Path) -> tuple[dict, dict, dict]:
                         "created": stamp(p.get("createdAt")),
                         "creation_source": p.get("creationSource"),
                         "relationship": lineage.get("relationshipToParent"),
+                        "side_chat": lineage.get("sideChat") is True,
                         "active_provider_thread": p.get("activeProviderThreadId")}
     for tid, payload in con.execute("select thread_id, payload_json from orchestration_v2_projection_provider_threads"):
         try:
@@ -1461,18 +1467,20 @@ def _threads_from_threads_txt(raw: str) -> set[str]:
     return out
 
 
-def load_gate_reviewer_threads(run_dir: Path) -> set[str]:
+def load_gate_reviewer_threads(run_dir: Path) -> tuple[set[str], set[str]]:
     """Authoritative reviewer thread IDs from every gate folder under run_dir
-    (<run_dir>/<task>/review*/ and collected <run_dir>/computers/<comp>/<task>/review*/),
+    (<run_dir>/<task>/review*/ and collected <run_dir>/computers/<comp>/<task>/review*/), and the task folders
+    whose gate records name at least one thread (those tasks' reviewers are known from their records alone),
     traversed descriptor-relatively with O_DIRECTORY | O_NOFOLLOW to prevent symlink escapes."""
     found: set[str] = set()
+    gated: set[str] = set()
     root_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
     try:
         root_fd = os.open(run_dir, root_flags)
     except (OSError, ValueError):
-        return found
+        return found, gated
 
-    def scan_task_fd(task_fd: int) -> None:
+    def scan_task_fd(task_fd: int, task: str) -> None:
         try:
             names = sorted(os.listdir(task_fd))
         except OSError:
@@ -1486,12 +1494,16 @@ def load_gate_reviewer_threads(run_dir: Path) -> set[str]:
             try:
                 if not _is_review_gate_dir_fd(gate_fd):
                     continue
+                named: set[str] = set()
                 raw_threads = _safe_read_gate_file_fd(gate_fd, "threads.txt")
                 if raw_threads is not None:
-                    found.update(_threads_from_threads_txt(raw_threads))
+                    named.update(_threads_from_threads_txt(raw_threads))
                 raw_json = _safe_read_gate_file_fd(gate_fd, "review.json")
                 if raw_json is not None:
-                    found.update(_threads_from_review_json(raw_json))
+                    named.update(_threads_from_review_json(raw_json))
+                found.update(named)
+                if named:
+                    gated.add(task)
             finally:
                 os.close(gate_fd)
 
@@ -1499,7 +1511,7 @@ def load_gate_reviewer_threads(run_dir: Path) -> set[str]:
         try:
             top_names = sorted(os.listdir(root_fd))
         except OSError:
-            return found
+            return found, gated
         for name in top_names:
             if name.startswith("."):
                 continue
@@ -1530,28 +1542,38 @@ def load_gate_reviewer_threads(run_dir: Path) -> set[str]:
                                 if rtask_fd is None:
                                     continue
                                 try:
-                                    scan_task_fd(rtask_fd)
+                                    scan_task_fd(rtask_fd, rtask)
                                 finally:
                                     os.close(rtask_fd)
                         finally:
                             os.close(comp_fd)
                 else:
-                    scan_task_fd(child_fd)
+                    scan_task_fd(child_fd, name)
             finally:
                 os.close(child_fd)
     finally:
         os.close(root_fd)
-    return found
+    return found, gated
 
 
-def is_reviewer_thread(tid: str, title: str, gate_threads: set[str]) -> bool:
-    """Two-layer reviewer classifier: authoritative gate records (threads.txt / review.json) and
-    review-gate thread ID markers first, broadened fallback title matcher second."""
-    if tid in gate_threads:
+PREVIOUS_THREAD = re.compile(r"(.+?)-prev\d*")   # "<task>-prev": a relaunched or handed-off task's earlier thread
+
+
+def is_reviewer_thread(tid: str, t: dict, owner: str, gate_threads: set[str], gated: set[str]) -> bool:
+    """The one rule for whether a thread under the run is a reviewer. The review gate's own records name it
+    (threads.txt, review.json) or its thread ID carries review-gate's marker: a reviewer, whoever started it. A fork
+    or a side chat (one the user opened from a thread) is never one by its title, nor is anything under the
+    orchestrator, which runs no review gate. The title is read only for a thread a task started when that task's
+    gate records name no thread (a gate that kept none, or a run before gates kept them); t is the thread's record
+    from load_threads, owner its task's ID ("<task>-prev" is its task's) or "orchestrator"."""
+    if tid in gate_threads or GATE_THREAD_ID.search(unquote(tid)):
         return True
-    if GATE_THREAD_ID.search(unquote(tid)):
-        return True
-    return bool(REVIEW.search(title or ""))
+    if t.get("relationship") == "fork" or t.get("side_chat"):
+        return False
+    task = PREVIOUS_THREAD.fullmatch(owner)
+    if owner == "orchestrator" or (task.group(1) if task else owner) in gated:
+        return False
+    return bool(REVIEW.search(t.get("title") or ""))
 
 
 def _is_mirrored_claude_candidate(tid: str, t: dict, natives: dict, runs: dict,
@@ -1610,7 +1632,7 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
     """Every thread's tokens between start and end. Reviewers and helpers are found among the threads created
     from since (the run's start, for a round) on, so one started in an earlier round still counts its tokens."""
     threads, natives, runs = load_threads(userdata() / "statev2.sqlite")
-    gate_threads = load_gate_reviewer_threads(run_dir)
+    gate_threads, gated = load_gate_reviewer_threads(run_dir)
     since = start if since is None else since
     children = defaultdict(list)
     for tid, t in threads.items():
@@ -1630,12 +1652,12 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
             if child in task_threads:
                 continue   # a task launched with delegate_task: counted as its own task, not as a helper
             created = threads[child]["created"]
-            if created is not None and not (since - 60 <= created <= end):
+            if created is not None and not _in_span(created, since - 60, end, exclusive_end):
                 continue   # a thread from another run on the same parent
             ct = threads[child]
             is_mirrored_claude = (ct.get("creation_source") == "provider"
                                   and _is_mirrored_claude_candidate(child, ct, natives, runs, gate_threads))
-            role_child = "helper" if is_mirrored_claude else ("reviewer" if is_reviewer_thread(child, ct["title"], gate_threads) else "helper")
+            role_child = "helper" if is_mirrored_claude else ("reviewer" if is_reviewer_thread(child, ct, owner, gate_threads, gated) else "helper")
             add(child, owner, role_child)
 
     if orchestrator:
@@ -2005,12 +2027,34 @@ def fact_time(value, anchor: datetime) -> float | None:
         return None
 
 
-MINUTE_ONLY = re.compile(r"(?:^|[ T])\d{1,2}:\d{2}$")   # a facts time to the minute: "HH:MM", "YYYY-MM-DD HH:MM"
+# --- the end of a span: one rule, word for word the same in run-charts and run-costs (each script runs on its own,
+# and is copied alone to another computer whose copy is old), which tests/orchestrator-scripts-test holds to
+MINUTE_ONLY = re.compile(r"(?:^|[ T])\d{1,2}:\d{2}(?:Z|[+-]\d{2}:?\d{2})?$")   # "HH:MM", "YYYY-MM-DD HH:MM", ISO to the minute
 
 
-def pick_round(facts: dict, which: str, start: float, end: float, watch_tasks: dict, created: dict) -> dict | None:
+def span_end(given, at: float, minute: float, taken_from: float | None = None) -> tuple[float, bool]:
+    """Where a span ends, and whether that point is outside it: given is the end as written, at that time in the
+    caller's unit, of which minute is one minute (60 for seconds, 1 for minutes). A time to the minute runs through
+    the end of its minute, so the span stops where the next minute begins, outside it: a reading at :01 or :59 of
+    that minute is in, one in the next minute out. Any other end (with seconds, a reading's own time, a number) is
+    exact and inside. taken_from is where the next span begins (the next round's start), which owns its moments:
+    the span stops there, outside, when it would reach it."""
+    if isinstance(given, str) and MINUTE_ONLY.search(given.strip()):
+        end, outside = at + minute, True
+    else:
+        end, outside = at, False
+    if taken_from is not None and taken_from <= end:
+        return taken_from, True
+    return end, outside
+# --- end of the shared rule
+
+
+def pick_round(facts: dict, which: str, start: float, end: float, watch_tasks: dict, created: dict,
+               end_outside: bool = False) -> dict | None:
     """The round --round names, with its span inside the run's and its task IDs; None for a run with one round
-    or none, which is counted whole. created maps a thread to its creation time, for a task watch.json gives no
+    or none, which is counted whole. The run ends at end (outside it when end_outside, as span_end resolved it);
+    a round's end goes through span_end too, so one to the minute runs through that minute unless the next round
+    starts then. created maps a thread to its creation time, for a task watch.json gives no
     launch. Raises ValueError, with the reason, for a round it can't find or read."""
     if not isinstance(facts, dict):
         raise ValueError("it doesn't hold a JSON object")
@@ -2033,9 +2077,7 @@ def pick_round(facts: dict, which: str, start: float, end: float, watch_tasks: d
         ends = fact_time(r.get("end"), anchor) if r.get("end") else None
         if r.get("end") and ends is None:
             raise ValueError(f"round {n}'s end can't be read")
-        if ends is not None and MINUTE_ONLY.search(r["end"].strip()):
-            ends += 60   # through the end of its minute: the facts give no seconds
-        numbered.append({"n": n, "title": str(r.get("title") or ""), "start": begins, "end": ends})
+        numbered.append({"n": n, "title": str(r.get("title") or ""), "start": begins, "end": ends, "written": r.get("end")})
     want = max((r["n"] for r in numbered), default=1) if which == "latest" else int(which)
     if len(numbered) < 2 and want == (numbered[0]["n"] if numbered else 1):
         return None
@@ -2043,21 +2085,21 @@ def pick_round(facts: dict, which: str, start: float, end: float, watch_tasks: d
     if chosen is None:
         raise ValueError(f"it has no round {want}: its rounds are {', '.join(str(r['n']) for r in numbered) or '1 (the whole run)'}")
     later = [r["start"] for r in numbered if r["start"] > chosen["start"]]
-    upto = chosen["end"] if chosen["end"] is not None else min(later) if later else end
-    exclusive_end = False
-    if later:
-        next_start = min(later)
-        if next_start <= upto:
-            upto = next_start   # the next round owns its first minute
-            exclusive_end = True
-    begins, upto = max(chosen["start"], start), min(upto, end)
-    if upto < next_start if exclusive_end else False:
-        exclusive_end = False
+    taken = min(later) if later else None   # the next round owns its first moment
+    if chosen["end"] is not None:
+        upto, exclusive_end = span_end(chosen["written"], chosen["end"], 60, taken)
+    elif taken is not None:
+        upto, exclusive_end = taken, True
+    else:
+        upto, exclusive_end = end, end_outside
+    if end < upto or (end == upto and end_outside):   # never past the run's own end
+        upto, exclusive_end = end, end_outside
+    begins = max(chosen["start"], start)
     if upto <= begins:
         raise ValueError(f"round {want} lies outside the run's span")
 
     def launched_in(moment: float | None) -> int | None:
-        if moment is not None and moment > upto:
+        if moment is not None and (moment >= upto if exclusive_end else moment > upto):
             return None   # launched after the round's span: none of its tokens can fall in it
         started = [r["n"] for r in numbered if moment is not None and moment >= r["start"] - 15 * 60]
         return max(started) if started else numbered[0]["n"]
@@ -2068,7 +2110,7 @@ def pick_round(facts: dict, which: str, start: float, end: float, watch_tasks: d
         given = t.get("round")
         starts[t["id"]] = fact_time(t.get("launched"), anchor)
         members[t["id"]] = given if isinstance(given, int) and not isinstance(given, bool) else launched_in(starts[t["id"]])
-    earlier = re.compile(r"(.+?)-prev\d*")
+    earlier = PREVIOUS_THREAD
     for task, info in (watch_tasks or {}).items():   # a task the facts don't list: by its launch, else its thread's creation
         task = str(task)
         if isinstance(info, dict):
@@ -2179,7 +2221,10 @@ def main(argv: list[str]) -> int:
         print(f"run-costs: {run_dir / 'watch.json'} doesn't hold a JSON object", file=sys.stderr)
         return 2
     start = stamp(args.start or watch.get("started"))
-    end = stamp(args.end or watch.get("finished")) or time.time()
+    written = args.end or watch.get("finished")
+    end = stamp(written)
+    # the run's end by the one rule (span_end): a time to the minute runs through that minute; now is exact
+    end, end_outside = span_end(written, end, 60) if end is not None else (time.time(), False)
     if start is None:
         print("run-costs: no start: give --from or watch.json's started", file=sys.stderr)
         return 2
@@ -2209,12 +2254,13 @@ def main(argv: list[str]) -> int:
             return 2
         created = {tid: t["created"] for tid, t in known.items()}
         try:
-            chosen = pick_round(facts, args.round, start, end, watch.get("tasks") if isinstance(watch.get("tasks"), dict) else {}, created)
+            chosen = pick_round(facts, args.round, start, end, watch.get("tasks") if isinstance(watch.get("tasks"), dict) else {}, created,
+                                end_outside)
         except ValueError as e:
             print(f"run-costs: --round {args.round}: {facts_path}: {e}", file=sys.stderr)
             return 2
     try:
-        data = collect(run_dir, orchestrator, start, end, tasks)
+        data = collect(run_dir, orchestrator, start, end, tasks, exclusive_end=end_outside)
     except (sqlite3.Error, OSError) as e:
         print(f"run-costs: T3 Code's records at {userdata()} can't be read ({e}); this works only for a run under T3", file=sys.stderr)
         return 2
