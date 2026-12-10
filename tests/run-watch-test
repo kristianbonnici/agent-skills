@@ -46,13 +46,16 @@ cancelled = threading.Event()
 # The host's processes are not fixtures: other runs on this computer keep virtual machines and busy processes up for
 # hours, and run-watch would count them (a VM line, a hog line). Every ps run-watch reads here goes through this one
 # stand-in, base_env's and the made-up ones that add their own rows alike: the host's table kept to this test's own
-# process tree (this process, everything it starts and their process groups, as _descendant_tree reads it, taken from
-# the same snapshot as the rows, so a process that starts or ends between two reads is never half-seen), so a
-# scenario's real processes are read as they are and nothing else on the computer is. RUN_WATCH_TEST_FOREIGN names
-# rows to add as if the host had them, which it drops like the host's own (base_env adds two VMs and two CPU hogs,
-# started 2 seconds to 25 minutes before each read, to every scenario); RUN_WATCH_TEST_UNFILTERED keeps them
-# (sc_host_processes, to show the check can fail). A query that isn't the whole table (ps -o rss= -p <pid>) passes through as it is.
+# process tree (everything this process starts and their process groups, as _descendant_tree reads it, but not this
+# process itself, which only waits on them; taken from the same snapshot as the rows, so a process that starts or ends
+# between two reads is never half-seen), so a scenario's real processes are read as they are and nothing else on the
+# computer is. RUN_WATCH_TEST_FOREIGN names rows to add as if the host had them, which it drops like the host's own
+# (base_env adds two VMs and two CPU hogs, started 2 seconds to 25 minutes before each read, to every scenario);
+# RUN_WATCH_TEST_UNFILTERED keeps them (sc_host_processes, to show the check can fail). A query for one process
+# (ps -o rss= -p <pid>) passes through as it is; a whole-table call of any other shape is refused (PS_REFUSED).
 os.environ["RUN_WATCH_TEST_ROOT"] = str(os.getpid())
+PS_REFUSED = os.path.join(work, "ps-refused.txt")   # whole-table calls the stand-in couldn't filter: main() fails on any
+os.environ["RUN_WATCH_TEST_PS_REFUSED"] = PS_REFUSED
 HERMETIC_PS = os.path.join(work, "hermetic-ps")
 FOREIGN_ROWS = os.path.join(work, "foreign-rows.json")
 VZ = "/System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine"
@@ -63,7 +66,20 @@ with open(HERMETIC_PS, "w") as _f:
         "argv = sys.argv[1:]\n"
         "o = argv.index('-o') if '-o' in argv else -1\n"
         "fields = argv[o + 1] if 0 <= o < len(argv) - 1 else ''\n"
-        "if not (fields.startswith('pid=') and any(a.startswith('-ax') or a in ('-A', '-e') for a in argv)):\n"
+        "# Every call for the whole table must take the one shape filtered below (-ax.../-A/-e, then -o pid=,...): any other\n"
+        "# shape (-axo, dashless axww, -opid=, pid= not first) is refused loudly and recorded for main() to fail on, since\n"
+        "# passing it through would let the host's processes back in, and an empty answer could pass a check vacuously.\n"
+        "letters = ''.join(a[1:] for a in argv if a.startswith('-') and not a.startswith('--'))\n"
+        "if argv and not argv[0].startswith('-') and '=' not in argv[0] and not argv[0].isdigit():\n"
+        "    letters += argv[0]\n"
+        "whole = 'A' in letters or 'e' in letters or ('a' in letters and 'x' in letters)\n"
+        "shaped = fields.startswith('pid=') and any(a.startswith('-ax') or a in ('-A', '-e') for a in argv)\n"
+        "if whole and not shaped:\n"
+        "    with open(os.environ.get('RUN_WATCH_TEST_PS_REFUSED') or os.devnull, 'a') as fh:\n"
+        "        fh.write(' '.join(argv) + '\\n')\n"
+        "    sys.stderr.write('hermetic-ps: refused a whole-table call it cannot filter: ' + ' '.join(argv) + '\\n')\n"
+        "    sys.exit(2)\n"
+        "if not whole:   # one process's columns (ps -o rss= -p <pid>): nothing of the host's table to filter\n"
         "    out = subprocess.run(['/bin/ps'] + argv, capture_output=True, text=True)\n"
         "    sys.stdout.write(out.stdout)\n"
         "    sys.stderr.write(out.stderr)\n"
@@ -108,6 +124,7 @@ with open(HERMETIC_PS, "w") as _f:
         "            if n > 1 and n not in own:\n"
         "                own.add(n)\n"
         "                todo.append(n)\n"
+        "    own.discard(root)   # the runner itself only waits on its scenarios: never a process run-watch should weigh\n"
         "    rows = [r for r in rows if r[0] in own]\n"
         "for _, line in rows:\n"
         "    print(line)\n"
@@ -438,8 +455,10 @@ def sc_vm_pmset():
 def sc_host_processes():
     """The host's processes are not fixtures: a VM and CPU hogs another run keeps on the computer, started after this
     run began (FOREIGN_ROWS, which every scenario's ps carries), change no line run-watch gives, through base_env's ps
-    and through a made-up ps that adds its own rows (make_fake_ps); with the filter off the same rows are read as a VM
-    and hogs, so the check can fail. Whatever the host itself runs is dropped the same way."""
+    and through a made-up ps that rewrites rows on top of it (make_fake_ps); with the filter off the same rows are read
+    as a VM and hogs through either, so the check can fail. Whatever the host itself runs is dropped the same way, and
+    a whole-table call the stand-in can't filter is refused, never passed through. main() runs this alone, before the
+    pool: its 3-second hog window must meet no sibling scenario's busy process."""
     sub = os.path.join(work, "sc-host-processes")
     bin_dir = os.path.join(sub, "bin")
     os.makedirs(bin_dir)
@@ -457,12 +476,20 @@ def sc_host_processes():
         return run_dir
 
     env = base_env(sub)
-    leaky = run_watch(fresh("unfiltered"), dict(env, RUN_WATCH_TEST_UNFILTERED="1"))
-    for pid, word in (("4100001", "vm"), ("4100004", "vm"), ("4100003", "hog")):
-        assert any(l.startswith(f"{word} {pid} ") for l in leaky), (pid, leaky)   # read, when nothing drops them
     for name, ps in (("plain", HERMETIC_PS), ("wrapped", wrapped)):
+        leaky = run_watch(fresh(f"unfiltered-{name}"), dict(env, RUN_WATCH_PS=ps, RUN_WATCH_TEST_UNFILTERED="1"))
+        for pid, word in (("4100001", "vm"), ("4100004", "vm"), ("4100003", "hog")):
+            assert any(l.startswith(f"{word} {pid} ") for l in leaky), (name, pid, leaky)   # read, when nothing drops them
         lines = run_watch(fresh(name), dict(env, RUN_WATCH_PS=ps))
         assert lines == [], (name, lines)   # neither they nor anything else the host runs changes a line
+    refused = os.path.join(sub, "refused.txt")   # this check's own record, so main()'s stays empty
+    for argv in (["-axo", "pid=,args="], ["axww", "-o", "pid=,args="], ["-axww", "-opid=,args="], ["-A", "-o", "args=,pid="]):
+        p = run_cmd([HERMETIC_PS] + argv, env=dict(env, RUN_WATCH_TEST_PS_REFUSED=refused))
+        assert p.returncode == 2 and p.stdout == "" and "refused" in p.stderr, (argv, p.returncode, p.stdout[:200], p.stderr)
+    with open(refused) as f:
+        assert len(f.read().splitlines()) == 4
+    one = run_cmd([HERMETIC_PS, "-o", "pid=", "-p", str(os.getpid())], env=env)   # one process: passes through
+    assert one.returncode == 0 and one.stdout.strip() == str(os.getpid()), (one.returncode, one.stdout, one.stderr)
     short = dict(env, RUN_WATCH_HOG_MINUTES="0.05")   # a hog window short enough for the 5-second-old one too
     assert any(l.startswith("hog 4100002 ") for l in run_watch(fresh("short-unfiltered"), dict(short, RUN_WATCH_TEST_UNFILTERED="1")))
     assert run_watch(fresh("short"), short) == []
@@ -3219,7 +3246,6 @@ def main():
 
     scenarios = [
         sc_core_hangs,
-        sc_host_processes,
         sc_vm_lease,
         sc_next_run_a,
         sc_next_run_b,
@@ -3255,6 +3281,10 @@ def main():
             sc_vm_pmset()
             if cancelled.is_set():
                 return
+        # And the host-process check alone: its 3-second hog window must meet no sibling scenario's busy process.
+        sc_host_processes()
+        if cancelled.is_set():
+            return
         max_workers = min(len(scenarios), max(4, min(8, os.cpu_count() or 4)))
         errors = []
         pool = ThreadPoolExecutor(max_workers=max_workers)
@@ -3274,6 +3304,10 @@ def main():
             for name, exc in errors:
                 print(f"FAILED scenario {name}: {exc!r}", file=sys.stderr)
             raise errors[0][1]
+        if not cancelled.is_set() and os.path.exists(PS_REFUSED):   # a ps call the stand-in couldn't filter
+            with open(PS_REFUSED) as f:
+                raise AssertionError("run-watch made whole-table ps calls the hermetic stand-in can't filter; "
+                                     "teach it their shape: " + "; ".join(sorted(set(f.read().splitlines()))))
         if not cancelled.is_set() and not is_inner:
             sc_cancel_cleanup()
     finally:
