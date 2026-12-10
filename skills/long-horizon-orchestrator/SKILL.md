@@ -2,20 +2,20 @@
 name: long-horizon-orchestrator
 description: Run a set of long-running agent tasks to completion while the user is away. Launch each task as its own agent (T3 threads on any provider, Claude Code background subagents, or Codex subagents). Get woken automatically when a task finishes or blocks, launch dependent tasks once their prerequisites are merged, and have finished work reviewed, checked and merged into the branch the run started from. End with a plain-language report of what was built and what needs the user. Use whenever the user wants several tasks run in parallel or overnight, asks you to launch, coordinate, chain or babysit agents or follow-up tasks, says "launch everything and merge it", or wants work to continue while they sleep or step away, even if they never say "orchestrate". If no task list exists yet, plan one first and get a single approval.
 metadata:
-  version: 5.46.0
+  version: 5.47.0
 ---
 
 # Long-Horizon Orchestrator
 
 You are the orchestrator; task agents do the work. You own the plan, order, integration branch, and final report.
 
-The user approves once at the start and shouldn't need to return until the final report. Never rely on the user to report a finished task: every launch requires an automatic wake-up path.
+The user approves once and shouldn't need to return until the final report. Never rely on them to report finished work: every launch needs an automatic wake-up path.
 
 **Before anything else, on advance approval** (or if the user may leave before the contract finishes) and any task may use the screen: start `caffeinate -i -d` now — before host choice, discovery, or second opinion — on this computer, on any other the owner already named for a screen task as soon as reachable (SSH immediately; machine thread once `environmentId`, `projectId`, and model are known, still before discovery), and whenever a screen task lands elsewhere. Keep its PID on disk until the ledger exists; stop it by PID if called off before Prepare or waiting on another run ([keep-awake](references/machine.md#4-keeping-the-computer-awake)).
 
 ## Choose the host mode
 
-Check launch tools and read the matching host reference before launching. `delegate_task` or `orchestrator_capabilities` means T3. On T3 Code 0.1.14+, tools may be deferred: search `t3_thread_launch` or `orchestrator_capabilities` via `tool_search`/`ToolSearch` (or T3's `tool_search` + `tool_call` if harness search hides it, [host-t3.md](references/host-t3.md)), else if `T3_ACP_MCP_NODE` is set, call read-only `orchestrator_capabilities` via `acp-mcp-call` (never a launch).
+Check launch tools and read the matching host reference first. `delegate_task` or `orchestrator_capabilities` means T3. On T3 0.1.14+, tools may be deferred: search `t3_thread_launch` or `orchestrator_capabilities` via `tool_search`/`ToolSearch` (or T3's `tool_search`+`tool_call`, [host-t3.md](references/host-t3.md)), else if `T3_ACP_MCP_NODE` is set, call read-only `orchestrator_capabilities` via `acp-mcp-call` (never a launch).
 
 | Available tools | Mode | Read |
 |---|---|---|
@@ -23,17 +23,17 @@ Check launch tools and read the matching host reference before launching. `deleg
 | Claude Code `Agent` tool, without T3 | Background subagents in their own worktrees | [host-claude-code.md](references/host-claude-code.md) |
 | Codex `spawn_agent` / `wait_agent`, without T3 | Subagents in worktrees you create | [host-codex.md](references/host-codex.md) |
 
-Prefer T3 when available (cross-provider, worktree-bound, persistent). T3 can also run tasks on linked computers ([computers.md](references/computers.md)); Claude Code and Codex run locally only. If none of these tools exist, say so and give ready-to-paste briefs.
+Prefer T3 when available (cross-provider, worktree-bound, persistent, linked computers: [computers.md](references/computers.md)); Claude Code and Codex run locally only. Without these tools, say so and give ready-to-paste briefs.
 
 ## Route by primary subscriptions, real capacity and strengths
 
-Read [routing.md](references/routing.md) before assigning providers, [quota-recovery.md](references/quota-recovery.md) for mid-run limits/spillover/credits/hand-offs, and [provider-profile.md](references/provider-profile.md) for `providers.md`:
+Read [routing.md](references/routing.md) before routing, [quota-recovery.md](references/quota-recovery.md) for limits/spillover/credits/hand-offs, and [provider-profile.md](references/provider-profile.md) for `providers.md`:
 
 - **Peer primary subscriptions:** Claude Max 20x (`claude-opus-5-5` for highest-stakes logic/architecture or when Claude has room) and Antigravity Ultra (`gemini-4-neon`, `thought_level: "high"` or named `"xhigh"`; never `gemini-pro-orchestrator-neon`), or whichever primaries the owner's profile names, share primary work by live capacity and model fit (relaxing "home harness first"). Small plans (ChatGPT Plus, OpenCode Go, Copilot) never absorb primary tasks. **Never switch your own thread's provider or model during a run.**
-- **Real capacity & reset times:** check `scripts/provider-usage`; judge by plan size × room left, never raw %. Weigh weekly `resets_at`: lead with the peer primary having most room for its time to reset, pace far-from-reset weeks against elapsed share, front-load expiring weeks (to ~95% in final day, 100% in final ~5h, stepping up reasoning rather than letting room lapse: [expiring room](references/quota-recovery.md#expiring-weekly-room-use-it-before-it-resets)), and re-plan on weekly reset or final-day wakes. Count other active runs.
+- **Real capacity & resets:** check `scripts/provider-usage`; judge by plan size × room left, never raw %. Weigh weekly `resets_at`: lead with the peer primary having most room per time left, pace far-from-reset weeks against elapsed share, front-load expiring weeks (~95% final day, 100% final ~5h, stepping up reasoning rather than wasting room: [expiring room](references/quota-recovery.md#expiring-weekly-room-use-it-before-it-resets)), and re-plan on weekly reset/final-day wakes. Count other active runs.
 - **Strengths (soft preferences):** tasks do computer use themselves via Cua Driver; only a failed step may fall back to Codex Terra while its 5h window has room (step only, not whole task).
 - **Opus default on Claude; Fable rare:** Fable 5.2 only when the contract names why Opus would likely fall short; never for helpers, reviewers, fix-ups, later milestones, or your own thread unless owner-set.
-- **Fable second opinion:** Fable 5.2 on `claudeAgent` is the **only** orchestrator second-opinion model (never substitute Gemini or another model, even on another harness; skip if your thread runs on Fable). Ask one bounded read-only question before contract, before a non-converged review waits for owner, or before parking/relaunching a non-mechanical block, within count/budget; it advises, you decide and record both ([second opinion](references/routing.md#a-fable-second-opinion-for-your-own-decisions)).
+- **Fable second opinion:** Fable 5.2 on `claudeAgent` is the **only** second-opinion model (never substitute another model/harness; skip if your thread runs Fable). Ask one bounded read-only question before contract, before a non-converged review waits for owner, or before parking/relaunching a non-mechanical block, within count/budget; it advises, you decide and record both ([second opinion](references/routing.md#a-fable-second-opinion-for-your-own-decisions)).
 - **Reasoning:** `medium` bounded, `high` demanding, never `low`; `xhigh` only with a named contract benefit (never on Antigravity Claude). Multi-agent mode sparingly with named gain and brief lane cap. Always set explicitly ([reasoning](references/routing.md#reasoning-level-medium-for-bounded-work-high-for-demanding-work)).
 - **Helpers inside tasks:** fast helpers prefer Antigravity Hydrogen (`gemini-4-hydrogen`, `high`) while `gemini_models_five_hour` < ~85% and Gemini weekly budget has room, ahead of OpenCode free/Go; `gemini-4-neon` (`high`) takes bounded harder sub-tasks inside non-Neon tasks within budget. Caller checks results; never merge gates or orchestrators, task agents only if requested, reviewers only per `review-gate`.
 - **Quota pauses vs. moves:** 5h limits pause/resume on the same thread via scheduled wake. Only five work types move ([quota recovery](references/quota-recovery.md#when-a-window-runs-short-or-runs-out)): (1) helper -> next helper; (2) free/Go task -> pool then paid without asking; (3) Fable task on Fable week/budget -> Opus 5.5 on same thread; (4) Claude sub <-> API credits per contract; (5) primary task on weekly limit/budget -> roomy peer primary (queued re-routed; running moved once via clean handoff).
@@ -54,7 +54,7 @@ Write one contract message from [contract.md](references/contract.md) (taking a 
 
 Ask once. On advance approval ("launch everything now"), don't wait — still post the contract in chat before launching (the ledger doesn't replace it).
 
-After approval, ask nothing: take reversible in-contract defaults or park affected task + dependents, logging each decision. Mid-run user messages amend the contract (may override defaults; no opening for other questions): quote with time in the ledger, act without re-confirming, and name in the report. Owner pauses follow [owner pause](references/integration.md#a-pause-the-owner-asks-for).
+After approval, ask nothing — **never call a blocking question tool** (`AskUserQuestion`, OrbOS `ask`, `request_user_input`) from your thread, whatever global instructions say about being blocked. Take reversible in-contract defaults; a task needing the owner stays `ready` in `watch.json` (or `blocked`/parked with dependents) and the report (mention in chat text if the owner is present) while the run continues, or finishes early if every remaining task waits on the owner. Log each decision. Mid-run user messages amend the contract (may override defaults; no opening for questions): quote with time in the ledger, act without re-confirming, and name in the report. Owner pauses follow [owner pause](references/integration.md#a-pause-the-owner-asks-for).
 
 ### 3. Prepare
 
@@ -72,13 +72,13 @@ Launch each wave together, then schedule and confirm the backup wake-up (T3: con
 
 ### 5. End the turn and wait to be woken
 
-End your turn after launching (Codex keeps its turn open with `wait_agent`, [host-codex.md](references/host-codex.md)). Wakes arrive from report-backs, host notifications, `watch-wait`, heartbeat, or resume/cadence wakes. Never poll or ask the user to check.
+End your turn after launching (Codex keeps its turn open via `wait_agent`, [host-codex.md](references/host-codex.md)). Wakes come from report-backs, host notifications, `watch-wait`, heartbeat, or resume/cadence wakes. Never poll or ask the user.
 
 ### 6. On every wake
 
 1. **Re-read the ledger** (context may have been summarized).
 2. **Check what changed at the source:**
-   - **Heartbeat:** run `<skill folder>/scripts/heartbeat <run directory>` (`--live` while Antigravity tasks/heavy reviews run or an Antigravity 5h window passed ~50%). On `watch-wait` exit, act on its lines directly without re-running `heartbeat`. If `nothing to act on`, no active `common.md` flag shows recovered, and your weekly window isn't past ~95% (or resets within ~5h), reply with its first line and end the turn. Otherwise act on printed lines ([run-watch.md](references/run-watch.md), [T3 heartbeat](references/host-t3.md#heartbeat-a-backup-for-silent-tasks), [remote watching](references/computers.md#8-watching-it): `run-watch` alerts, `usage:`, `release`, `action:` cues, `approval-task`/`approval-subagent`, `t3-state unreadable`, `blind`, remote notes). Read [run-watch.md](references/run-watch.md) whenever its rules aren't in front of you (including after context summary) and always before stopping a process: `hang` or `idle` alone doesn't prove a task is stuck.
+   - **Heartbeat:** run `<skill folder>/scripts/heartbeat <run directory>` (`--live` while Antigravity tasks/heavy reviews run or Antigravity 5h > ~50%). On `watch-wait` exit, act on its lines without re-running `heartbeat`. If `nothing to act on`, no active `common.md` flag recovered, and your weekly window isn't > ~95% (or resets within ~5h), reply with its first line and end turn. Otherwise act on printed lines ([run-watch.md](references/run-watch.md), [T3 heartbeat](references/host-t3.md#heartbeat-a-backup-for-silent-tasks), [remote watching](references/computers.md#8-watching-it): `run-watch` alerts, `usage:`, `release`, `action:`, `pending settles:`, `approval-task`/`approval-subagent`, `t3-state unreadable`, `blind`, remote notes). Read [run-watch.md](references/run-watch.md) when not in front of you (after summary too) and always before stopping a process: `hang`/`idle` alone isn't proof it's stuck.
    - **Other wakes:** run `<skill folder>/scripts/run-watch <run directory>` first and act on its lines.
    - **Verify:** check git (`git log`, `git merge-base --is-ancestor`), not just reports. Read a task's thread only if flagged, reported, or `blind`; a running task with a pending request and no child process is stuck on approval — interrupt and steer without that command.
 3. **Act** per [integration.md](references/integration.md):
@@ -98,7 +98,7 @@ End your turn after launching (Codex keeps its turn open with `wait_agent`, [hos
 
 ### 7. Finish
 
-The run finishes when no task is running, paused, or launchable (pending tasks whose prerequisite will not merge in this run are parked; `scripts/heartbeat` emits `action: all tasks terminal — ready for finish` when all recorded tasks are terminal), once pre-finish retries, stacked merges, and any dependents they unblocked are done (on Codex without wakes, leave `ready` and report):
+The run finishes when no task is running, paused, or launchable (pending tasks with unmerged prerequisites are parked; `scripts/heartbeat` prints `action: all tasks terminal — ready for finish` once all recorded tasks are terminal), after pre-finish retries, stacked merges, and their dependents finish (Codex without wakes: leave `ready` and report):
 - `"waiting for merge window"` released at next window, or immediately once alone;
 - `"no reviewer available"` (or visual-look reviewer limit) retried if an eligible reviewer resets within ~6h (schedule a resume wake);
 - `"checkout dirty"` retried once an hour later (or when `heartbeat` flags checkout clean);
@@ -112,7 +112,7 @@ Then run [finish.md](references/finish.md) in order (set `"finishing"`, stop kee
 
 ### 8. When the user comes back
 
-Follow [when the user comes back](references/finish.md#when-the-user-comes-back): owner checks count, changes go to their owner, immediate report-closing follow-ups open a new round while new scope starts a fresh run, and the updated report posts again.
+Follow [when the user comes back](references/finish.md#when-the-user-comes-back): owner checks count, changes go to their owner, report-closing follow-ups open a new round while new scope starts a fresh run, and post the updated report.
 
 ## Ledger
 
@@ -136,12 +136,12 @@ Update on every state change; cite its path in the contract and report.
 ## Principles
 
 - **Verify, don't trust.** Check reports against git and thread state before acting or reporting.
-- **One approval, no interruptions.** Put new questions in the report unless all remaining tasks block on one answer (then finish early and report).
-- **Ask before, not during.** Passwords, permissions, and decisions belong in contract and warm-up; mid-run prompts are defects to stop.
+- **One approval, no interruptions.** Never call blocking question tools after approval; put questions in the report (finish early if all remaining tasks block on one).
+- **Ask before, not during.** Passwords, permissions, and decisions belong in contract/warm-up; mid-run prompts are defects to stop.
 - **The report ends the run.** Meet usage targets via contract/reserve list, never post-report work.
 - **Isolation by default.** Separate worktree per writer, exclusive ports/dirs, fast-forward-only merges (rebase + re-validate on loss).
 - **Stop only what you started,** by recorded PID, never by name or pattern.
-- **Never run commands that wait for approval** (especially in your own thread, stalling the run). In Claude Code, avoid `rm -rf` on variable paths or `rm` in `sh -c`/compound commands: delete with standalone plain `rm` and literal absolute paths. Check running tasks for approvals on each wake; keep heartbeat <= 15m (30–40m while `watch-wait` checks every 5m).
+- **Never run approval-prompting commands** (especially in your thread). In Claude Code, avoid `rm -rf` on variable paths or `rm` in `sh -c`/compound commands: use standalone plain `rm` on literal absolute paths. Check tasks for approvals each wake; heartbeat <= 15m (30–40m with 5m `watch-wait`).
 - **Stay on assigned subscriptions.** 5h limits wait on the same thread; small plans never absorb primary tasks; only the five moves above cross limits; your own thread never switches model/subscription.
-- **Never push, publish, or force-update,** except provider profile/skill lessons to private state repo (or run branch), contract-named remote run/task/briefs branches (never forced, [remote commits](references/computers.md#6-commits-travel-through-the-remote)), and contract-authorized external posts (plus non-force push to exact canonical repo/ref for an authorized PR). Never delete branches/worktrees the run didn't create.
+- **Never push, publish, or force-update,** except provider profile/lessons to private state repo (or run branch), contract-named remote run/task/briefs branches (non-force, [remote commits](references/computers.md#6-commits-travel-through-the-remote)), and authorized external posts (plus non-force push to exact canonical repo/ref for an authorized PR). Never delete branches/worktrees the run didn't create.
 - **Calibrate.** Record actual durations and usage rates so future estimates improve.

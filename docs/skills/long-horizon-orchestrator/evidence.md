@@ -176,6 +176,20 @@ private records.
   reviewer after 3 of its 15 minutes. → *second opinions, longer helper work and Neon run async; a wait only
   for a step of seconds; a helper's time judged from its thread's `createdAt`; Neon bounded by its count of
   calls, one at a time.*
+- **Whole-diff fix-up looks failed to converge** (2026-12): sending every incremental fix-up to a fresh whole-branch
+  diff look repeatedly surfaced unrelated findings across large branches, so 0 of 7 fix-ups converged in a recent
+  run. → *scope incremental fix-up looks to the fix-up's own diff plus the open findings it closes (reserving
+  whole-branch fresh looks for splits and pre-recorded `approach changed` replacement architectures), with one extra
+  scoped re-review round for 1–2 surgical residual blockers inside the two-fix-up hard cap.*
+- **Blocking question tools after approval** (2026-12): global instructions about calling a question tool when
+  blocked could stall an unattended orchestrator thread mid-run. → *explicitly ban calling blocking question tools
+  (`AskUserQuestion`, OrbOS `ask`, `request_user_input`) from the orchestrator thread after approval; tasks needing
+  the owner stay `ready` in `watch.json` and the report while the run continues or finishes early.*
+- **Unsettled superseded and no-merge threads** (2026-12): superseded threads after fix-ups or relaunches, finished
+  no-merge tasks (studies, probes), and threads whose settle was refused while still running stayed open until the
+  finish sweep. → *settle superseded threads on the launching wake and finished no-merge tasks on the verifying wake
+  once idle; record `settle pending <threadId>` on refusal so `scripts/heartbeat` mechanically surfaces unresolved
+  entries as `pending settles:` until cleared.*
 
 ### The owner's decisions
 

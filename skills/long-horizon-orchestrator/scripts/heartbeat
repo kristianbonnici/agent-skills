@@ -81,7 +81,11 @@ lines wake the run when a "checkout dirty" ready task's integration checkout is 
 on pending prerequisite" ready task has no active or queued tasks left (and none of its recorded "needs"
 prerequisites is still retryable), when all recorded tasks are terminal
 ("action: all tasks terminal — ready for finish"), or when keep-awake or usage-sampler is unexpectedly DOWN
-while tasks are still running (if not already flagged by run-watch).
+while tasks are still running (if not already flagged by run-watch). While active (not "finishing" or
+"finished"), it also scans the run's ledger (<run directory>.md, even with --no-ledger) for unresolved
+"settle pending <thread>" directives not cleared by a later "settled <thread>" / "settle done <thread>" /
+"settle cleared <thread>" directive (ignoring fenced code blocks and heartbeat/watch-wait log lines),
+surfacing them in the summary and as an actionable "pending settles: ..." line until cleared.
 
 It adds "- HH:MM heartbeat: <the summary>" to the ledger (<run directory>.md) unless --no-ledger, at the
 end of its last events section (a heading whose title has the word "events": "## Events", "### Round 2
@@ -1322,15 +1326,29 @@ def parse_iso(s):
 # whatever section the ledger happens to end with (an "Open decisions" list the report gathers).
 LEDGER_HEADING = re.compile(r"^(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$")
 FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")   # CommonMark's fenced code: opened and closed by one kind
+HB_LEDGER_LINE = re.compile(r"^[ \t]*[-*][ \t]+\d\d:\d\d[ \t]+(?:heartbeat|watch-wait):")
+SETTLE_DIRECTIVE = re.compile(
+    r"\b(settle[ \t]+pending|settle[ \t]+(?:done|cleared)|settled)\b"
+    r"[*_`\"']*(?:[ \t]+|[ \t]*:[ \t]*)(?:thread[ \t]+)?[`\"'*_]*"
+    r"([A-Za-z0-9][A-Za-z0-9:._-]*)",
+    re.IGNORECASE,
+)
+SETTLE_MORE_CLEAR = re.compile(
+    r"[`\"'*_]*(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)"
+    r"(?:thread[ \t]+)?[`\"'*_]*"
+    r"(?!settle[ \t]+(?:pending|done|cleared)\b|settled\b)"
+    r"([A-Za-z0-9][A-Za-z0-9:._-]*)",
+    re.IGNORECASE,
+)
+SETTLE_NEGATED = re.compile(
+    r"(?:\b(?:not|never|no|zero)[*_`\"']*[ \t]+|\b(?:non|un)[*_`\"']*-)[*_`\"']*$",
+    re.IGNORECASE,
+)
 
 
-def ledger_place(lines: list) -> tuple:
-    """(index, heading): where a line goes among the ledger's lines (each with its newline), and the heading
-    to make there first, or None. The end of the last events section (a heading of level 2 or more whose title
-    has the word "events", up to the next heading of its level or higher), after its last line that isn't
-    blank; with none, a new "## Events" before "## Decisions log", else before "## Open decisions" (at that heading's
-    level), else at the end."""
-    heads, fence = [], None   # the open fence: its character and length
+def _iter_nonfenced_lines(lines: list):
+    """Yield (index, line) outside CommonMark fenced code blocks."""
+    fence = None   # the open fence: its character and length
     for i, l in enumerate(lines):
         f = FENCE.match(l.rstrip("\r\n"))
         if fence is None and f and not (f.group(1)[0] == "`" and "`" in f.group(2)):
@@ -1340,6 +1358,61 @@ def ledger_place(lines: list) -> tuple:
             if f and f.group(1)[0] == fence[0] and len(f.group(1)) >= fence[1] and not f.group(2).strip():
                 fence = None
             continue
+        yield i, l
+
+
+def pending_settles_from_ledger(ledger: str) -> list:
+    """Return unresolved thread IDs from `settle pending <id>` directives in the ledger (L-BWFV),
+    in first-recorded order, excluding IDs cleared by a later `settled <id>` / `settle done <id>` /
+    `settle cleared <id>` directive. Ignores fenced code blocks and heartbeat/watch-wait log lines.
+    Fails open (returns []) when the ledger is missing or unreadable."""
+    if not ledger or not os.path.isfile(ledger):
+        return []
+    try:
+        with open(ledger, encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return []
+    pending = {}
+    for _, raw in _iter_nonfenced_lines(lines):
+        line = raw.rstrip("\r\n")
+        if HB_LEDGER_LINE.match(line):
+            continue
+        pos = 0
+        while True:
+            m = SETTLE_DIRECTIVE.search(line, pos)
+            if not m:
+                break
+            pos = m.end()
+            if SETTLE_NEGATED.search(line[:m.start()]):
+                continue
+            verb = " ".join(m.group(1).casefold().split())
+            tid = m.group(2).rstrip(".,;:")
+            if not tid:
+                continue
+            if verb == "settle pending":
+                pending[tid] = True
+            else:
+                pending.pop(tid, None)
+                while True:
+                    mm = SETTLE_MORE_CLEAR.match(line, pos)
+                    if not mm:
+                        break
+                    pos = mm.end()
+                    extra = mm.group(1).rstrip(".,;:")
+                    if extra:
+                        pending.pop(extra, None)
+    return list(pending)
+
+
+def ledger_place(lines: list) -> tuple:
+    """(index, heading): where a line goes among the ledger's lines (each with its newline), and the heading
+    to make there first, or None. The end of the last events section (a heading of level 2 or more whose title
+    has the word "events", up to the next heading of its level or higher), after its last line that isn't
+    blank; with none, a new "## Events" before "## Decisions log", else before "## Open decisions" (at that heading's
+    level), else at the end."""
+    heads = []
+    for i, l in _iter_nonfenced_lines(lines):
         m = LEDGER_HEADING.match(l.rstrip("\r\n"))
         if m:
             heads.append((i, len(m.group(1)), m.group(2).casefold()))
@@ -1725,11 +1798,16 @@ def main(argv):
                 if not is_up:
                     down_helpers.append((label, pid))
 
+        ledger = run_dir.rstrip("/") + ".md"
+        pending_settles = ([] if (watch.get("finishing") or watch.get("finished"))
+                           else pending_settles_from_ledger(ledger))
         ready_summary, action_cues = wake_cues(watch, tasks, running, dirty, down_helpers, flagged, run_dir)
         now = time.strftime("%H:%M")
         bits = [f"running {', '.join(running) or 'none'}"]
         if ready_summary:
             bits.append(ready_summary)
+        if pending_settles:
+            bits.append("pending settles: " + ", ".join(pending_settles))
         if events:
             bits.append("; ".join(f"{word} {' '.join(who)}" for word, who in sorted(events.items())))
         if head:
@@ -1808,8 +1886,10 @@ def main(argv):
         bits.append(usage_line)
         summary = ". ".join(bits) + "."
         release = [l for l in (release_line(watch),) if l]
-        flagged += pending + limits + release + action_cues
-        watch_lines += pending + limits + release + action_cues
+        settle_lines = ([f"pending settles: {', '.join(pending_settles)} — retry settle once idle and record settled <thread> in the ledger"]
+                        if pending_settles else [])
+        flagged += pending + limits + release + action_cues + settle_lines
+        watch_lines += pending + limits + release + action_cues + settle_lines
         if dialogs and not any(l.startswith("dialog") for l in flagged):
             flagged.append(f"dialog: {dialogs} password dialog(s) on the screen")
             watch_lines.append(flagged[-1])
@@ -1881,7 +1961,6 @@ def main(argv):
                 except (OSError, subprocess.TimeoutExpired):
                     pass
         if "--no-ledger" not in flags:
-            ledger = run_dir.rstrip("/") + ".md"
             if os.path.isfile(ledger):
                 try:
                     note = f" Flags: {len(flagged)}." if flagged else ""
