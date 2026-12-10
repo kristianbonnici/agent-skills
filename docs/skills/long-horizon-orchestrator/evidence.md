@@ -176,11 +176,12 @@ private records.
   reviewer after 3 of its 15 minutes. → *second opinions, longer helper work and Neon run async; a wait only
   for a step of seconds; a helper's time judged from its thread's `createdAt`; Neon bounded by its count of
   calls, one at a time.*
-- **Whole-diff fix-up looks failed to converge** (2026-12): sending every incremental fix-up to a fresh whole-branch
-  diff look repeatedly surfaced unrelated findings across large branches, so 0 of 7 fix-ups converged in a recent
-  run. → *scope incremental fix-up looks to the fix-up's own diff plus the open findings it closes (reserving
-  whole-branch fresh looks for splits and pre-recorded `approach changed` replacement architectures), with one extra
-  scoped re-review round for 1–2 surgical residual blockers inside the two-fix-up hard cap.*
+- **Whole-diff fix-up looks failed to converge** (2026-12): sending every incremental fix-up to a fresh whole-diff
+  look repeatedly surfaced unrelated findings across large branches, so 0 of 7 fix-ups converged in a recent
+  run. → *scope incremental fix-up looks to everything since the last reviewed head plus all open findings
+  (reserving whole-diff fresh looks strictly for when the fix-up itself splits or implements a pre-recorded
+  `approach changed` replacement architecture), with one extra scoped re-review round for 1–2 surgical residual
+  blockers inside the two-fix-up hard cap.*
 - **Blocking question tools after approval** (2026-12): global instructions about calling a question tool when
   blocked could stall an unattended orchestrator thread mid-run. → *explicitly ban calling blocking question tools
   (`AskUserQuestion`, OrbOS `ask`, `request_user_input`) from the orchestrator thread after approval; tasks needing

@@ -82,10 +82,12 @@ on pending prerequisite" ready task has no active or queued tasks left (and none
 prerequisites is still retryable), when all recorded tasks are terminal
 ("action: all tasks terminal — ready for finish"), or when keep-awake or usage-sampler is unexpectedly DOWN
 while tasks are still running (if not already flagged by run-watch). While active (not "finishing" or
-"finished"), it also scans the run's ledger (<run directory>.md, even with --no-ledger) for unresolved
-"settle pending <thread>" directives not cleared by a later "settled <thread>" / "settle done <thread>" /
-"settle cleared <thread>" directive (ignoring fenced code blocks and heartbeat/watch-wait log lines),
-surfacing them in the summary and as an actionable "pending settles: ..." line until cleared.
+"finished"), it also scans standalone complete settle records inside the run ledger's Events sections
+(<run directory>.md, even with --no-ledger; or the whole file if no level-2+ headings exist) for unresolved
+"settle pending <thread>[, ...]" records not cleared by a later "settled <thread>[, ...]" / "settle done" /
+"settle cleared" record (ignoring fenced code blocks, non-Events sections, prose sentences, and
+heartbeat/watch-wait log lines), surfacing them in the summary and as an actionable "pending settles: ..."
+line until cleared.
 
 It adds "- HH:MM heartbeat: <the summary>" to the ledger (<run directory>.md) unless --no-ledger, at the
 end of its last events section (a heading whose title has the word "events": "## Events", "### Round 2
@@ -1327,23 +1329,21 @@ def parse_iso(s):
 LEDGER_HEADING = re.compile(r"^(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$")
 FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")   # CommonMark's fenced code: opened and closed by one kind
 HB_LEDGER_LINE = re.compile(r"^[ \t]*[-*][ \t]+\d\d:\d\d[ \t]+(?:heartbeat|watch-wait):")
-SETTLE_DIRECTIVE = re.compile(
-    r"\b(settle[ \t]+pending|settle[ \t]+(?:done|cleared)|settled)\b"
-    r"[*_`\"']*(?:[ \t]+|[ \t]*:[ \t]*)(?:thread[ \t]+)?[`\"'*_]*"
-    r"([A-Za-z0-9][A-Za-z0-9:._-]*)",
-    re.IGNORECASE,
+SETTLE_RECORD = re.compile(
+    r"^[ \t]*(?:[-*][ \t]+)?"
+    r"(?:(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:?\d{2}|Z)?[ \t]+)?"
+    r"(?:(?:[A-Z][A-Za-z0-9_.-]{0,23}|[A-Za-z0-9][A-Za-z0-9_.-]{0,23}\d[A-Za-z0-9_.-]*):[ \t]+)?"
+    r"(\*\*|__|`|)?"
+    r"((?i:settle[ \t]+pending|settle[ \t]+(?:done|cleared)|settled))"
+    r"(\*\*|__|`|)?"
+    r"[ \t]*:?[ \t]+(.+?)[ \t]*$",
 )
-SETTLE_MORE_CLEAR = re.compile(
-    r"[`\"'*_]*(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)"
-    r"(?:thread[ \t]+)?[`\"'*_]*"
-    r"(?!settle[ \t]+(?:pending|done|cleared)\b|settled\b)"
-    r"([A-Za-z0-9][A-Za-z0-9:._-]*)",
-    re.IGNORECASE,
-)
-SETTLE_NEGATED = re.compile(
-    r"(?:\b(?:not|never|no|zero)[*_`\"']*[ \t]+|\b(?:non|un)[*_`\"']*-)[*_`\"']*$",
-    re.IGNORECASE,
-)
+# A real thread ID carries at least one non-letter ID character (:, -, _, ., or digit),
+# rejecting plain English words such as "in", "for", "the", or "threads".
+THREAD_ID_TOKEN = re.compile(r"^[A-Za-z0-9](?=[A-Za-z0-9:._-]*[:._0-9-])[A-Za-z0-9:._-]*$")
+ID_ITEM = re.compile(r"(?:thread[ \t]+)?([`\"']?)([A-Za-z0-9][A-Za-z0-9:._-]*)([`\"']?)", re.IGNORECASE)
+ID_SEP = re.compile(r"(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)", re.IGNORECASE)
+RECORD_TAIL = re.compile(r"^(?:[.,]?[ \t]*|[ \t]*(?:\([^)]*\)[ \t]*\.?|(?:—|–|--|;).*|-[ \t]+.*))$")
 
 
 def _iter_nonfenced_lines(lines: list):
@@ -1361,11 +1361,59 @@ def _iter_nonfenced_lines(lines: list):
         yield i, l
 
 
+def _iter_event_lines(lines: list):
+    """Yield non-fenced lines inside level-2+ Events sections (matching ledger_place's Events rule),
+    or all non-fenced lines if the ledger has no level-2+ headings."""
+    nonfenced = list(_iter_nonfenced_lines(lines))
+    heads = []
+    for i, l in nonfenced:
+        m = LEDGER_HEADING.match(l.rstrip("\r\n"))
+        if m:
+            heads.append((i, len(m.group(1)), m.group(2).casefold()))
+    if not any(lv >= 2 for _, lv, _ in heads):
+        for _, l in nonfenced:
+            yield l
+        return
+    spans = []
+    for i, level, title in heads:
+        if level >= 2 and re.search(r"\bevents\b", title):
+            end = next((j for j, lv, _ in heads if j > i and lv <= level), len(lines))
+            spans.append((i + 1, end))
+    if not spans:
+        return
+    for i, l in nonfenced:
+        if any(start <= i < end for start, end in spans):
+            yield l
+
+
+def _parse_thread_id_list(rest: str) -> list:
+    """Parse a complete ID list from a settle record payload, or [] if the line is prose."""
+    ids = []
+    pos = 0
+    while True:
+        m = ID_ITEM.match(rest, pos)
+        if not m:
+            return []
+        q_open, raw, q_close = m.group(1), m.group(2), m.group(3)
+        if q_open != q_close:
+            return []
+        tid = raw if q_open else raw.rstrip(".,;:")
+        if not tid or not THREAD_ID_TOKEN.match(tid):
+            return []
+        ids.append(tid)
+        pos = m.end()
+        sep = ID_SEP.match(rest, pos)
+        if sep:
+            pos = sep.end()
+            continue
+        return ids if RECORD_TAIL.match(rest[pos:]) else []
+
+
 def pending_settles_from_ledger(ledger: str) -> list:
-    """Return unresolved thread IDs from `settle pending <id>` directives in the ledger (L-BWFV),
-    in first-recorded order, excluding IDs cleared by a later `settled <id>` / `settle done <id>` /
-    `settle cleared <id>` directive. Ignores fenced code blocks and heartbeat/watch-wait log lines.
-    Fails open (returns []) when the ledger is missing or unreadable."""
+    """Return unresolved thread IDs from complete `settle pending <id>[, ...]` records in the ledger's
+    Events sections (L-BWFV), in first-recorded order, excluding IDs cleared by a later complete
+    `settled` / `settle done` / `settle cleared` record. Ignores fenced code blocks, non-Events sections,
+    prose sentences, and heartbeat/watch-wait log lines. Fails open (returns []) when missing/unreadable."""
     if not ledger or not os.path.isfile(ledger):
         return []
     try:
@@ -1374,34 +1422,30 @@ def pending_settles_from_ledger(ledger: str) -> list:
     except OSError:
         return []
     pending = {}
-    for _, raw in _iter_nonfenced_lines(lines):
+    for raw in _iter_event_lines(lines):
         line = raw.rstrip("\r\n")
         if HB_LEDGER_LINE.match(line):
             continue
-        pos = 0
-        while True:
-            m = SETTLE_DIRECTIVE.search(line, pos)
-            if not m:
-                break
-            pos = m.end()
-            if SETTLE_NEGATED.search(line[:m.start()]):
+        m = SETTLE_RECORD.match(line)
+        if not m:
+            continue
+        open_m, verb_raw, close_m, rest = m.group(1) or "", m.group(2), m.group(3) or "", m.group(4)
+        if open_m and not close_m:
+            if not rest.endswith(open_m):
                 continue
-            verb = " ".join(m.group(1).casefold().split())
-            tid = m.group(2).rstrip(".,;:")
-            if not tid:
-                continue
-            if verb == "settle pending":
+            rest = rest[:-len(open_m)].rstrip()
+        elif open_m != close_m:
+            continue
+        ids = _parse_thread_id_list(rest)
+        if not ids:
+            continue
+        verb = " ".join(verb_raw.casefold().split())
+        if verb == "settle pending":
+            for tid in ids:
                 pending[tid] = True
-            else:
+        else:
+            for tid in ids:
                 pending.pop(tid, None)
-                while True:
-                    mm = SETTLE_MORE_CLEAR.match(line, pos)
-                    if not mm:
-                        break
-                    pos = mm.end()
-                    extra = mm.group(1).rstrip(".,;:")
-                    if extra:
-                        pending.pop(extra, None)
     return list(pending)
 
 
@@ -1886,7 +1930,7 @@ def main(argv):
         bits.append(usage_line)
         summary = ". ".join(bits) + "."
         release = [l for l in (release_line(watch),) if l]
-        settle_lines = ([f"pending settles: {', '.join(pending_settles)} — retry settle once idle and record settled <thread> in the ledger"]
+        settle_lines = ([f"pending settles: {', '.join(pending_settles)} — verify run ownership, retry settle once idle, and record settled <thread> in Events"]
                         if pending_settles else [])
         flagged += pending + limits + release + action_cues + settle_lines
         watch_lines += pending + limits + release + action_cues + settle_lines

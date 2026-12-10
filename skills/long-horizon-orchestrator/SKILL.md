@@ -15,7 +15,7 @@ The user approves once and shouldn't need to return until the final report. Neve
 
 ## Choose the host mode
 
-Check launch tools and read the matching host reference first. `delegate_task` or `orchestrator_capabilities` means T3. On T3 0.1.14+, tools may be deferred: search `t3_thread_launch` or `orchestrator_capabilities` via `tool_search`/`ToolSearch` (or T3's `tool_search`+`tool_call`, [host-t3.md](references/host-t3.md)), else if `T3_ACP_MCP_NODE` is set, call read-only `orchestrator_capabilities` via `acp-mcp-call` (never a launch).
+Check launch tools and read the matching host reference first. `delegate_task` or `orchestrator_capabilities` means T3. On T3 0.1.14+, tools may be deferred: search `t3_thread_launch` or `orchestrator_capabilities` via `tool_search`/`ToolSearch` (or T3's `tool_search`+`tool_call` if harness search hides it, [host-t3.md](references/host-t3.md)), else if `T3_ACP_MCP_NODE` is set, call read-only `orchestrator_capabilities` via `acp-mcp-call` (never a launch).
 
 | Available tools | Mode | Read |
 |---|---|---|
@@ -54,11 +54,11 @@ Write one contract message from [contract.md](references/contract.md) (taking a 
 
 Ask once. On advance approval ("launch everything now"), don't wait — still post the contract in chat before launching (the ledger doesn't replace it).
 
-After approval, ask nothing — **never call a blocking question tool** (`AskUserQuestion`, OrbOS `ask`, `request_user_input`) from your thread, whatever global instructions say about being blocked. Take reversible in-contract defaults; a task needing the owner stays `ready` in `watch.json` (or `blocked`/parked with dependents) and the report (mention in chat text if the owner is present) while the run continues, or finishes early if every remaining task waits on the owner. Log each decision. Mid-run user messages amend the contract (may override defaults; no opening for questions): quote with time in the ledger, act without re-confirming, and name in the report. Owner pauses follow [owner pause](references/integration.md#a-pause-the-owner-asks-for).
+After approval, ask nothing — **never call a blocking question tool** (`AskUserQuestion`, OrbOS `ask`, `request_user_input`) from your thread, whatever global rules say about being blocked. Take reversible in-contract defaults; a task needing the owner stays `ready` in `watch.json` (or `blocked`/parked with dependents) and the report (mention in chat if the owner is present) while the run continues, or finishes early if every remaining task waits on the owner. Log each decision. Mid-run user messages amend the contract (may override defaults; no opening for questions): quote with time in the ledger, act without re-confirming, and name in the report. Owner pauses follow [owner pause](references/integration.md#a-pause-the-owner-asks-for).
 
 ### 3. Prepare
 
-Follow [prepare.md](references/prepare.md) in order: verify checkout, create ledger/run dir, record identity/skill versions, allocate ports/dirs, snapshot owner state/leases, start/adopt keep-awake and sampler, write `watch.json`, run warm-up (10m wake first), write `briefs/common.md`, set up linked computers, and check session unlocked before real-screen launches.
+[prepare.md](references/prepare.md) in order: verify checkout, create ledger/run dir, record identity/skill versions, allocate ports/dirs, snapshot owner state/leases, start/adopt keep-awake and sampler, write `watch.json`, run warm-up (10m wake first), write `briefs/common.md`, set up linked computers, and check session unlocked before real-screen launches.
 
 ### 4. Launch the ready tasks
 
@@ -78,7 +78,7 @@ End your turn after launching (Codex keeps its turn open via `wait_agent`, [host
 
 1. **Re-read the ledger** (context may have been summarized).
 2. **Check what changed at the source:**
-   - **Heartbeat:** run `<skill folder>/scripts/heartbeat <run directory>` (`--live` while Antigravity tasks/heavy reviews run or Antigravity 5h > ~50%). On `watch-wait` exit, act on its lines without re-running `heartbeat`. If `nothing to act on`, no active `common.md` flag recovered, and your weekly window isn't > ~95% (or resets within ~5h), reply with its first line and end turn. Otherwise act on printed lines ([run-watch.md](references/run-watch.md), [T3 heartbeat](references/host-t3.md#heartbeat-a-backup-for-silent-tasks), [remote watching](references/computers.md#8-watching-it): `run-watch` alerts, `usage:`, `release`, `action:`, `pending settles:`, `approval-task`/`approval-subagent`, `t3-state unreadable`, `blind`, remote notes). Read [run-watch.md](references/run-watch.md) when not in front of you (after summary too) and always before stopping a process: `hang`/`idle` alone isn't proof it's stuck.
+   - **Heartbeat:** run `<skill folder>/scripts/heartbeat <run directory>` (`--live` while Antigravity tasks/heavy reviews run or Antigravity 5h > ~50%). On `watch-wait` exit, act on its lines without re-running `heartbeat`. If `nothing to act on`, no active `common.md` flag recovered, and your weekly window isn't > ~95% (or resets within ~5h), reply with its first line and end turn. Otherwise act on printed lines ([run-watch.md](references/run-watch.md), [T3 heartbeat](references/host-t3.md#heartbeat-a-backup-for-silent-tasks), [remote watching](references/computers.md#8-watching-it): `run-watch` alerts, `usage:`, `release`, `action:`, `pending settles:`, `approval-task`/`approval-subagent`, `t3-state unreadable`, `blind`, remote notes). Read `run-watch.md` when not in front of you (after summary too) and always before stopping a process: `hang`/`idle` alone isn't proof it's stuck.
    - **Other wakes:** run `<skill folder>/scripts/run-watch <run directory>` first and act on its lines.
    - **Verify:** check git (`git log`, `git merge-base --is-ancestor`), not just reports. Read a task's thread only if flagged, reported, or `blind`; a running task with a pending request and no child process is stuck on approval — interrupt and steer without that command.
 3. **Act** per [integration.md](references/integration.md):
@@ -98,7 +98,7 @@ End your turn after launching (Codex keeps its turn open via `wait_agent`, [host
 
 ### 7. Finish
 
-The run finishes when no task is running, paused, or launchable (pending tasks with unmerged prerequisites are parked; `scripts/heartbeat` prints `action: all tasks terminal — ready for finish` once all recorded tasks are terminal), after pre-finish retries, stacked merges, and their dependents finish (Codex without wakes: leave `ready` and report):
+The run finishes when no task is running, paused, or launchable (pending tasks whose prerequisite will not merge in this run are parked; `scripts/heartbeat` prints `action: all tasks terminal — ready for finish` once all recorded tasks are terminal), after pre-finish retries, stacked merges, and their dependents finish (Codex without wakes: leave `ready` and report):
 - `"waiting for merge window"` released at next window, or immediately once alone;
 - `"no reviewer available"` (or visual-look reviewer limit) retried if an eligible reviewer resets within ~6h (schedule a resume wake);
 - `"checkout dirty"` retried once an hour later (or when `heartbeat` flags checkout clean);
@@ -112,7 +112,7 @@ Then run [finish.md](references/finish.md) in order (set `"finishing"`, stop kee
 
 ### 8. When the user comes back
 
-Follow [when the user comes back](references/finish.md#when-the-user-comes-back): owner checks count, changes go to their owner, report-closing follow-ups open a new round while new scope starts a fresh run, and post the updated report.
+Follow [when the user comes back](references/finish.md#when-the-user-comes-back): owner checks count, changes go to their owner, immediate report-closing follow-ups open a new round while new scope starts a fresh run, and post the updated report.
 
 ## Ledger
 
@@ -131,7 +131,7 @@ Line after title: `Status: running`, `Status: paused until <time>`, or `Status: 
 - **Incidents:** what cost time/work/interruption or needed an out-of-skill workaround, its cost, and the rule involved/missing.
 - **External posts** *(when authorized)*: stable IDs (`post-1`, …); check ledger before posting (skip `posted`, reconcile `pending` read-only without reposting on ambiguity/failure), log `pending` before publishing, and record canonical URL (`posted`) once posted.
 
-Update on every state change; cite its path in the contract and report.
+Update on each state change; cite its path in contract and report.
 
 ## Principles
 
@@ -143,5 +143,5 @@ Update on every state change; cite its path in the contract and report.
 - **Stop only what you started,** by recorded PID, never by name or pattern.
 - **Never run approval-prompting commands** (especially in your thread). In Claude Code, avoid `rm -rf` on variable paths or `rm` in `sh -c`/compound commands: use standalone plain `rm` on literal absolute paths. Check tasks for approvals each wake; heartbeat <= 15m (30–40m with 5m `watch-wait`).
 - **Stay on assigned subscriptions.** 5h limits wait on the same thread; small plans never absorb primary tasks; only the five moves above cross limits; your own thread never switches model/subscription.
-- **Never push, publish, or force-update,** except provider profile/lessons to private state repo (or run branch), contract-named remote run/task/briefs branches (non-force, [remote commits](references/computers.md#6-commits-travel-through-the-remote)), and authorized external posts (plus non-force push to exact canonical repo/ref for an authorized PR). Never delete branches/worktrees the run didn't create.
+- **Never push, publish, or force-update,** except provider profile/lessons to private state repo (or run branch), contract-named remote run/task/briefs branches (non-force, [remote commits](references/computers.md#6-commits-travel-through-the-remote)), and contract-authorized external posts (plus non-force push to exact canonical repo/ref for an authorized PR). Never delete branches/worktrees the run didn't create.
 - **Calibrate.** Record actual durations and usage rates so future estimates improve.
