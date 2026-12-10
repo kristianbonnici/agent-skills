@@ -58,7 +58,7 @@ After approval, ask nothing — **never call a blocking question tool** (`AskUse
 
 ### 3. Prepare
 
-[prepare.md](references/prepare.md) in order: verify checkout, create ledger/run dir, record identity/skill versions, allocate ports/dirs, snapshot owner state/leases, start/adopt keep-awake and sampler, write `watch.json`, run warm-up (10m wake first), write `briefs/common.md`, set up linked computers, and check session unlocked before real-screen launches.
+Follow [prepare.md](references/prepare.md) in order: verify checkout, create ledger/run dir, record identity/skill versions, allocate ports/dirs, snapshot owner state/leases, start/adopt keep-awake and sampler, write `watch.json`, run warm-up (10m wake first), write `briefs/common.md`, set up linked computers, and check session unlocked before real-screen launches.
 
 ### 4. Launch the ready tasks
 
