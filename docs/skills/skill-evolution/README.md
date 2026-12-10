@@ -59,3 +59,7 @@ coding evaluations ([Thariq Shihipar, July 2026](https://claude.dev/blog/the-new
 and in one migration test, six prompts each planted with one of the patterns that "hobble frontier Claude models",
 removing them cut cost by a further 9% on average
 ([Lance Martin, September 2026](https://claude.com/blog/reducing-cost-and-improving-performance-with-claude-platform)).
+Later unhobbling and prompt-audit guidance ([Lance Martin, December 2026](https://claude.dev/blog/unhobbling-agent-harnesses/),
+and linked prompting docs; details in [evidence.md](evidence.md)) sharpened this further: judge rules by
+provenance (`git blame`) rather than length alone, flag caution pile-up and visible reasoning-extraction
+prompts, and keep frontmatter trigger urgency, domain context, and fragile exact commands.
