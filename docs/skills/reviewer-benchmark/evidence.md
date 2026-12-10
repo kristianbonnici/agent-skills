@@ -171,10 +171,12 @@ Running three OpenCode Go models at their `max` reasoning variant on set 1.8 (16
   review comments and abandoned it ("code review comments can be subjective. They also tend to not be
   consistent or exhaustive, so it is hard to build an eval on top of them"). Switching to 12 months of
   production outcomes — user-impacting incidents, trending GitHub issues, reverts, fix-forwards, and CLI
-  canary promotion blockers — gave a single source of truth; by late September, Code Review caught "close
-  to 80% of the real incidents in our eval." → *preferring outcome-sourced ground truth (reverts,
-  fix-forwards, and post-merge bugs) alongside first-round review findings when growing the benchmark set,
-  and re-confirming defects against the code rather than trusting comment wording alone.*
+  canary promotion blockers — gave outcomes that "usually have a single source of truth"; Anthropic "built
+  Code Review and optimized it on that data set", and by late September it caught "close to 80% of the real
+  incidents in our eval" (measured on the set it was tuned against). → *confirming each defect against the
+  code rather than trusting review-comment wording alone, and recognizing the original-reviewer tilt of
+  comment-seeded keys (preferring outcome-sourced defects when adding changes is proposed separately through
+  `skill-evolution`).*
 
 ## The read limits, shown (2026-11-29)
 
