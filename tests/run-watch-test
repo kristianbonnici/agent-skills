@@ -64,22 +64,39 @@ with open(HERMETIC_PS, "w") as _f:
         f"#!{sys.executable}\n"
         "import json, os, subprocess, sys, time\n"
         "argv = sys.argv[1:]\n"
-        "o = argv.index('-o') if '-o' in argv else -1\n"
-        "fields = argv[o + 1] if 0 <= o < len(argv) - 1 else ''\n"
-        "# Every call for the whole table must take the one shape filtered below (-ax.../-A/-e, then -o pid=,...): any other\n"
-        "# shape (-axo, dashless axww, -opid=, pid= not first) is refused loudly and recorded for main() to fail on, since\n"
-        "# passing it through would let the host's processes back in, and an empty answer could pass a check vacuously.\n"
-        "letters = ''.join(a[1:] for a in argv if a.startswith('-') and not a.startswith('--'))\n"
-        "if argv and not argv[0].startswith('-') and '=' not in argv[0] and not argv[0].isdigit():\n"
-        "    letters += argv[0]\n"
-        "whole = 'A' in letters or 'e' in letters or ('a' in letters and 'x' in letters)\n"
-        "shaped = fields.startswith('pid=') and any(a.startswith('-ax') or a in ('-A', '-e') for a in argv)\n"
-        "if whole and not shaped:\n"
+        "# Two shapes only, read token by token: the whole table (-A, -e or -ax[w...], then -o with pid= first, which is\n"
+        "# filtered below) or named processes (-p <pids>, with -o columns), plus -w/-ww. Anything else (another selector\n"
+        "# such as -x, -d or a bare ps, -axo, dashless axww, -opid=, a header like pid=PID, pid= not first) is refused\n"
+        "# loudly and recorded for main() to fail on: passed through, it would let the host's processes back in, and an\n"
+        "# empty answer could pass a check vacuously.\n"
+        "sel = fields = pids = None\n"
+        "o, attached = -1, False\n"
+        "i, ok = 0, True\n"
+        "while i < len(argv) and ok:\n"
+        "    a = argv[i]\n"
+        "    if a in ('-o', '-p') and i + 1 < len(argv) and (fields if a == '-o' else pids) is None:\n"
+        "        if a == '-o':\n"
+        "            o, fields = i, argv[i + 1]\n"
+        "        else:\n"
+        "            pids = argv[i + 1]\n"
+        "        i += 2\n"
+        "    elif a.startswith('-o') and len(a) > 2 and fields is None:   # -otime=: named processes only, below\n"
+        "        fields, attached, i = a[2:], True, i + 1\n"
+        "    elif sel is None and (a in ('-A', '-e') or (a.startswith('-ax') and set(a[1:]) <= set('axw'))):\n"
+        "        sel, i = a, i + 1\n"
+        "    elif len(a) > 1 and a.startswith('-') and set(a[1:]) == {'w'}:\n"
+        "        i += 1\n"
+        "    else:\n"
+        "        ok = False\n"
+        "whole = (ok and sel is not None and pids is None and not attached and fields is not None\n"
+        "         and (fields == 'pid=' or fields.startswith('pid=,')))\n"
+        "named = ok and sel is None and pids is not None and fields is not None and all(x.isdigit() for x in pids.split(','))\n"
+        "if not (whole or named):\n"
         "    with open(os.environ.get('RUN_WATCH_TEST_PS_REFUSED') or os.devnull, 'a') as fh:\n"
         "        fh.write(' '.join(argv) + '\\n')\n"
-        "    sys.stderr.write('hermetic-ps: refused a whole-table call it cannot filter: ' + ' '.join(argv) + '\\n')\n"
+        "    sys.stderr.write('hermetic-ps: refused a call it cannot keep to this test: ' + ' '.join(argv) + '\\n')\n"
         "    sys.exit(2)\n"
-        "if not whole:   # one process's columns (ps -o rss= -p <pid>): nothing of the host's table to filter\n"
+        "if named:   # named processes' columns (ps -o rss= -p <pid>): nothing of the host's table to filter\n"
         "    out = subprocess.run(['/bin/ps'] + argv, capture_output=True, text=True)\n"
         "    sys.stdout.write(out.stdout)\n"
         "    sys.stderr.write(out.stderr)\n"
@@ -311,7 +328,8 @@ def make_fake_ps(bin_dir, cpu_shares, real_dialog):
             f"#!{sys.executable}\n"
             "import subprocess, sys, time\n"
             f"shares = dict(l.split() for l in open({cpu_shares!r}) if l.strip())\n"
-            f"out = subprocess.run([{HERMETIC_PS!r}] + sys.argv[1:], capture_output=True, text=True).stdout\n"
+            f"res = subprocess.run([{HERMETIC_PS!r}] + sys.argv[1:], capture_output=True, text=True)\n"
+            "out = res.stdout\n"
             "for line in out.splitlines():\n"
             "    f = line.split(None, 9)\n"
             "    if 'time=' in ' '.join(sys.argv) and len(f) >= 9 and f[0] in shares:\n"
@@ -324,6 +342,8 @@ def make_fake_ps(bin_dir, cpu_shares, real_dialog):
             f"    if 'comm=' in ' '.join(sys.argv) and f and f[0] in open({real_dialog!r}).read().split():\n"
             f"        line = f[0] + ' ' + {SYSTEM_DIALOG!r}\n"
             "    print(line)\n"
+            "sys.stderr.write(res.stderr)   # the stand-in's refusal, as it gave it\n"
+            "sys.exit(res.returncode)\n"
         )
     os.chmod(fake_ps, 0o755)
     return fake_ps
@@ -483,13 +503,19 @@ def sc_host_processes():
         lines = run_watch(fresh(name), dict(env, RUN_WATCH_PS=ps))
         assert lines == [], (name, lines)   # neither they nor anything else the host runs changes a line
     refused = os.path.join(sub, "refused.txt")   # this check's own record, so main()'s stays empty
-    for argv in (["-axo", "pid=,args="], ["axww", "-o", "pid=,args="], ["-axww", "-opid=,args="], ["-A", "-o", "args=,pid="]):
-        p = run_cmd([HERMETIC_PS] + argv, env=dict(env, RUN_WATCH_TEST_PS_REFUSED=refused))
-        assert p.returncode == 2 and p.stdout == "" and "refused" in p.stderr, (argv, p.returncode, p.stdout[:200], p.stderr)
+    shapes = (["-axo", "pid=,args="], ["axww", "-o", "pid=,args="], ["-axww", "-opid=,args="], ["-A", "-o", "args=,pid="],
+              ["-axww", "-o", "pid=PID,args="], ["-x", "-o", "pid=,args="], ["-d", "-o", "pid="], [],
+              ["--deselect", "-p", "1", "-o", "pid="], ["-A", "-p", "1", "-o", "pid="], ["-o", "pid=", "-p", "1,x"])
+    for argv in shapes:   # other selectors, a bare ps, mixed or malformed shapes: refused, never the host's table
+        for ps in (HERMETIC_PS, wrapped):
+            p = run_cmd([ps] + argv, env=dict(env, RUN_WATCH_TEST_PS_REFUSED=refused))
+            assert p.returncode == 2 and p.stdout == "" and "refused" in p.stderr, (ps, argv, p.returncode, p.stdout[:200], p.stderr)
     with open(refused) as f:
-        assert len(f.read().splitlines()) == 4
-    one = run_cmd([HERMETIC_PS, "-o", "pid=", "-p", str(os.getpid())], env=env)   # one process: passes through
-    assert one.returncode == 0 and one.stdout.strip() == str(os.getpid()), (one.returncode, one.stdout, one.stderr)
+        assert len(f.read().splitlines()) == 2 * len(shapes)
+    me = str(os.getpid())
+    for argv, want in ((["-o", "pid=", "-p", me], me), (["-otime=", "-p", me], None), (["-ww", "-o", "rss=", "-p", me], None)):
+        one = run_cmd([HERMETIC_PS] + argv, env=env)   # named processes: passed through, an e in a column name included
+        assert one.returncode == 0 and one.stdout.strip() and (want is None or one.stdout.strip() == want), (argv, one.returncode, one.stdout, one.stderr)
     short = dict(env, RUN_WATCH_HOG_MINUTES="0.05")   # a hog window short enough for the 5-second-old one too
     assert any(l.startswith("hog 4100002 ") for l in run_watch(fresh("short-unfiltered"), dict(short, RUN_WATCH_TEST_UNFILTERED="1")))
     assert run_watch(fresh("short"), short) == []
