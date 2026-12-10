@@ -2,7 +2,7 @@
 name: reviewer-benchmark
 description: Measure how well a model reviews code, by having it review past changes whose defects are known and scoring its reports blind. Run models through the owner's private set of past changes, score each report against the set's answer key, check every other finding against the code (real, minor or false), add the confirmed finds to the key, and report one table for the set's version. Use when the owner asks how good a model is as a reviewer, wants reviewers compared or a new model tested before it reviews in the review gate, or wants changes added to the benchmark. It never changes who reviews in the review gate.
 metadata:
-  version: 1.8.0
+  version: 1.8.1
 ---
 
 # Reviewer Benchmark
@@ -27,7 +27,7 @@ Run `scripts/bench where`. It prints the data folder, the two cache folders and 
 
 ## 2. Make the copies
 
-Run `scripts/bench setup`. For each change it makes a small repository of two commits: the tree before the change, and the tree its first review round read. Copies are made again when a key's commits change, and may be deleted when the run is over.
+Run `scripts/bench setup`. For each change it makes a small repository of two commits: the tree before the change, and the tree the key names as `head` (what its first review round read, or what merged before a post-merge fix or revert). Copies are made again when a key's commits change, and may be deleted when the run is over.
 
 ## 3. Run the models
 
@@ -44,13 +44,13 @@ Run `scripts/bench run <model>` once for each model, in the background, the mode
 
 ## 4. Score the reports blind
 
-1. Run `scripts/bench blind <model> ...` once, for all the models to score. It first checks each report once for signs that it used an answer: ten words in a row of a defect's `title` or `case` in the key or of its fix commit's message that the copy's own files don't hold (for the first round's defects only, since a defect added in step 5 was written from a report), or the name of a commit of the change's repository that the copy doesn't show. Such a report is voided: it prints `voided:` with the reason, keeps it as `void` in the run's `.json`, and the report is neither shown nor counted. Read each void against its report and the key: one voided by mistake is kept by replacing `void` with `"answer_check": "kept: <why>"`. Reports saved before this check are checked the first time `blind` is run for their model, scored or not: `totals` names those not checked yet, so run `blind` once for each of those models. A report whose change's repository can't be read stays unchecked, and `blind` says so; it is still shown to the scorer and counts until a later `blind` checks it. Then it copies their reports that have no score yet to `blind/<change>/<letter>.md` in the scoring folder and leaves a `scores.json` to fill beside them. Filled scores exist only there until step 3: a second `blind` before it is refused. A report with a saved score isn't shown again: to score one again, delete its model's entry in `scores/<change>.json` first.
+1. Run `scripts/bench blind <model> ...` once, for all the models to score. It first checks each report once for signs that it used an answer: ten words in a row of a defect's `title` or `case` in the key or of its fix commit's message that the copy's own files don't hold (for initial key defects only — first review round or post-merge outcome — since a defect added in step 5 was written from a report), or the name of a commit of the change's repository that the copy doesn't show. Such a report is voided: it prints `voided:` with the reason, keeps it as `void` in the run's `.json`, and the report is neither shown nor counted. Read each void against its report and the key: one voided by mistake is kept by replacing `void` with `"answer_check": "kept: <why>"`. Reports saved before this check are checked the first time `blind` is run for their model, scored or not: `totals` names those not checked yet, so run `blind` once for each of those models. A report whose change's repository can't be read stays unchecked, and `blind` says so; it is still shown to the scorer and counts until a later `blind` checks it. Then it copies their reports that have no score yet to `blind/<change>/<letter>.md` in the scoring folder and leaves a `scores.json` to fill beside them. Filled scores exist only there until step 3: a second `blind` before it is refused. A report with a saved score isn't shown again: to score one again, delete its model's entry in `scores/<change>.json` first.
 2. For each change, have a scorer fill that file, with the two briefs in [references/scoring.md](references/scoring.md): first each report against the key, then every other finding the report calls a blocker or follow-up against the code. The set's scorer does both passes.
 3. Run `scripts/bench unblind`. It checks each `scores.json` against its key and saves the scores under the models' names; one that doesn't fit is refused with its reasons, and nothing is saved until it does. A report whose change was reviewed again since step 1 is left out and named, and the others are saved: run `blind` for that model again and score its new report.
 
 ## 5. Add what was confirmed to the key
 
-A finding outside the key that held up as real is a defect the first reviews missed. Left out of the key, it counts against nobody who misses it and for nobody who finds it.
+A finding outside the key that held up as real is a defect the initial key missed. Left out of the key, it counts against nobody who misses it and for nobody who finds it.
 
 1. Merge the findings that describe the same defect.
 2. Add each as a defect to that change's key, with who raised it and `source` saying which run found it ([references/set.md](references/set.md#a-key)).

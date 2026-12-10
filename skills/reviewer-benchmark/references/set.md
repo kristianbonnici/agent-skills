@@ -20,10 +20,11 @@ What can be made again is in the cache, `${XDG_CACHE_HOME:-~/.cache}/agent-skill
 A change is worth adding when:
 
 - it is code, not docs or wording, and under about 2,500 added lines, which a reviewer can cover in its time;
-- its first review round found at least three defects the author accepted as real;
-- the commits that round read can still be found, and the round's findings say which reviewer raised what. From review-gate 4.1.0 a gate's record has both: `review.json` names the commits, and each reviewer's report is saved beside it.
+- it has confirmed defects to seed the key, from either:
+  - **post-merge outcomes** — a revert, fix-forward, or user-reported bug whose introducing commit (`base`..`head`) and fixing or reverting commit are known (prefer these alongside first-round review changes when growing the set, so new additions reduce original-reviewer bias); or
+  - **a first review round** that found at least three defects the author accepted as real, where the commits that round read can still be found and the findings say which reviewer raised what (from review-gate 4.1.0 a gate's record has both: `review.json` names the commits, and each reviewer's report is saved beside it).
 
-Spread the set over the kinds of change the owner's gates see, and name each change so it can be found again (the run and the task it came from).
+Spread the set over the kinds of change the owner's gates see, and name each change so it can be found again (the run and the task, or the incident/commit, it came from).
 
 ## A key
 
@@ -32,24 +33,26 @@ Spread the set over the kinds of change the owner's gates see, and name each cha
   "id": "<the change's name>",
   "repo": "<the repository the change is in>",
   "base": "<the commit the change started from, in full>",
-  "head": "<the last commit the first review round read, in full>",
+  "head": "<the commit under review, in full>",
   "objective": "<two to four sentences: what the change is meant to do, for whom, and what it must not change, with no hint of any defect, and naming neither the repository's place nor any commit>",
   "rules": "<the path of the rules file in the repository at head, such as AGENTS.md, or empty>",
   "defects": [
     {"n": 1, "title": "<a few words>", "where": "<file and function or area>",
      "case": "<what goes wrong and when, concretely>", "tag": "blocker",
-     "raised_by": ["<reviewer>"], "fix_commit": "<the commit that fixed it, if one did>",
+     "raised_by": ["<reviewer>"], "fix_commit": "<the commit that fixed or reverted it, if one did>",
      "source": "first review round", "sure": true}
   ]
 }
 ```
 
 - **`base` and `head` are full commit names.** A gate's record may give short ones: `git -C <repo> rev-parse <name>` gives the full one.
-- **`head` is what the first round read,** not what merged: the last commit before the first fix of a review finding. A branch rebased after its review has other commit names than its handoff gives; use the commits the round read when they still exist, and check that the change is the same.
-- **`defects` are the first round's only:** the findings the author accepted as a blocker or a follow-up (a must-fix, in gates before review-gate 3.0.0). Not nits, not pre-existing or rejected findings, and not findings of later rounds, which are about fixes that `head` doesn't have.
-- **Confirm each defect in the code at `head`,** from the code or the diff of the commit that fixed it. Mark one you couldn't settle `"sure": false`.
-- **`objective` is the reviewer's whole brief on the change.** Write it from the task's brief, neutrally. It must not lead to the answers: no path of the repository, no commit name.
-- **`fix_commit` and `source` are read by `bench blind`'s check:** a report that repeats ten words in a row of a first-round defect's `title` or `case`, or of its fix commit's message, is voided, unless the copy's own files hold them too. Leave `source` as `first review round` for those, and name the run for a defect added later, whose wording came from a report.
+- **`head` depends on how the change was sourced.** For a first-round review change, `head` is what the first round read, not what merged: the last commit before the first fix of a review finding (a branch rebased after its review has other commit names than its handoff gives; use the commits the round read when they still exist, and check that the change is the same). For an outcome-sourced change, `head` is the commit that merged with the defect, before the fix-forward or revert.
+- **`defects` hold the initial confirmed defects only:**
+  - For a first-round review change: the first round's findings the author accepted as a blocker or a follow-up (a must-fix, in gates before review-gate 3.0.0) — not nits, pre-existing or rejected findings, or findings of later rounds (which are about fixes that `head` doesn't have) — with `"source": "first review round"`.
+  - For an outcome-sourced change: the confirmed post-merge defect(s), with `fix_commit` naming the fix-forward or revert commit, `raised_by` empty (`[]`) or naming who found it, and `"source": "post-merge outcome"`.
+- **Confirm each defect in the code at `head`,** from the code or the diff of the commit that fixed or reverted it. Mark one you couldn't settle `"sure": false`.
+- **`objective` is the reviewer's whole brief on the change.** Write it from the task's brief or the change's commit/PR description, neutrally. It must not lead to the answers: no path of the repository, no commit name.
+- **`fix_commit` and `source` are read by `bench blind`'s check:** a report that repeats ten words in a row of an initial defect's `title` or `case` (`"source"` of `"first review round"`, `"post-merge outcome"`, or unset), or of its `fix_commit` message, is voided, unless the copy's own files hold them too. Keep `"first review round"` or `"post-merge outcome"` for initial defects, and name the run for a defect added later, whose wording came from a report.
 - **A defect added later** (SKILL.md, section 5) has `source` naming the run that found it and `raised_by` naming the models.
 
 ## Keeping the commits

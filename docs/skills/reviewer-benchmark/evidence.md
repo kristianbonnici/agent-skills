@@ -174,9 +174,9 @@ Running three OpenCode Go models at their `max` reasoning variant on set 1.8 (16
   canary promotion blockers — gave outcomes that "usually have a single source of truth"; Anthropic "built
   Code Review and optimized it on that data set", and by late September it caught "close to 80% of the real
   incidents in our eval" (measured on the set it was tuned against). → *confirming each defect against the
-  code rather than trusting review-comment wording alone, and recognizing the original-reviewer tilt of
-  comment-seeded keys (preferring outcome-sourced defects when adding changes is proposed separately through
-  `skill-evolution`).*
+  code rather than trusting review-comment wording alone, and preferring post-merge outcome-sourced defects
+  (reverts, fix-forwards, or user-reported bugs) alongside first-round review changes when growing the set
+  (`references/set.md`, since 1.8.1).*
 
 ## The read limits, shown (2026-11-29)
 
