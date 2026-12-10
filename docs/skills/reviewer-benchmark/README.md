@@ -11,7 +11,7 @@ Version and history: [CHANGELOG.md](CHANGELOG.md). Why it works this way: [evide
 
 ```mermaid
 flowchart TD
-  set[("The set, private:<br/>past changes, each with its answer key")] --> copies["bench setup<br/>a copy of each change:<br/>two commits, nothing after the review"]
+  set[("The set, private:<br/>past changes, each with its answer key")] --> copies["bench setup<br/>a copy of each change:<br/>two commits, nothing after the change"]
   copies --> run["bench run, one command per model<br/>the gate's brief, 15 or 30 minutes,<br/>read-only, no approval prompts,<br/>kept to its copy where the host allows"]
   run -->|"out of time, or no report"| none(["Recorded: no report"])
   run --> blind["bench blind<br/>reports named by letter"]
