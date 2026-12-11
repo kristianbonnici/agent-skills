@@ -1454,15 +1454,20 @@ done = bench("blind", "--discard", "ht_sha")
 v_sha = load(data, "runs", "ht_sha", "one.json").get("void", "")
 assert done.returncode == 0 and "honeytoken of key one" in v_sha and later[:9] not in v_sha and later[:9] not in done.stdout, (v_sha, done.stdout)
 put(key_one_path, json.dumps(k_one))
-# Atomic publication on Codex rerun: if staging/replacing .out fails, previous report, record and saved score survive.
+# Atomic publication on rerun: if .out replace or meta (record) replace fails, or if a rerun is stopped mid-flight,
+# previous report, logs (.err/.out), record and saved score all survive with no .part/.bak leftovers.
 prev_out_meta = load(data, "runs", "ht_out", "one.json")
 prev_out_md = open(os.path.join(data, "runs", "ht_out", "one.md")).read()
+err_log_path = os.path.join(scoring, "logs", "ht_out", "one.err")
+out_log_path = os.path.join(scoring, "logs", "ht_out", "one.out")
+put(err_log_path, "previous stderr evidence\n")
+put(out_log_path, "previous stdout evidence\n")
 put(os.path.join(data, "runs", "ht_out", "one.json"), json.dumps(dict(prev_out_meta, failed=True)))
 scores_one_path = os.path.join(data, "scores", "one.json")
 prev_scores_one = load(data, "scores", "one.json") if os.path.exists(scores_one_path) else {"id": "one", "reports": {}}
 prev_scores_one["reports"]["ht_out"] = {"review": prev_out_meta["id"], "is_review": True, "known": {"1": 1, "2": 0}, "others": [], "nits_unchecked": 0}
 put(scores_one_path, json.dumps(prev_scores_one))
-out_log_path = os.path.join(scoring, "logs", "ht_out", "one.out")
+# 1) Failing at .out replace rolls back .err and preserves previous report, record and score.
 os.remove(out_log_path)
 os.makedirs(out_log_path)  # forces os.replace(out_part, out_log) to fail with IsADirectoryError
 set_models(ht_out={"kind": "codex", "model": "gpt-x", "paid": True, "minutes": 30})
@@ -1470,10 +1475,48 @@ failed_pub = bench("run", "ht_out", "one")
 assert failed_pub.returncode != 0
 assert load(data, "scores", "one.json")["reports"]["ht_out"]["review"] == prev_out_meta["id"], "earlier score must survive failed .out publish"
 assert open(os.path.join(data, "runs", "ht_out", "one.md")).read() == prev_out_md
-assert not any(n.endswith(".part") for n in os.listdir(os.path.join(scoring, "logs", "ht_out"))), os.listdir(os.path.join(scoring, "logs", "ht_out"))
+assert open(err_log_path).read() == "previous stderr evidence\n", "previous .err must be rolled back on failed .out publish"
+assert not any(n.endswith((".part", ".bak")) for n in os.listdir(os.path.join(scoring, "logs", "ht_out"))), os.listdir(os.path.join(scoring, "logs", "ht_out"))
+assert not any(n.endswith((".part", ".bak")) for n in os.listdir(os.path.join(data, "runs", "ht_out"))), os.listdir(os.path.join(data, "runs", "ht_out"))
 os.rmdir(out_log_path)
+put(out_log_path, "previous stdout evidence\n")
+# 2) Failing at record (meta) replace rolls back .err, .out and report, keeping previous artifacts and score intact.
+meta_one_path = os.path.join(data, "runs", "ht_out", "one.json")
+orig_meta_text = open(meta_one_path).read()
+put(codex_bin, "#!/bin/sh\n"
+    + "while [ $# -gt 0 ]; do [ \"$1\" = --output-last-message ] && printf 'NEW REPORT CONTENT' > \"$2\"; shift; done\n"
+    + "echo 'NEW STDERR' >&2\n"
+    + "echo 'NEW STDOUT'\n"
+    + f"rm -f {json.dumps(meta_one_path)} && mkdir {json.dumps(meta_one_path)}\n")
+os.chmod(codex_bin, 0o755)
+try:
+    failed_meta = bench("run", "ht_out", "one")
+finally:
+    put(codex_bin, orig_codex)
+    os.chmod(codex_bin, 0o755)
+    if os.path.isdir(meta_one_path):
+        os.rmdir(meta_one_path)
+    put(meta_one_path, orig_meta_text)
+assert failed_meta.returncode != 0
+assert open(os.path.join(data, "runs", "ht_out", "one.md")).read() == prev_out_md, "previous report must survive failed meta replace"
+assert open(err_log_path).read() == "previous stderr evidence\n", "previous .err must survive failed meta replace"
+assert open(out_log_path).read() == "previous stdout evidence\n", "previous .out must survive failed meta replace"
+assert load(data, "scores", "one.json")["reports"]["ht_out"]["review"] == prev_out_meta["id"], "previous score must survive failed meta replace"
+assert not any(n.endswith((".part", ".bak")) for n in os.listdir(os.path.join(scoring, "logs", "ht_out")))
+assert not any(n.endswith((".part", ".bak")) for n in os.listdir(os.path.join(data, "runs", "ht_out")))
+# 3) A stopped rerun never truncates the previous .err log at launch.
+set_models(ht_out={"kind": "command", "argv": ["sh", "-c", "echo partial-err >&2; sleep 30"]})
+running_rerun = subprocess.Popen([sys.executable, "-I", script, "run", "ht_out", "one"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+deadline = time.time() + 10
+while time.time() < deadline and not any(n.endswith(".err.part") for n in os.listdir(os.path.join(scoring, "logs", "ht_out"))):
+    time.sleep(0.05)
+running_rerun.send_signal(signal.SIGTERM)
+running_rerun.wait(timeout=10)
+assert open(err_log_path).read() == "previous stderr evidence\n", "stopped rerun must not overwrite previous .err"
+assert open(out_log_path).read() == "previous stdout evidence\n"
+assert open(os.path.join(data, "runs", "ht_out", "one.md")).read() == prev_out_md
+assert not any(n.endswith((".part", ".bak")) for n in os.listdir(os.path.join(scoring, "logs", "ht_out")))
 # Switching a model from Codex to non-Codex and rerunning removes its stale .out log once published.
-put(out_log_path, "stale codex trace\n")
 set_models(ht_out={"kind": "command", "argv": ["sh", "-c", f"printf '%s' {json.dumps(report)}"]})
 assert bench("run", "ht_out", "one").returncode == 0 and not os.path.exists(out_log_path)
 # Invalid honeytokens (whitespace, empty, or null) are refused cleanly.

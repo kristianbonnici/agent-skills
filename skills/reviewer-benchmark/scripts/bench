@@ -811,10 +811,10 @@ def stop(process):
     return process.returncode if process.returncode is not None else -9
 
 
-def drop_score(data, change, name):
+def drop_score(data, change, name, keep_id=None):
     with scores_locked(data):
         reports = the_scores(data, change)
-        if name in reports:
+        if name in reports and (keep_id is None or reports[name].get("review") != keep_id):
             del reports[name]
             write(os.path.join(data, "scores", change + ".json"), {"id": change, "reports": reports})
 
@@ -867,8 +867,14 @@ def run(data, copies, scoring, name, given):
             # The tool itself keeps its PATH (Codex's starts with node, from Homebrew); inside the sandbox a
             # command is found past the folders it can't read, and Apple's git uses the tools it can.
             sandbox = {"readable": readable, "refused": refused, "temp": temp, "developer": developer}
+        run_id = uuid.uuid4().hex
         report, last = os.path.join(folder, change + ".md"), os.path.join(logs, change + ".last")
-        part = report + ".part"         # the old report stays until this one is done: a stopped review keeps it
+        part = os.path.join(folder, f"{change}.{run_id}.md.part")       # old report and logs stay until publish succeeds
+        err_log = os.path.join(logs, change + ".err")
+        err_part = os.path.join(logs, f"{change}.{run_id}.err.part")
+        out_log = os.path.join(logs, change + ".out")
+        out_part = os.path.join(logs, f"{change}.{run_id}.out.part")
+        meta_part = os.path.join(folder, f"{change}.{run_id}.json.part")
         text = brief(key, work, note, spec)
         argv, by_stdin, more_env = command(spec, text, work, last, note, sandbox)
         run_env = dict(reviewer_env(data, key, work), **more_env)
@@ -877,19 +883,26 @@ def run(data, copies, scoring, name, given):
             handle.write(text)
         if os.path.exists(last):
             os.remove(last)                     # an earlier try's last message isn't this one's
-        out_log = os.path.join(logs, change + ".out")
         # A path is looked for from the copy's folder, where the tool runs; a name, among the installed tools.
         # A relative entry of PATH is the copy's, where the tool starts; an empty PATH finds nothing at all,
         # never the copy's own files.
         path = run_env.get("PATH", os.defpath)
-        search = os.pathsep.join(os.path.join(work, part) for part in path.split(os.pathsep)) if path else ""
+        search = os.pathsep.join(os.path.join(work, item) for item in path.split(os.pathsep)) if path else ""
         if not (os.path.exists(os.path.join(work, argv[0])) if os.sep in argv[0] else shutil.which(argv[0], path=search)):
             print(f"bench: {argv[0]} isn't installed", file=sys.stderr)
             return 69
         started = time.time()
+
+        def unlink_quiet(target):
+            try:
+                if target and os.path.lexists(target):
+                    os.unlink(target)
+            except OSError:
+                pass
+
         try:
             # The brief is read from a file, never written down a pipe that a reviewer may stop reading.
-            with open(part, "wb") as out, open(os.path.join(logs, change + ".err"), "wb") as err, open(
+            with open(part, "wb") as out, open(err_part, "wb") as err, open(
                     sent if by_stdin else os.devnull, "rb") as given_in:
                 process = subprocess.Popen(argv, cwd=work, stdout=out, stderr=err, stdin=given_in, start_new_session=True,
                                            env=run_env)
@@ -899,56 +912,81 @@ def run(data, copies, scoring, name, given):
                     code, timed_out = stop(process), True
                 except BaseException:
                     stop(process)
-                    os.remove(part)
+                    unlink_quiet(part)
+                    unlink_quiet(err_part)
                     raise
         except OSError as error:
-            if os.path.exists(part):
-                os.remove(part)
+            unlink_quiet(part)
+            unlink_quiet(err_part)
             raise Refused(f"{name}'s review of {change} couldn't start: {error}")
         except KeyboardInterrupt:
+            unlink_quiet(part)
+            unlink_quiet(err_part)
             print(f"bench: stopped during {name}'s review of {change}; nothing of it is kept", file=sys.stderr)
             return 130
         if sandbox and sandbox["temp"]:
             shutil.rmtree(sandbox["temp"], ignore_errors=True)
             if not os.path.exists(sandbox["temp"]):
                 TEMPS.discard(sandbox["temp"])      # else tried again when bench ends
-        if spec["kind"] in ("codex", "codex-review"):
-            # Codex prints its whole session; stage raw stdout atomically before publishing report and record.
-            out_part = f"{out_log}.{os.getpid()}.part"
-            try:
+        is_codex = spec["kind"] in ("codex", "codex-review")
+        swaps, backups, replaced = [], {}, []
+        try:
+            if is_codex:
                 shutil.copyfile(part, out_part)
                 if os.path.exists(last):
                     shutil.copyfile(last, part)
                 else:
                     open(part, "wb").close()
-                os.replace(out_part, out_log)
-            except BaseException:
-                for leftover in (out_part, part):
-                    if leftover and os.path.exists(leftover):
-                        try:
-                            os.remove(leftover)
-                        except OSError:
-                            pass
-                raise
-            if os.path.exists(last):
-                os.remove(last)
-        os.replace(part, report)
-        if spec["kind"] not in ("codex", "codex-review") and os.path.exists(out_log):
-            os.remove(out_log)                  # drop a stale Codex trace once the non-Codex replacement is published
-        size = os.path.getsize(report)
-        result = {"model": name, "change": change, "seconds": round(time.time() - started), "returncode": code,
-                  "timed_out": timed_out, "bytes": size, "set": found["version"], "commits": [key["base"], key["head"]],
-                  "id": uuid.uuid4().hex}
-        if spec["kind"] in ("claude", "codex", *HARNESSES):
-            result["effort"] = spec.get("effort", "high")   # the level the report was made at
-        if spec["kind"] in HARNESSES:
-            result["harness"] = spec["kind"]    # a tool as it ships: a short report of one finding is still one
-        if spec["kind"] in SANDBOXED_KINDS:
-            result["sandbox"] = SANDBOX_RULE
-        if code != 0 and not timed_out:
-            result["failed"] = True             # the tool ended in an error: what it printed is no report
-        write(meta, result)
-        drop_score(data, change, name)          # only after the new report, log and record are published
+            size = os.path.getsize(part)
+            result = {"model": name, "change": change, "seconds": round(time.time() - started), "returncode": code,
+                      "timed_out": timed_out, "bytes": size, "set": found["version"], "commits": [key["base"], key["head"]],
+                      "id": run_id}
+            if spec["kind"] in ("claude", "codex", *HARNESSES):
+                result["effort"] = spec.get("effort", "high")   # the level the report was made at
+            if spec["kind"] in HARNESSES:
+                result["harness"] = spec["kind"]    # a tool as it ships: a short report of one finding is still one
+            if spec["kind"] in SANDBOXED_KINDS:
+                result["sandbox"] = SANDBOX_RULE
+            if code != 0 and not timed_out:
+                result["failed"] = True             # the tool ended in an error: what it printed is no report
+            # Stage meta before replacing any live artifact, preserving existing permissions if present.
+            meta_mode = None
+            if os.path.isfile(meta):
+                meta_mode = stat.S_IMODE(os.stat(meta).st_mode)
+            fd = os.open(meta_part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600 if meta_mode is not None else 0o666)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(result, handle, indent=1, ensure_ascii=False)
+                handle.write("\n")
+            if meta_mode is not None:
+                os.chmod(meta_part, meta_mode)
+            swaps = [(err_part, err_log)] + ([(out_part, out_log)] if is_codex else []) + [(part, report), (meta_part, meta)]
+            for _, dst in swaps:
+                if os.path.isfile(dst):
+                    bak = f"{dst}.{run_id}.bak"
+                    os.link(dst, bak)
+                    backups[dst] = bak
+            for src, dst in swaps:
+                os.replace(src, dst)
+                replaced.append(dst)
+        except BaseException:
+            for dst in reversed(replaced):
+                try:
+                    if dst in backups and os.path.exists(backups[dst]):
+                        os.replace(backups[dst], dst)
+                    else:
+                        unlink_quiet(dst)
+                except OSError:
+                    pass
+            for leftover in (part, err_part, out_part, meta_part, *backups.values()):
+                unlink_quiet(leftover)
+            raise
+        for bak in backups.values():
+            unlink_quiet(bak)
+        if is_codex and os.path.exists(last):
+            unlink_quiet(last)
+        if not is_codex and os.path.isfile(out_log):
+            unlink_quiet(out_log)               # drop a stale Codex trace once the non-Codex replacement is published
+        drop_score(data, change, name, keep_id=run_id)  # only after every artifact and record are published
         print(json.dumps(result), flush=True)
     return 0
 
