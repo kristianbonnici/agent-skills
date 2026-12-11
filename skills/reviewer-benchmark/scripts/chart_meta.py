@@ -1,5 +1,6 @@
 """Shared model/family metadata, family inference, and scoring helpers for reviewer-benchmark charts."""
 
+from fractions import Fraction
 import re
 
 FAMILY_COLORS = {
@@ -142,13 +143,15 @@ def resolve_family(mid, base, families=None):
 def macro_score(known, blockers, n_defects, n_blockers):
     """50/50 macro recall (half blocker catch rate, half follow-up recall).
 
+    Uses exact rational arithmetic so equal macro scores never invert tie-breakers.
     Falls back to overall recall when a set has no blockers or no follow-ups.
     """
     n_followups = n_defects - n_blockers
+    k, b = Fraction(str(known)), Fraction(str(blockers))
     if n_blockers > 0 and n_followups > 0:
-        blk_rate = float(blockers) / n_blockers
-        fu_rate = max(0.0, float(known) - float(blockers)) / n_followups
-        return 0.5 * blk_rate + 0.5 * fu_rate
+        blk_rate = b / n_blockers
+        fu_rate = max(Fraction(0), k - b) / n_followups
+        return (blk_rate + fu_rate) / 2
     if n_defects > 0:
-        return float(known) / n_defects
-    return 0.0
+        return k / n_defects
+    return Fraction(0)

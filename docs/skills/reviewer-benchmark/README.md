@@ -15,7 +15,7 @@ flowchart TD
   copies --> run["bench run, one command per model<br/>the gate's brief, 15 or 30 minutes,<br/>read-only, no approval prompts,<br/>kept to its copy where the host allows"]
   run -->|"out of time, or no report"| none(["Recorded: no report"])
   run --> blind["bench blind<br/>reports named by letter"]
-  blind -->|"repeats the key or a fix,<br/>or names a later commit"| void(["Recorded: voided, with why"])
+  blind -->|"contains a key honeytoken,<br/>repeats the key or a fix,<br/>or names a later commit"| void(["Recorded: voided, with why"])
   blind --> first["First pass, per change:<br/>each report against the key<br/>1, a half or 0 for each known defect"]
   first --> second["Second pass, the set's scorer:<br/>every other blocker or follow-up<br/>against the code: real, minor or false"]
   second --> unblind["bench unblind<br/>scores saved under the models' names"]
@@ -27,7 +27,7 @@ flowchart TD
 
 ## Hosts' own review tools
 
-Besides models under the gate's brief, `bench` can run a host's own review tool as it ships: Claude Code's `/code-review` (kind `claude-review`, at `low` to `max`; never `ultra`, which only the owner starts) and Codex's `codex exec review` (kind `codex-review`). They get no brief of ours and report with their own tags, which the scorers read as the gate's ([scoring.md](../../../skills/reviewer-benchmark/references/scoring.md)). Their rows measure the tool with its model, so they are read beside the same model under the gate's brief: the difference is the tool's recipe. `/code-review` reads the diff with one compound shell command that no allow rule matches, so its shell runs in Claude Code's sandbox; Codex's review runs in a permission profile of its own, without the owner's configuration or memories. Both read only the system's folders the account can't write to (so not Homebrew's prefix or `/usr/local`: a review runs Apple's tools), the developer tools Apple's `git` is pinned to, the copy and (Claude Code) a temp folder of their own, and refuse the rest of the disk, the home folder, the keys, the change's repository, the other copies, the scoring folder and the shared temp folders among it; they write nothing and reach no network, and either may run the copy's code.
+Besides models under the gate's brief, `bench` can run a host's own review tool as it ships: Claude Code's `/code-review` (kind `claude-review`, at `low` to `max`; never `ultra`, which only the owner starts) and Codex's `codex exec review` (kind `codex-review`). They get no brief of ours and report with their own tags, which the scorers read as the gate's ([scoring.md](../../../skills/reviewer-benchmark/references/scoring.md)). Their rows measure the tool with its model, so they are read beside the same model under the gate's brief: the difference is the tool's recipe. `/code-review` reads the diff with one compound shell command that no allow rule matches, so its shell runs in Claude Code's sandbox; both `codex` and `codex-review` run in a permission profile of their own, without the owner's configuration, rules, memories, chronicle or web search. Both sandboxes read only the system's folders the account can't write to (so not Homebrew's prefix or `/usr/local`: a review runs Apple's tools), the developer tools Apple's `git` is pinned to, the copy and (`claude-review`) a temp folder of its own, and refuse the rest of the disk, the home folder, the keys, the change's repository, the other copies, the scoring folder and the shared temp folders among it; they write nothing and reach no network, and either review tool may run the copy's code.
 
 ## What the table says
 
@@ -45,7 +45,7 @@ Besides models under the gate's brief, `bench` can run a host's own review tool 
 
 ## Recall & blocker catch rate (`scripts/recall-chart`)
 
-`scripts/recall-chart` turns one `bench totals --json` result into an Excalidraw horizontal bar chart (via `excalidraw-drawing`, refusing incomplete models and unknown model IDs without `--label`), showing known-defect recall %, blocker catch rate %, false share, and review time for every complete model, grouping reasoning levels of the same model under brackets and marking active `review-gate` reviewers, rebuilt alongside the heatmap in a separate worktree with `--out` whenever a full-set model is added or the set's version changes:
+`scripts/recall-chart` turns one `bench totals --json` result into an Excalidraw horizontal bar chart (via `excalidraw-drawing`, refusing incomplete models and unknown model IDs without `--label`), ordered by 50/50 macro recall (half blocker catch rate + half follow-up recall; `--sort macro|recall|blockers`), showing known-defect recall %, blocker catch rate %, false share, and review time for every complete model, grouping reasoning levels of the same model under brackets and marking active `review-gate` reviewers, rebuilt alongside the heatmap in a separate worktree with `--out` whenever a full-set model is added or the set's version changes:
 
 ![Reviewer recall and blocker catch rate](recall-chart.png)
 

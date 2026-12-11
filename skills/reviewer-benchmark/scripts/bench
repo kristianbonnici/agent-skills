@@ -24,11 +24,12 @@ review under reviewer-benchmark/, and the blind copies of reports and the review
 reviewer-benchmark-scoring/, apart from the copies, so that a reviewer looking around its folder doesn't
 find another's report beside it.
 
-setup: for each change of the set, makes a repository of two commits: the tree before the change and the
+setup: for each change of the set, plants a unique honeytoken in keys/<change>.json if missing (preserving
+its file permissions), then makes a repository of two commits: the tree before the change and the
 tree the key names as head (what the first review round read, or what merged before a post-merge fix or
 revert), taken from the key's repository with git archive (a file that repository
 marks export-ignore isn't in the copy). A reviewer sees the change and nothing that came after it, and
-nothing in the copy names the key's repository or its commits. It only reads the key's repository.
+nothing in the copy names the key's repository, its commits or its honeytoken. It only reads the key's repository.
 
 run: has one model review each change it has no review of, one at a time, read-only, from the copy's
 folder, with the review gate's brief. A model with "paid" gets no time line in its brief. The reviewer's
@@ -231,11 +232,26 @@ def read(path, what):
 
 def write(path, value):
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    existing_mode = None
+    try:
+        existing_mode = stat.S_IMODE(os.stat(path).st_mode)
+    except FileNotFoundError:
+        pass
     part = f"{path}.{os.getpid()}.part"         # its own, so two runs never write one temporary file
-    with open(part, "w", encoding="utf-8") as handle:
-        json.dump(value, handle, indent=1, ensure_ascii=False)
-        handle.write("\n")
-    os.replace(part, path)
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600 if existing_mode is not None else 0o666)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(value, handle, indent=1, ensure_ascii=False)
+            handle.write("\n")
+        if existing_mode is not None:
+            os.chmod(part, existing_mode)
+        os.replace(part, path)
+    except BaseException:
+        try:
+            os.unlink(part)
+        except OSError:
+            pass
+        raise
 
 
 @contextlib.contextmanager
@@ -270,9 +286,10 @@ def the_key(data, change):
         raise Refused(f'{change}: its key needs "repo", "base", "head", "objective" and "defects" numbered each once')
     if not isinstance(key.get("rules", ""), str) or "\n" in key.get("rules", ""):
         raise Refused(f'{change}: "rules" in its key is the path of the rules file in the repository, or empty')
-    token = key.get("honeytoken")
-    if token is not None and not (isinstance(token, str) and token and not any(c.isspace() for c in token)):
-        raise Refused(f'{change}: "honeytoken" in its key is a non-empty string with no whitespace')
+    if "honeytoken" in key:
+        token = key["honeytoken"]
+        if not (isinstance(token, str) and token and not any(c.isspace() for c in token)):
+            raise Refused(f'{change}: "honeytoken" in its key is a non-empty string with no whitespace')
     return key
 
 
@@ -383,7 +400,7 @@ def setup(data, copies, given):
     found = the_set(data)
     for change in wanted(found, given):
         key = the_key(data, change)
-        if "honeytoken" not in key:
+        if not key.get("honeytoken"):
             key = dict(key, honeytoken=f"bench-ht-{secrets.token_hex(12)}")
             write(os.path.join(data, "keys", change + ".json"), key)
         work = os.path.join(copies, change)
@@ -592,7 +609,7 @@ def sandbox_denied(data, key, work, scoring):
     places = set(hidden_places(data, key))
     found, why = checkouts(key["repo"])
     if found is None:       # its other checkouts, which may hold the fix, can't be refused
-        raise Refused(f"{key['id']}: a review tool's sandbox must refuse every checkout of the change's repository, "
+        raise Refused(f"{key['id']}: a sandboxed review must refuse every checkout of the change's repository, "
                       f"and they can't be listed: {why}; or run this model on the other changes by name")
     for place in found:
         places.update((os.path.abspath(place), os.path.realpath(place)))
@@ -650,9 +667,9 @@ def writable_mounts():
     try:
         done = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as error:
-        raise Refused(f"a review tool's sandbox can't tell what volumes are mounted: {error}")
+        raise Refused(f"a sandboxed review can't tell what volumes are mounted: {error}")
     if done.returncode:
-        raise Refused(f"a review tool's sandbox can't tell what volumes are mounted: {done.stderr.strip()[:200]}")
+        raise Refused(f"a sandboxed review can't tell what volumes are mounted: {done.stderr.strip()[:200]}")
     found = []
     for line in done.stdout.splitlines():
         mounted = re.match(r"^.+? on (/.*) \(([^()]*)\)$", line)
@@ -727,7 +744,7 @@ def sandbox_reads(denied, work, temp=None, root=os.sep, system=None, mounts=None
         place = os.path.realpath(place)
         within = next((folder for folder in system if inside(place, folder) or inside(folder, place)), None)
         if within:      # one would be read inside the other: a more specific rule doesn't win in every host
-            raise Refused(f"{place} and {within} overlap, and a review tool's sandbox has to refuse the one and "
+            raise Refused(f"{place} and {within} overlap, and a sandboxed review has to refuse the one and "
                           f"read the other: move one")
     mounts = writable_mounts() if mounts is None else mounts
     bad = sorted({place for folder in system for place in exposed(folder, mounts)})
@@ -739,7 +756,7 @@ def sandbox_reads(denied, work, temp=None, root=os.sep, system=None, mounts=None
         try:
             names = os.listdir(folder)
         except OSError as error:
-            raise Refused(f"a review tool's sandbox can't list {folder}, so it can't refuse what is in it: {error.strerror}")
+            raise Refused(f"a sandboxed review can't list {folder}, so it can't refuse what is in it: {error.strerror}")
         for name in names:
             place = os.path.realpath(os.path.join(folder, name))
             if any(inside(place, readable) for readable in system + own):
@@ -846,7 +863,7 @@ def run(data, copies, scoring, name, given):
             readable, refused = sandbox_reads(denied, work, temp, system=(*SYSTEM_READS, tools))
             git = os.path.realpath(os.path.join(developer, "usr", "bin", "git"))
             if not any(inside(git, place) for place in readable):
-                raise Refused(f"{git}, the git Apple's tools run in a review tool's sandbox, isn't among what it reads")
+                raise Refused(f"{git}, the git Apple's tools run in a sandboxed review, isn't among what it reads")
             # The tool itself keeps its PATH (Codex's starts with node, from Homebrew); inside the sandbox a
             # command is found past the folders it can't read, and Apple's git uses the tools it can.
             sandbox = {"readable": readable, "refused": refused, "temp": temp, "developer": developer}
@@ -861,8 +878,6 @@ def run(data, copies, scoring, name, given):
         if os.path.exists(last):
             os.remove(last)                     # an earlier try's last message isn't this one's
         out_log = os.path.join(logs, change + ".out")
-        if os.path.exists(out_log):
-            os.remove(out_log)                  # an earlier try's stdout trace isn't this one's
         # A path is looked for from the copy's folder, where the tool runs; a name, among the installed tools.
         # A relative entry of PATH is the copy's, where the tool starts; an empty PATH finds nothing at all,
         # never the copy's own files.
@@ -897,16 +912,29 @@ def run(data, copies, scoring, name, given):
             shutil.rmtree(sandbox["temp"], ignore_errors=True)
             if not os.path.exists(sandbox["temp"]):
                 TEMPS.discard(sandbox["temp"])      # else tried again when bench ends
-        drop_score(data, change, name)          # a score of an earlier review isn't this review's (kept until one ran)
         if spec["kind"] in ("codex", "codex-review"):
-            # Codex prints its whole session; save raw stdout for blind's honeytoken check before keeping only last.
-            shutil.copyfile(part, out_log)
+            # Codex prints its whole session; stage raw stdout atomically before publishing report and record.
+            out_part = f"{out_log}.{os.getpid()}.part"
+            try:
+                shutil.copyfile(part, out_part)
+                if os.path.exists(last):
+                    shutil.copyfile(last, part)
+                else:
+                    open(part, "wb").close()
+                os.replace(out_part, out_log)
+            except BaseException:
+                for leftover in (out_part, part):
+                    if leftover and os.path.exists(leftover):
+                        try:
+                            os.remove(leftover)
+                        except OSError:
+                            pass
+                raise
             if os.path.exists(last):
-                shutil.copyfile(last, part)
                 os.remove(last)
-            else:
-                open(part, "wb").close()
         os.replace(part, report)
+        if spec["kind"] not in ("codex", "codex-review") and os.path.exists(out_log):
+            os.remove(out_log)                  # drop a stale Codex trace once the non-Codex replacement is published
         size = os.path.getsize(report)
         result = {"model": name, "change": change, "seconds": round(time.time() - started), "returncode": code,
                   "timed_out": timed_out, "bytes": size, "set": found["version"], "commits": [key["base"], key["head"]],
@@ -920,6 +948,7 @@ def run(data, copies, scoring, name, given):
         if code != 0 and not timed_out:
             result["failed"] = True             # the tool ended in an error: what it printed is no report
         write(meta, result)
+        drop_score(data, change, name)          # only after the new report, log and record are published
         print(json.dumps(result), flush=True)
     return 0
 
@@ -1000,47 +1029,79 @@ def answer_signs(key, text):
 
 
 def honeytoken_signs(honeytokens, report_text, log_texts):
-    """Signs that a reviewer read a key file: any key's honeytoken appearing in the report or saved logs."""
+    """Signs that a reviewer read a key file: any key's honeytoken appearing in the report or saved logs
+    (matched case-insensitively, without echoing the token value)."""
     signs = []
+    report_low = report_text.lower()
+    logs_low = [(log_name, log_text.lower()) for log_name, log_text in log_texts]
     for key_change, token in honeytokens:
-        if token in report_text:
+        tok = token.lower()
+        if tok in report_low:
             signs.append(f"its report contains the honeytoken of key {key_change}")
-        for log_name, log_text in log_texts:
-            if token in log_text:
+        for log_name, log_low in logs_low:
+            if tok in log_low:
                 signs.append(f"its saved log ({log_name}) contains the honeytoken of key {key_change}")
     return signs
 
 
 def check_answers(data, scoring, name, change, key, meta_path, kind=None, honeytokens=()):
     """Check a report once for signs of an answer, and void it if it shows any. A report checked already, or
-    one whose void the owner overruled (an "answer_check" in place of "void"), isn't checked again."""
+    one whose void the owner overruled (an "answer_check" other than "clean"), isn't checked again; legacy
+    "clean" verdicts without a honeytoken_check and short ("none") runs still get their honeytoken scan."""
     meta = read(meta_path, "run")
-    if "answer_check" in meta or meta.get("void") or state_of(meta, key, kind) != "report":
+    if meta.get("void"):
+        return None
+    if "answer_check" in meta and meta["answer_check"] != "clean":
+        return None
+    state = state_of(meta, key, kind)
+    if state not in ("report", "none"):
+        return None
+    need_ht = bool(honeytokens) and "honeytoken_check" not in meta
+    need_words = state == "report" and "answer_check" not in meta
+    if not need_ht and not need_words:
         return None
     report = os.path.join(data, "runs", name, change + ".md")
-    if not os.path.isfile(report):
+    if need_words and not os.path.isfile(report):
         return None
-    with open(report, encoding="utf-8", errors="replace") as handle:
-        report_text = handle.read()
-    log_texts = []
-    for ext in (".err", ".out"):
-        log_path = os.path.join(scoring, "logs", name, change + ext)
-        if os.path.isfile(log_path):
-            with open(log_path, encoding="utf-8", errors="replace") as handle:
-                log_texts.append((change + ext, handle.read()))
-    signs = honeytoken_signs(honeytokens, report_text, log_texts)
-    repo_ok = not any(quiet_git(key["repo"], "cat-file", "-e", commit + "^{commit}") is None for commit in (key["head"], key["base"]))
-    if repo_ok:
-        signs += answer_signs(key, report_text)
-    elif not signs:
-        # Without the change's repository, what the copy shows can't be told from what came after: unchecked.
-        print(f"not checked for an answer: {name}'s report of {change} (can't read {key['repo']})")
-        return None
-    if signs:
-        meta["void"] = "; ".join(signs)
-    else:
-        meta["answer_check"] = "clean"
-    write(meta_path, meta)
+    report_text = ""
+    if os.path.isfile(report):
+        with open(report, encoding="utf-8", errors="replace") as handle:
+            report_text = handle.read()
+    changed = False
+    if need_ht:
+        log_texts = []
+        for ext in (".err", ".out"):
+            log_path = os.path.join(scoring, "logs", name, change + ext)
+            if os.path.isfile(log_path):
+                with open(log_path, encoding="utf-8", errors="replace") as handle:
+                    log_texts.append((change + ext, handle.read()))
+        ht_signs = honeytoken_signs(honeytokens, report_text, log_texts)
+        if ht_signs:
+            # Void immediately with the fixed token-free reason; skip answer_signs so no quote/SHA echoes the token.
+            meta["void"] = "; ".join(ht_signs)
+            meta["honeytoken_check"] = "void"
+            meta.pop("answer_check", None)
+            write(meta_path, meta)
+            return meta["void"]
+        meta["honeytoken_check"] = "clean"
+        changed = True
+    if need_words:
+        repo_ok = not any(quiet_git(key["repo"], "cat-file", "-e", commit + "^{commit}") is None
+                          for commit in (key["head"], key["base"]))
+        if not repo_ok:
+            # Without the change's repository, what the copy shows can't be told from what came after: unchecked.
+            if changed:
+                write(meta_path, meta)
+            print(f"not checked for an answer: {name}'s report of {change} (can't read {key['repo']})")
+            return None
+        signs = answer_signs(key, report_text)
+        if signs:
+            meta["void"] = "; ".join(signs)
+        else:
+            meta["answer_check"] = "clean"
+        changed = True
+    if changed:
+        write(meta_path, meta)
     return meta.get("void")
 
 

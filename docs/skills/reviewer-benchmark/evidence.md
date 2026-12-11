@@ -178,6 +178,13 @@ Running three OpenCode Go models at their `max` reasoning variant on set 1.8 (16
   (reverts, fix-forwards, or user-reported bugs) alongside first-round review changes when growing the set
   (`references/set.md`, since 1.8.1).*
 
+- **Anthropic Frontier Red Team, [Containing AI agents with honeytokens](https://www.anthropic.com/research/honeytokens)**
+  (3 December 2026): unique strings planted where an agent shouldn't read, which end the model's response as
+  soon as one reaches its context. Across over 1,700 sandbox-escape scenarios, honeytokens would have stopped
+  about 93% of escapes with no false positives in sessions without an escape. → *`bench setup` plants a unique
+  `honeytoken` per key, and `bench blind` voids any review whose report or saved logs (`.err`/`.out`) contain
+  any key's token (`reviewer-benchmark 1.9.0`, lesson `L-ZFDJ`).*
+
 ## The read limits, shown (2026-11-29)
 
 With a file beside a copy and a cheap model of each host asked to read it: the forms before 1.5.0 read it on
@@ -211,6 +218,16 @@ those files was refused on both hosts, as were a file under Homebrew's prefix, a
 review runs still ran. A model asked to read the planted files refused to try on its own once
 (it took them for credentials), so the check that settled it ran a script that prints only whether each path
 could be read.
+
+## Codex's sandbox, shown (2026-12-11)
+
+Before 1.9.0, `kind: "codex"` (`codex exec`) ran with `--sandbox read-only` and without `--ignore-user-config`,
+so every run of the Set 1.11 `GPT-6.3 Astra (medium)` benchmark logged `warning: Under-development features
+enabled: chronicle` from the owner's `~/.codex/config.toml`. With 1.9.0 sharing `codex-review`'s
+`codex_sandbox_args` (`--ignore-user-config`, `--ignore-rules`, `--disable memories`, `--disable chronicle`,
+`web_search="disabled"`, `permissions.bench.filesystem`), a live probe of `bench`'s exact `codex exec` argv on
+a throwaway copy ran `git -C <copy> diff` and `git diff` cleanly with zero `config.toml`/`chronicle` warnings,
+and was denied when reading a planted file in `/tmp`, reading the fake key file, and writing into the copy.
 
 ## Left out
 
