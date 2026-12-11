@@ -2418,7 +2418,7 @@ def add_times(run_dir: str, watch: dict, tasks: dict, started: float, told: dict
     misses: list[str] = []
     repo_logs: dict = {}
     merged_times: dict[str, float] = {}
-    branches = {k: v.get("branch") for k, v in (watch.get("tasks") or {}).items() if isinstance(v, dict)}
+    branches = {k: v.get("branch") for k, v in dict_tasks(watch).items()}
 
     def other_branches(tid: str) -> set:
         return {b for k, b in branches.items() if k != tid and b}
@@ -3188,25 +3188,59 @@ def main(argv: list[str]) -> int:
         # Per-VM positive ownership by THIS run:
         # (a) declared, (b) live lease covering start, (c) vm_history / vm_claimed, (d) paths/PIDs
         self_a = vm_matches_declared(watch, vkey, raw_name, disks)
-        covering_self_live = [
-            l for l in self_live_leases
-            if (l["since"] is not None and any(s >= l["since"] - 10 for s in starts)) or self_a
-        ]
-        vm_self_holders = sorted({
-            t for l in covering_self_live for t in self_active_task_ids
-            if lease_owner_is(l["owner"], t, run_id=self_run_id, prefix=self_prefix,
-                              allow_bare=self_allow_bare, allow_legacy_prefix=self_allow_legacy)
-        })
         self_b = any(
             l["since"] is not None and any(s >= l["since"] - 10 for s in starts)
             for l in self_live_leases
         )
-        self_hist_match = any(any(h["since"] - 10 <= s <= h["until"] + 10 for s in starts) for h in self_hist_entries)
+        self_hist_covering = [
+            h for h in self_hist_entries
+            if any(h["since"] - 10 <= s <= h["until"] + 10 for s in starts)
+        ]
+        self_hist_match = bool(self_hist_covering)
+        self_hist_tasks = {
+            t for h in self_hist_covering for t in self_all_task_ids
+            if lease_owner_is(h["owner"], t, run_id=self_run_id, prefix=self_prefix,
+                              allow_bare=self_allow_bare, allow_legacy_prefix=self_allow_legacy)
+        }
         self_claimed_match = vkey in vm_claimed
         self_c = self_claimed_match or self_hist_match
         self_d = vm_matches_paths(pids, disks, procs, cwd, runs_own, self_vm_paths)
         self_direct = self_a or self_b or self_hist_match or self_d
         owned_by_self = self_direct or self_claimed_match
+
+        # Prior per-VM last-leased end (from THIS run's own leases covering THIS VM only)
+        prior_vkey_cands = []
+        if vkey in vm_last_leased_map:
+            prior_vkey_cands.append(vm_last_leased_map[vkey])
+        for h in self_active_hist_entries:
+            if self_a or any(h["since"] - 10 <= st <= h["until"] + 10 for st in starts):
+                prior_vkey_cands.append(min(t_now, h["until"]))
+        handover_cands = list(prior_vkey_cands) + [min(t_now, h["until"]) for h in self_hist_covering]
+        handover_end = max(handover_cands) if handover_cands else None
+
+        # A live self lease held by active task t covers this VM when:
+        # (1) it covers the VM's start (start >= since - 10), OR
+        # (2) this VM is declared in watch['vms'], OR
+        # (3) the same task t owned an earlier vm_history interval covering this VM's start (turn re-acquire), OR
+        # (4) this VM is Mine by direct evidence and the new lease started within VM_DEBOUNCE_S of handover_end.
+        vm_self_holders_set = set()
+        for l in self_live_leases:
+            l_tasks = [
+                t for t in self_active_task_ids
+                if lease_owner_is(l["owner"], t, run_id=self_run_id, prefix=self_prefix,
+                                  allow_bare=self_allow_bare, allow_legacy_prefix=self_allow_legacy)
+            ]
+            if not l_tasks:
+                continue
+            covers_start = l["since"] is not None and any(s >= l["since"] - 10 for s in starts)
+            same_task_reacquire = any(t in self_hist_tasks for t in l_tasks)
+            handover_within_debounce = (
+                self_direct and handover_end is not None and l["since"] is not None
+                and l["since"] <= handover_end + VM_DEBOUNCE_S
+            )
+            if covers_start or self_a or same_task_reacquire or handover_within_debounce:
+                vm_self_holders_set.update(l_tasks)
+        vm_self_holders = sorted(vm_self_holders_set)
 
         # Per-VM positive ownership by any active sibling run; instance-fresh claim check
         # prevents an old name-only claim from hiding a newer VM started later by this run.
@@ -3231,14 +3265,9 @@ def main(argv: list[str]) -> int:
         )
 
         # Per-VM debounce: ONLY from THIS run's own active-task leases covering THIS VM (never unrelated or sibling leases).
-        vkey_leased_cands = []
-        if vkey in vm_last_leased_map:
-            vkey_leased_cands.append(vm_last_leased_map[vkey])
+        vkey_leased_cands = list(prior_vkey_cands)
         if vm_self_holders:
             vkey_leased_cands.append(t_now)
-        for h in self_active_hist_entries:
-            if self_a or any(h["since"] - 10 <= st <= h["until"] + 10 for st in starts):
-                vkey_leased_cands.append(min(t_now, h["until"]))
         vkey_last_leased = max(vkey_leased_cands) if vkey_leased_cands else None
         if vkey_last_leased is not None:
             vm_last_leased_map[vkey] = round(vkey_last_leased, 1)
