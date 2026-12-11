@@ -723,9 +723,12 @@ def sc_vm_lease():
     assert len(old_l) == 1 and "no task of the run holds the vm lease" in old_l[0] and "stop it at the finish" in old_l[0], seq_lines
     assert len(new_l) == 1 and reminder.search(new_l[0]) and "V holds the vm lease" in new_l[0], seq_lines
 
-    # Re-acquire & handover (R2 Finding 17):
-    # (1) Task A started rebox under lease [t-1500, t-900], then re-acquired vm at t-200 -> "A holds the vm lease" (never leftover!)
-    # (2) Task A started handbox under lease [t-1500, t-900], then Task V took over vm at t-600 (within 10m debounce) -> "V holds the vm lease"
+    # Re-acquire, queued-leak isolation, and declared standing-VM handover (R2/R3 Finding 17):
+    # (1) Task A started rebox under lease [t-1500, t-900], then re-acquired vm at t-200 -> "A holds the vm lease"
+    # (2) Queued leak: Task A's lease for oldbox ended at t-1080, Task V acquired vm 80s later (t-1000) for newbox,
+    #     then W acquired vm 80s after V (across two ticks without clearing state), and even when A is merged ->
+    #     oldbox MUST surface as a leftover ("stop it at the finish"), never hidden behind V or W!
+    # (3) Declared standing VM (watch["vms"] = ["rebox"]): Task V taking vm holds rebox cleanly.
     t_base = time.time() - 1500
     fake.clear()
     fake.update({
@@ -741,6 +744,63 @@ def sc_vm_lease():
         }, f)
     reacq = [l for l in vm_lines() if "rebox" in l]
     assert len(reacq) == 1 and reminder.search(reacq[0]) and "A holds the vm lease" in reacq[0], reacq
+
+    # Queued leak (80s gap, V -> W without clearing state, and A merged): oldbox still surfaces as leftover
+    watch["tasks"]["W"] = {"worktree": wt, "status": "running"}
+    with open(os.path.join(vm_run, "watch.json"), "w") as f:
+        json.dump(watch, f)
+    t_q = time.time()
+    fake.clear()
+    fake.update({
+        "4000034": {"ppid": 1, "start": t_q - 1200, "args": "qemu-system-aarch64 -name oldbox -m 2048",
+                    "path": "/opt/q/bin/qemu-system-aarch64", "files": []},
+        "4000035": {"ppid": 1, "start": t_q - 990, "args": "qemu-system-aarch64 -name newbox -m 2048",
+                    "path": "/opt/q/bin/qemu-system-aarch64", "files": []},
+    })
+    save_fake()
+    os.remove(os.path.join(vm_run, "run-watch.state.json"))
+    with open(os.path.join(vm_run, "locks", "state.json"), "w") as f:
+        json.dump({
+            "leases": {"vm": [{"owner": "V", "slots": 1, "since": t_q - 1000, "expires": t_q + 600}]},
+            "vm_history": [{"owner": "A", "since": t_q - 1205, "until": t_q - 1080}],
+        }, f)
+    q1 = vm_lines()
+    assert any("oldbox" in l and "no task of the run holds the vm lease" in l and "stop it at the finish" in l for l in q1), q1
+    assert any("newbox" in l and reminder.search(l) and "V holds the vm lease" in l for l in q1), q1
+    # Second tick without deleting state: V released, W acquired within 80s -> oldbox stays reported (never "W holds")
+    with open(os.path.join(vm_run, "locks", "state.json"), "w") as f:
+        json.dump({
+            "leases": {"vm": [{"owner": "W", "slots": 1, "since": t_q - 10, "expires": t_q + 600}]},
+            "vm_history": [
+                {"owner": "A", "since": t_q - 1205, "until": t_q - 1080},
+                {"owner": "V", "since": t_q - 1000, "until": t_q - 90},
+            ],
+        }, f)
+    q2 = [l for l in vm_lines() if "oldbox" in l]
+    assert len(q2) == 1 and "W holds" not in q2[0] and "still running" in q2[0], q2
+    # Merged task A + V acquiring within 80s -> oldbox still surfaces as leftover
+    watch["tasks"]["A"]["status"] = "merged"
+    with open(os.path.join(vm_run, "watch.json"), "w") as f:
+        json.dump(watch, f)
+    os.remove(os.path.join(vm_run, "run-watch.state.json"))
+    with open(os.path.join(vm_run, "locks", "state.json"), "w") as f:
+        json.dump({
+            "leases": {"vm": [{"owner": "V", "slots": 1, "since": t_q - 1000, "expires": t_q + 600}]},
+            "vm_history": [{"owner": "A", "since": t_q - 1205, "until": t_q - 1080}],
+        }, f)
+    qm = [l for l in vm_lines() if "oldbox" in l]
+    assert len(qm) == 1 and "no task of the run holds the vm lease" in qm[0] and "stop it at the finish" in qm[0], qm
+
+    # Declared standing VM in watch["vms"]: handover from A to V shows "V holds the vm lease"
+    watch["vms"] = ["rebox"]
+    with open(os.path.join(vm_run, "watch.json"), "w") as f:
+        json.dump(watch, f)
+    fake.clear()
+    fake.update({
+        "4000033": {"ppid": 1, "start": t_base + 10, "args": "qemu-system-aarch64 -name rebox -m 2048",
+                    "path": "/opt/q/bin/qemu-system-aarch64", "files": []},
+    })
+    save_fake()
     os.remove(os.path.join(vm_run, "run-watch.state.json"))
     with open(os.path.join(vm_run, "locks", "state.json"), "w") as f:
         json.dump({
@@ -752,7 +812,7 @@ def sc_vm_lease():
     fake.clear()
     fake.update(saved_fake)
     save_fake()
-    del watch["tasks"]["A"]
+    del watch["tasks"]["A"], watch["tasks"]["W"]
     watch["vms"] = ["devbox", "builder"]
     with open(os.path.join(vm_run, "watch.json"), "w") as f:
         json.dump(watch, f)
