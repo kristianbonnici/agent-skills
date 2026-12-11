@@ -15,8 +15,9 @@ Usage:
 
   --all       take every slot of the resource (for example the whole GPU for a timing run); refused on
               the cpu, which the run's tasks share by slots, unless its "all_ok" is true in leases.json
-  --minutes   how long the lease lasts (default 20, at most the resource's max_minutes); acquiring
-              again with the same owner renews it, and a forgotten lease frees itself when it expires
+  --minutes   how long the lease lasts (default 20, clamped to the resource's max_minutes with a
+              notice on stderr when an explicit --minutes exceeds it); acquiring again with the same
+              owner renews it, and a forgotten lease frees itself when it expires
   --wait-minutes  how long to wait for a turn (default: the resource's wait_minutes, else 30)
   --run       the run directory (default: the folder above this script's folder, or $LEASE_RUN_DIR)
 
@@ -70,9 +71,12 @@ Only the first acquire waits for the owner: a renewal, and a "run" command once 
 look again. So during its turn the holder runs "check" between steps; check says the owner is back
 once the idle time drops under the resource's "owner_back_seconds" (default 30). Any input counts,
 so the holder checks at a point where it has posted no events of its own for that long. On a
-nonzero exit, stop at the next safe point, release, and acquire again later. "status" shows the
-owner's state when a resource needs it. $LEASE_IOREG replaces /usr/sbin/ioreg, for tests; status
-and the log name it when set.
+nonzero exit, stop at the next safe point, release, and acquire again later. "status" reports held
+leases, waiting owners, effective per-resource config (slots, capacity, jobs, max_minutes,
+turn_minutes, wait_minutes), per-resource queue depth and oldest waiter age, and the owner's state
+when a resource needs it. For resource "vm", state.json keeps a bounded "vm_history" (recent
+{"owner", "since", "until"} intervals, last 50 within 24h) under locks/.lock. $LEASE_IOREG replaces
+/usr/sbin/ioreg, for tests; status and the log name it when set.
 
 Exit status: 0 done; 75 the wait timed out; 76 the turn is over and others wait (the lease is
 released); 124 "run" stopped the command at the end of its lease; 127 "run" couldn't start the
@@ -123,6 +127,9 @@ READ_TIMEOUT_SECONDS = 3
 STOP_GRACE_SECONDS = 5
 LEASE_END_MARGIN_SECONDS = 2   # "run" stops its command this long before the lease runs out
 CPU = "cpu"                    # "run cpu": low priority and a cap on parallel jobs
+VM = "vm"                      # "vm": recent intervals kept in state["vm_history"] for positive ownership
+VM_HISTORY_KEEP = 50
+VM_HISTORY_MAX_AGE_SECONDS = 24 * 3600
 PS = os.environ.get("LEASE_PS") or "ps"
 CPU_NICE = 10
 DEFAULT_OWNER_HERE_SECONDS = 300
@@ -294,6 +301,47 @@ class Leases:
         with open(self.log_path, "a") as f:
             f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + line + "\n")
 
+    @staticmethod
+    def _record_vm_history(state: dict, owner: str, since: float, until: float) -> None:
+        """Records or extends a bounded vm lease interval {"owner", "since", "until"} under locks/.lock."""
+        if not owner:
+            return
+        history = state.setdefault("vm_history", [])
+        if not isinstance(history, list):
+            history = []
+            state["vm_history"] = history
+        s_val = float(since)
+        u_val = max(s_val, float(until))
+        for entry in reversed(history):
+            if (isinstance(entry, dict) and entry.get("owner") == owner
+                    and isinstance(entry.get("since"), (int, float))
+                    and not isinstance(entry.get("since"), bool)
+                    and abs(float(entry["since"]) - s_val) < 1e-6):
+                prev_u = entry.get("until")
+                if isinstance(prev_u, (int, float)) and not isinstance(prev_u, bool):
+                    entry["until"] = max(float(prev_u), u_val)
+                else:
+                    entry["until"] = u_val
+                return
+        history.append({"owner": owner, "since": s_val, "until": u_val})
+
+    @staticmethod
+    def _prune_vm_history(state: dict, now: float) -> None:
+        if "vm_history" not in state:
+            return
+        raw = state["vm_history"]
+        hist = [
+            e for e in (raw if isinstance(raw, list) else [])
+            if isinstance(e, dict) and isinstance(e.get("owner"), str) and e["owner"]
+            and isinstance(e.get("since"), (int, float)) and not isinstance(e.get("since"), bool)
+            and isinstance(e.get("until"), (int, float)) and not isinstance(e.get("until"), bool)
+            and now - float(e["until"]) <= VM_HISTORY_MAX_AGE_SECONDS
+        ]
+        if hist:
+            state["vm_history"] = hist[-VM_HISTORY_KEEP:]
+        else:
+            state.pop("vm_history", None)
+
     def locked(self, change):
         """Runs change(state, now) under an exclusive lock and saves the state."""
         os.makedirs(self.locks, exist_ok=True)
@@ -307,12 +355,22 @@ class Leases:
             now = time.time()
             leases = state.setdefault("leases", {})
             for name in list(leases):
-                leases[name] = [l for l in leases[name] if l["expires"] > now]
+                kept = []
+                for l in leases[name]:
+                    if isinstance(l, dict) and isinstance(l.get("expires"), (int, float)) and l["expires"] > now:
+                        kept.append(l)
+                    elif (name == VM and isinstance(l, dict) and isinstance(l.get("owner"), str)
+                          and isinstance(l.get("expires"), (int, float)) and not isinstance(l.get("expires"), bool)):
+                        since = l.get("since")
+                        s_val = float(since) if isinstance(since, (int, float)) and not isinstance(since, bool) else float(l["expires"])
+                        self._record_vm_history(state, l["owner"], s_val, float(l["expires"]))
+                leases[name] = kept
             waiting = state.setdefault("waiting", {})
             for key in list(waiting):
                 if waiting[key]["seen"] < now - FORGET_WAITER_SECONDS:
                     del waiting[key]
             result = change(state, now)
+            self._prune_vm_history(state, now)
             with open(self.state_path + ".new", "w") as f:
                 json.dump(state, f, indent=1)
             os.replace(self.state_path + ".new", self.state_path)
@@ -470,6 +528,8 @@ class Leases:
                     if end is not None:
                         if end - now < TURN_GRACE_SECONDS:
                             held.remove(lease)
+                            if resource == VM:
+                                self._record_vm_history(state, owner, since, now)
                             return "turn over", None
                         expires = min(expires, end)
                     if lease["slots"] < need:
@@ -481,6 +541,8 @@ class Leases:
                             return "waiting", None   # still waiting: what is held isn't renewed
                         lease["slots"] = need
                     lease["expires"] = expires
+                    if resource == VM:
+                        self._record_vm_history(state, owner, since, now)
                     waiting.pop(me, None)
                     return "held", (expires - now) / 60
             waiting.setdefault(me, {"since": now, "resource": resource})["seen"] = now
@@ -492,6 +554,8 @@ class Leases:
             if not owner_away:
                 return "ready", None
             held.append({"owner": owner, "slots": need, "expires": expires, "since": now})
+            if resource == VM:
+                self._record_vm_history(state, owner, now, now)
             del waiting[me]
             return "held", minutes
 
@@ -539,9 +603,15 @@ class Leases:
             time.sleep(max(0.2, min(POLL_SECONDS, deadline - now)))
 
     def release(self, resource: str, owner: str) -> int:
-        def drop(state, _):
+        def drop(state, now):
             held = state["leases"].get(resource, [])
-            kept = [l for l in held if l["owner"] != owner]
+            kept = []
+            for l in held:
+                if l["owner"] == owner:
+                    if resource == VM:
+                        self._record_vm_history(state, owner, l.get("since", now), now)
+                else:
+                    kept.append(l)
             state["leases"][resource] = kept
             state["waiting"].pop(f"{resource}:{owner}", None)   # a stopped waiter leaves its place too
             return len(held) - len(kept)
@@ -567,6 +637,8 @@ class Leases:
             kept = []
             for lease in state["leases"].get(resource, []):
                 if lease["owner"] == owner:
+                    if resource == VM:
+                        self._record_vm_history(state, owner, lease.get("since", now), now)
                     if prior is None:
                         continue
                     end = self.turn_end(state, resource, owner, lease.get("since", now))
@@ -592,8 +664,16 @@ class Leases:
                 mine = {"owner": owner, "slots": need, "since": now, "expires": now}
                 held.append(mine)
             mine["expires"] = max(mine["expires"], now + seconds)
+            if resource == VM:
+                self._record_vm_history(state, owner, mine.get("since", now), now)
 
         self.locked(keep)
+
+    def waiter_count(self, resource: str) -> int:
+        def count(state, _):
+            return sum(1 for w in state["waiting"].values() if w.get("resource") == resource)
+
+        return self.locked(count)
 
     def check(self, resource: str, owner: str) -> int:
         """Whether the holder may go on: 0, or why it should stop (see the exit statuses)."""
@@ -622,7 +702,42 @@ class Leases:
         return 0
 
     def status(self) -> dict:
+        config_report = {}
+        for name in sorted(self.config):
+            cap, fewer_why = self.capacity(name)
+            entry = {
+                "slots": self.slots(name),
+                "capacity": cap,
+                "jobs": self.build_jobs(name) if (name == CPU or "jobs" in self.config[name]) else None,
+                "max_minutes": self.max_minutes(name),
+                "turn_minutes": self.turn_minutes(name),
+                "wait_minutes": self.wait_minutes(name),
+            }
+            if fewer_why:
+                entry["capacity_reason"] = fewer_why
+            config_report[name] = entry
+
         def report(state, now):
+            res_names = sorted(set(self.config) | {
+                w["resource"] for w in state["waiting"].values()
+                if isinstance(w, dict) and isinstance(w.get("resource"), str)
+            })
+            queues = {}
+            for name in res_names:
+                ws = [w for w in state["waiting"].values() if isinstance(w, dict) and w.get("resource") == name]
+                if ws:
+                    oldest_s = max(0.0, now - min(float(w["since"]) for w in ws))
+                    queues[name] = {
+                        "depth": len(ws),
+                        "oldest_wait_seconds": round(oldest_s, 1),
+                        "oldest_wait_minutes": round(oldest_s / 60, 1),
+                    }
+                else:
+                    queues[name] = {
+                        "depth": 0,
+                        "oldest_wait_seconds": None,
+                        "oldest_wait_minutes": None,
+                    }
             return {
                 "leases": {
                     name: [dict(l, minutes_left=round((l["expires"] - now) / 60, 1),
@@ -631,6 +746,8 @@ class Leases:
                     if held
                 },
                 "waiting": [k for _, k in sorted((w["since"], k) for k, w in state["waiting"].items())],
+                "config": config_report,
+                "queues": queues,
             }
 
         return self.locked(report)
@@ -665,7 +782,7 @@ def command(argv: list[str], usage: int) -> int:
     parser.add_argument("resource", nargs="?")
     parser.add_argument("--owner")
     parser.add_argument("--all", action="store_true", dest="take_all")
-    parser.add_argument("--minutes", type=float, default=DEFAULT_MINUTES)
+    parser.add_argument("--minutes", type=float, default=None)
     parser.add_argument("--wait-minutes", type=float)
     parser.add_argument("--run")
     args = parser.parse_args(argv)
@@ -690,7 +807,8 @@ def command(argv: list[str], usage: int) -> int:
     if not args.owner:
         print("lease: --owner <task ID> is required", file=sys.stderr)
         return usage
-    if not math.isfinite(args.minutes) or args.minutes <= 0:
+    req_minutes = args.minutes if args.minutes is not None else DEFAULT_MINUTES
+    if not math.isfinite(req_minutes) or req_minutes <= 0:
         print("lease: --minutes must be a number above zero", file=sys.stderr)
         return usage
     if args.wait_minutes is not None and (not math.isfinite(args.wait_minutes) or args.wait_minutes < 0):
@@ -703,7 +821,8 @@ def command(argv: list[str], usage: int) -> int:
         print(f"lease: --all is refused on {args.resource}: the run's tasks share its slots, so one command"
               f" takes one slot, a timing run too (\"all_ok\": true in leases.json allows it)", file=sys.stderr)
         return usage
-    minutes = min(args.minutes, leases.max_minutes(args.resource))
+    max_mins = leases.max_minutes(args.resource)
+    minutes = min(req_minutes, max_mins)
     wait_minutes = args.wait_minutes if args.wait_minutes is not None else leases.wait_minutes(args.resource)
 
     if args.action == "release":
@@ -711,11 +830,14 @@ def command(argv: list[str], usage: int) -> int:
         return 0
     if args.action == "check":
         return leases.check(args.resource, args.owner)
-    if args.action == "acquire":
-        return leases.acquire(args.resource, args.owner, args.take_all, minutes, wait_minutes)[0]
-    if not command_args:
+    if args.action == "run" and not command_args:
         print("lease: run needs -- <command>", file=sys.stderr)
         return 2
+    if args.minutes is not None and args.minutes > max_mins:
+        print(f"lease: --minutes {args.minutes:g} exceeds {args.resource} max_minutes ({max_mins:g}); "
+              f"clamped to {max_mins:g} min", file=sys.stderr)
+    if args.action == "acquire":
+        return leases.acquire(args.resource, args.owner, args.take_all, minutes, wait_minutes)[0]
 
     class Stopped(Exception):
         pass
@@ -778,7 +900,13 @@ def command(argv: list[str], usage: int) -> int:
             try:
                 code = process.wait(timeout=wait)
             except subprocess.TimeoutExpired:
-                print(f"lease: stopped the command at the end of its {round(left, 1):g} min lease", file=sys.stderr)
+                waiters = leases.waiter_count(args.resource)
+                wait_note = f" ({waiters} {'waiter' if waiters == 1 else 'waiters'} queued for {args.resource})"
+                print(
+                    f"lease: stopped the command at the end of its {round(left, 1):g} min lease{wait_note}; "
+                    f"don't rerun whole: split it into smaller steps or run piece-wise under separate leases",
+                    file=sys.stderr,
+                )
                 end_command()
                 code = 124
             state["raise"] = False

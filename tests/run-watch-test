@@ -536,7 +536,7 @@ def sc_vm_lease():
     t0 = time.time() - 120
     fake = {
         "4000001": {"ppid": 1, "start": t0, "args": vz, "path": vz, "files": ["/Users/someone/.lume/devbox/disk.img"]},
-        "4000002": {"ppid": 1, "start": t0, "args": "qemu-system-aarch64 -name guest=builder,debug-threads=on -m 2048",
+        "4000002": {"ppid": 1, "start": t0 - 300, "args": "qemu-system-aarch64 -name guest=builder,debug-threads=on -m 2048",
                     "path": "/opt/q/bin/qemu-system-aarch64", "files": []},
     }
 
@@ -583,9 +583,13 @@ def sc_vm_lease():
     with open(os.path.join(vm_run, "watch.json"), "w") as f:
         json.dump(watch, f)
 
-    def lease_vm(owner, seconds):
+    def lease_vm(owner, seconds, since=None, history=None):
+        s_val = (t0 - 10) if since is None else since
+        payload = {"leases": {"vm": [{"owner": owner, "slots": 1, "expires": time.time() + seconds, "since": s_val}]}}
+        if history is not None:
+            payload["vm_history"] = history
         with open(os.path.join(vm_run, "locks", "state.json"), "w") as f:
-            json.dump({"leases": {"vm": [{"owner": owner, "slots": 1, "expires": time.time() + seconds, "since": time.time()}]}}, f)
+            json.dump(payload, f)
 
     env = base_env(sub, RUN_WATCH_PS=fake_ps, RUN_WATCH_LSOF=fake_lsof)
     reminder = re.compile(r": still running(, [^:]*)?$")
@@ -594,22 +598,55 @@ def sc_vm_lease():
         return [l for l in run_watch(vm_run, env) if l.startswith("vm ")]
 
     save_fake()
-    lease_vm("V", 600)   # V, running, holds the vm lease: both VMs are its own
+    # Per-VM ownership (L-ZV72): V's lease started just before devbox (t0 - 10), NOT before builder (t0 - 300).
+    # devbox is owned/leased by V (quiet reminder); unrelated builder is NOT suppressed by V's lease and is
+    # reported as diagnostic-only unowned (never "stop it at the finish").
+    lease_vm("V", 600, since=t0 - 10)
     held = vm_lines()
-    assert len(held) == 2 and all(reminder.search(l) and "V holds the vm lease" in l for l in held), held
-    lease_vm("runB-V", 600)   # a run's prefix before the task's ID is still the task
-    held = vm_lines()
-    assert len(held) == 2 and all(reminder.search(l) and "V holds the vm lease" in l for l in held), held
+    dev_l = [l for l in held if "devbox" in l]
+    bld_l = [l for l in held if "builder" in l]
+    assert len(dev_l) == 1 and reminder.search(dev_l[0]) and "V holds the vm lease" in dev_l[0], held
+    assert len(bld_l) == 1 and not reminder.search(bld_l[0]) and "unowned" in bld_l[0] and "diagnostic only" in bld_l[0] and "stop it" not in bld_l[0], held
 
-    with open(os.path.join(vm_run, "locks", "state.json"), "w") as f:   # a lease whose end can't be read holds nothing
+    # Wrong run prefix ("other-V" or "other/V") NEVER matches V; configured lease_prefix ("runB") matches runB-V and runB/V.
+    os.remove(os.path.join(vm_run, "run-watch.state.json"))
+    lease_vm("other-V", 600, since=t0 - 10)
+    wrong = [l for l in vm_lines() if "devbox" in l]
+    assert len(wrong) == 1 and "V holds the vm lease" not in wrong[0] and "unowned" in wrong[0], wrong
+    watch["lease_prefix"] = "runB"
+    with open(os.path.join(vm_run, "watch.json"), "w") as f:
+        json.dump(watch, f)
+    for good_owner in ("runB-V", "runB/V"):
+        os.remove(os.path.join(vm_run, "run-watch.state.json"))
+        lease_vm(good_owner, 600, since=t0 - 10)
+        ok = [l for l in vm_lines() if "devbox" in l]
+        assert len(ok) == 1 and reminder.search(ok[0]) and "V holds the vm lease" in ok[0], (good_owner, ok)
+    del watch["lease_prefix"]
+    with open(os.path.join(vm_run, "watch.json"), "w") as f:
+        json.dump(watch, f)
+
+    # A lease whose end can't be read holds nothing: devbox (declared in watch["vms"]) alerts as mine.
+    watch["vms"] = ["devbox", "builder"]
+    with open(os.path.join(vm_run, "watch.json"), "w") as f:
+        json.dump(watch, f)
+    os.remove(os.path.join(vm_run, "run-watch.state.json"))
+    with open(os.path.join(vm_run, "locks", "state.json"), "w") as f:
         json.dump({"leases": {"vm": [{"owner": "V", "slots": 1}]}}, f)
     assert all(not reminder.search(l) for l in vm_lines()), "a lease with no end kept the VMs quiet"
+
+    # Debounce: V's lease expired 5s ago (< 10m debounce): mine VMs stay quiet reminders, not leftovers yet.
     os.remove(os.path.join(vm_run, "run-watch.state.json"))
-    lease_vm("V", -5)   # V's lease is over: each VM still running is a leftover, said once by its name
+    lease_vm("V", -5, since=t0 - 10)
+    debounced = vm_lines()
+    assert len(debounced) == 2 and all(reminder.search(l) and "vm lease recently released" in l for l in debounced), debounced
+
+    # Past 10m debounce: each mine VM transitions to leftover once by name, then reminder on next wake.
+    os.remove(os.path.join(vm_run, "run-watch.state.json"))
+    lease_vm("V", -700, since=t0 - 760)
     first = vm_lines()
     named = {l.split(":", 1)[0] for l in first}
     assert named == {"vm 4000001 devbox", "vm 4000002 builder"}, first
-    assert all(not reminder.search(l) and "no task of the run holds the vm lease" in l for l in first), first
+    assert all(not reminder.search(l) and "no task of the run holds the vm lease" in l and "stop it at the finish" in l for l in first), first
     again = vm_lines()
     assert len(again) == 2 and all(reminder.search(l) for l in again), again
 
@@ -620,8 +657,8 @@ def sc_vm_lease():
     assert any(l.startswith("vm 4000011 devbox: still running") for l in restarted), restarted
     assert all(reminder.search(l) for l in restarted), restarted
 
-    # a merged task's lease isn't an active task's: a new VM (no name, no disk) is still said, by its program
-    lease_vm("M", 600)
+    # a merged task's lease isn't an active task's: a new VM (no name, no disk) is still said, by its program (diagnostic-only)
+    lease_vm("M", 600, since=time.time() - 60)
     fake["4000003"] = {"ppid": 1, "start": time.time() - 30, "args": "vfkit --cpus 2", "path": "/opt/v/vfkit", "files": []}
     save_fake()
     merged = vm_lines()
@@ -1691,6 +1728,8 @@ def _next_run_fixture(name):
     o_env = base_env(sub)
     o_watch = {
         "started": stamp(time.time() - 60),
+        "run": "runA",
+        "lease_prefix": "app",
         "repo": repo,
         "integration_branch": "main",
         "tasks": {"B": {"worktree": wt_a, "status": "running"}, "C": {"worktree": other_repo + "-none", "status": "running"}},
@@ -1753,9 +1792,13 @@ def sc_next_run_b():
     assert not any(l.startswith("next-run") for l in own()), "a lease whose end can't be read counts as held"
     write_leases({"leases": {"screen": ["junk", {"owner": "runA:C", "slots": 1, "expires": time.time() + 600}]}})
     assert not any(l.startswith("next-run") for l in own()), "an owner prefix ending in another separator"
-    for suffixed in ("app-C-soak", "C-soak"):
+    for suffixed in ("app-C-soak", "app/C-soak", "runA/C", "C-soak"):
         write_leases({"leases": {"screen": [{"owner": suffixed, "slots": 1, "expires": time.time() + 600}]}})
         assert not any(l.startswith("next-run") for l in own()), f"suffixed concurrent owner {suffixed} must hold next-run"
+    # Unrelated run prefix must NEVER match this run's task C (L-ZV72)
+    for foreign_owner in ("other-C", "other/C", "other:C"):
+        write_leases({"leases": {"screen": [{"owner": foreign_owner, "slots": 1, "expires": time.time() + 600}]}})
+        assert any(l.startswith("next-run") for l in own()), f"foreign owner {foreign_owner} must not block next-run"
 
 
 def sc_next_run_c():
@@ -2310,6 +2353,17 @@ def sc_watch_keys():
     assert watch_lines(dict(whole, keep_awake_pid=123)) == []
     os.remove(os.path.join(run_dir, "usage", "sampler.pid"))
     assert watch_lines(dict(whole, keep_awake_pid=123, sampler_pid=456)) == []
+    # lease_prefix / vms accepted in WATCH_KEYS; external "leases" without run or lease_prefix warns
+    refused({"vms": "devbox"}, '"vms" is a string, not an array')
+    refused({"lease_prefix": 123}, '"lease_prefix" is an integer, not a string')
+    ext_leases = os.path.join(sub, "ext-leases")
+    os.makedirs(ext_leases, exist_ok=True)
+    ext_warn = watch_lines(dict(whole, keep_awake_pid=123, sampler_pid=456, leases=ext_leases))
+    assert any('"leases" points outside the run directory' in l for l in ext_warn), ext_warn
+    assert watch_lines(dict(whole, keep_awake_pid=123, sampler_pid=456, leases=ext_leases, lease_prefix="alpha")) == []
+    assert watch_lines(dict(whole, keep_awake_pid=123, sampler_pid=456, leases=ext_leases, run="alpha-1")) == []
+    assert watch_lines(dict(whole, keep_awake_pid=123, sampler_pid=456, leases=run_dir)) == []
+    assert watch_lines(dict(whole, keep_awake_pid=123, sampler_pid=456, vms=["devbox"])) == []
     # finishing: the helpers stop and nothing half set is named, but a wrong key still is; finished: nothing
     assert watch_lines(dict(no_branch, finishing=stamp(time.time()))) == []
     assert watch_lines(dict(no_branch, finishing=stamp(time.time()), budgets={})) == [
@@ -3254,6 +3308,302 @@ def sc_cancel_cleanup():
             _stop_inner_probe(outer_entry)
 
 
+def sc_sibling_vm_and_hog():
+    """L-ZV72: 3-way per-VM ownership & unified run_owned_pids across concurrent sibling runs:
+    overlapping task IDs (alpha/A vs beta/A, alpha-A vs beta-A), active sibling VM silence,
+    vm_history TOCTOU gap, shared standing VM finish-stop suppression, unowned deferral vs
+    diagnostic-only wording (never 'stop it'), sibling hog & sibling VM hog silence, names_path
+    boundary (/x/alpha vs /x/alpha-worktrees), p['path'] matching for open -a apps reparented
+    to PID 1 with cwd=/, and stale/dead or finished sibling leak surfacing."""
+    sub = os.path.join(work, "sc-sibling-vm-hog")
+    runs_root = os.path.join(sub, "runs")
+    alpha_run = os.path.join(runs_root, "alpha-run")
+    beta_run = os.path.join(runs_root, "beta-run")
+    shared_leases = os.path.join(sub, "shared-leases")
+    bin_dir = os.path.join(sub, "bin")
+    alpha_repo = os.path.join(sub, "x", "alpha")
+    alpha_wt = os.path.join(sub, "x", "alpha-worktrees", "wt-a")
+    beta_repo = os.path.join(sub, "x", "beta")
+    beta_wt = os.path.join(sub, "x", "beta-worktrees", "wt-a")
+    for d in (alpha_run, beta_run, os.path.join(shared_leases, "locks"), bin_dir, alpha_repo, alpha_wt, beta_repo, beta_wt):
+        os.makedirs(d, exist_ok=True)
+    with open(os.path.join(shared_leases, "leases.json"), "w") as f:
+        json.dump({"cpu": {"slots": 2, "max_minutes": 15}, "vm": {"slots": 1, "max_minutes": 30}}, f)
+
+    fake_path = os.path.join(sub, "fake.json")
+    t_now = time.time()
+    t_start = t_now - 3 * 3600
+    t_vm = t_now - 900
+    fake = {}
+
+    def save_fake():
+        with open(fake_path, "w") as f:
+            json.dump(fake, f)
+
+    fake_ps = os.path.join(bin_dir, "fake-ps")
+    with open(fake_ps, "w") as f:
+        f.write(
+            f"#!{sys.executable}\n"
+            "import json, subprocess, sys, time\n"
+            f"fake = json.load(open({fake_path!r}))\n"
+            "argv = sys.argv[1:]\n"
+            "joined = ' '.join(argv)\n"
+            "if 'rss=' in joined and '-p' in argv and argv[argv.index('-p') + 1] in fake:\n"
+            "    print(3 * 1024 * 1024)\n"
+            "    sys.exit(0)\n"
+            f"out = subprocess.run([{HERMETIC_PS!r}] + argv, capture_output=True, text=True)\n"
+            "sys.stdout.write(out.stdout)\n"
+            "if argv[:1] == ['-axww']:\n"
+            "    for pid, p in fake.items():\n"
+            "        if 'lstart=' in joined:\n"
+            "            cpu = p.get('cpu', 0.0)\n"
+            "            pcpu = p.get('pcpu', 0.0)\n"
+            "            print(f\"{pid} {p['ppid']} {pcpu:.1f} {int(cpu // 60)}:{cpu % 60:05.2f} \"\n"
+            "                  f\"{time.strftime('%a %b %d %H:%M:%S %Y', time.localtime(p['start']))} {p['args']}\")\n"
+            "        elif 'comm=' in joined:\n"
+            "            print(f\"{pid} {p['path']}\")\n"
+            "sys.exit(out.returncode)\n"
+        )
+    os.chmod(fake_ps, 0o755)
+    fake_lsof = os.path.join(bin_dir, "fake-lsof")
+    with open(fake_lsof, "w") as f:
+        f.write(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            f"fake = json.load(open({fake_path!r}))\n"
+            "pid = sys.argv[sys.argv.index('-p') + 1]\n"
+            "print('p' + pid)\n"
+            "for name in fake.get(pid, {}).get('files', []):\n"
+            "    print('n' + name)\n"
+        )
+    os.chmod(fake_lsof, 0o755)
+    env = base_env(sub, RUN_WATCH_PS=fake_ps, RUN_WATCH_LSOF=fake_lsof, RUN_WATCH_HOG_MINUTES="5")
+
+    alpha_watch = {
+        "started": stamp(t_start), "run": "alpha", "lease_prefix": "alpha",
+        "repo": alpha_repo, "integration_branch": "main", "leases": shared_leases,
+        "keep_awake_pid": 4200099,
+        "tasks": {"A": {"worktree": alpha_wt, "status": "running"}},
+    }
+    beta_watch = {
+        "started": stamp(t_start), "run": "beta", "lease_prefix": "beta",
+        "repo": beta_repo, "integration_branch": "main", "leases": shared_leases,
+        "tasks": {"A": {"worktree": beta_wt, "status": "running"}},
+    }
+
+    def write_watches():
+        with open(os.path.join(alpha_run, "watch.json"), "w") as f:
+            json.dump(alpha_watch, f)
+        with open(os.path.join(beta_run, "watch.json"), "w") as f:
+            json.dump(beta_watch, f)
+
+    def write_lease_state(obj):
+        with open(os.path.join(shared_leases, "locks", "state.json"), "w") as f:
+            json.dump(obj, f)
+
+    def reset_beta_state():
+        sp = os.path.join(beta_run, "run-watch.state.json")
+        if os.path.exists(sp):
+            os.remove(sp)
+
+    # 1) Overlapping task IDs (alpha/A vs beta/A): alpha/A holds vm lease & runs a busy VM + busy build hog;
+    # beta must NOT mistake alpha/A for beta's A, must stay silent on alpha's VM AND alpha's hogs (including VM hog).
+    fake = {
+        "4200099": {"ppid": 1, "start": t_start, "args": "caffeinate -i", "path": "/usr/bin/caffeinate", "files": []},
+        "4200001": {"ppid": 1, "start": t_vm, "cpu": 860.0, "pcpu": 95.0, "args": VZ, "path": VZ,
+                    "files": ["/Users/someone/.lume/alpha-vm/disk.img"]},
+        "4200002": {"ppid": 1, "start": t_vm, "cpu": 860.0, "pcpu": 95.0,
+                    "args": f"/opt/tools/build --work {alpha_wt}/obj", "path": "/opt/tools/build", "files": []},
+        # Reparented open -a app under beta's own worktree (cwd=/, args has only bare binary name, p["path"] inside beta_wt)
+        "4200003": {"ppid": 1, "start": t_vm, "cpu": 860.0, "pcpu": 95.0,
+                    "args": "BetaApp", "path": os.path.join(beta_wt, "Build", "BetaApp.app", "Contents", "MacOS", "BetaApp"), "files": []},
+    }
+    save_fake()
+    write_watches()
+    write_lease_state({"leases": {"vm": [{"owner": "alpha/A", "slots": 1, "since": t_vm - 5, "expires": t_now + 600}]}})
+    reset_beta_state()
+    beta_out = run_watch(beta_run, env)
+    assert not any(l.startswith(("vm ", "hog ")) for l in beta_out), f"beta must be silent on alpha's VM, alpha's hog, and its own open -a app: {beta_out}"
+
+    # Also test prefix form alpha-A (never matches beta's A) and TOCTOU vm_history gap after alpha/A released vm!
+    write_lease_state({
+        "leases": {"vm": []},
+        "vm_history": [{"owner": "alpha-A", "since": t_vm - 5, "until": t_vm + 30}],
+    })
+    reset_beta_state()
+    beta_toctou = run_watch(beta_run, env)
+    assert not any(l.startswith(("vm ", "hog ")) for l in beta_toctou), f"vm_history TOCTOU gap must keep alpha's VM silent in beta: {beta_toctou}"
+
+    # 2) Shared standing VM declared in BOTH runs' watch["vms"]: finish-stop suppressed while sibling is active,
+    # and surfaced once sibling finishes!
+    alpha_watch["vms"] = ["alpha-vm"]
+    beta_watch["vms"] = ["alpha-vm"]
+    write_watches()
+    write_lease_state({"leases": {"vm": []}})
+    reset_beta_state()
+    assert not any(l.startswith("vm ") for l in run_watch(beta_run, env)), "shared standing VM must suppress finish-stop while alpha is active"
+    del alpha_watch["vms"], beta_watch["vms"]
+
+    # 3) Unowned VM: when alpha declares vm (in its own leases.json) and beta does NOT, beta stays silent;
+    # when beta also declares vm (or neither does), beta emits diagnostic-only naming alpha (NEVER 'stop it').
+    beta_own_leases = os.path.join(sub, "beta-no-vm-leases")
+    os.makedirs(os.path.join(beta_own_leases, "locks"), exist_ok=True)
+    with open(os.path.join(beta_own_leases, "leases.json"), "w") as f:
+        json.dump({"cpu": {"slots": 2}}, f)
+    beta_watch["leases"] = beta_own_leases
+    write_watches()
+    write_lease_state({"leases": {"vm": []}})
+    reset_beta_state()
+    assert not any(l.startswith("vm ") for l in run_watch(beta_run, env)), "non-VM beta must defer unowned VM to VM-declaring active sibling alpha"
+    beta_watch["leases"] = shared_leases
+    write_watches()
+    reset_beta_state()
+    unowned = [l for l in run_watch(beta_run, env) if l.startswith("vm ")]
+    assert len(unowned) == 1 and "unowned" in unowned[0] and "alpha" in unowned[0] and "diagnostic only" in unowned[0] and "stop it" not in unowned[0], unowned
+
+    # 4) names_path boundary: beta_repo is /x/beta; a foreign hog in /x/beta-worktrees/other (outside beta_wt!)
+    # must NOT be masked by beta_repo (raw substring '/x/beta' in '/x/beta-worktrees/other' used to mask it!).
+    fake["4200004"] = {"ppid": 1, "start": t_vm, "cpu": 860.0, "pcpu": 95.0,
+                       "args": f"/opt/tools/render {os.path.join(sub, 'x', 'beta-worktrees', 'other')}/job",
+                       "path": "/opt/tools/render", "files": []}
+    save_fake()
+    reset_beta_state()
+    boundary = run_watch(beta_run, env)
+    assert any(l.startswith("hog 4200004 ") for l in boundary), f"names_path boundary failed for /x/beta vs /x/beta-worktrees: {boundary}"
+
+    # 5) Stale/dead sibling (no live infra/work PIDs and mtime > 2h) AND finished sibling stop masking leaks!
+    del fake["4200099"]   # alpha's keep-awake is dead
+    del fake["4200002"]   # no live work process in alpha_wt either
+    fake["4200005"] = {"ppid": 1, "start": t_vm, "cpu": 860.0, "pcpu": 95.0,
+                       "args": f"/opt/tools/leak {alpha_repo}/cache", "path": "/opt/tools/leak", "files": []}
+    save_fake()
+    write_lease_state({"leases": {"vm": []}, "vm_history": [{"owner": "alpha/A", "since": t_vm - 5, "until": t_vm + 30}]})
+    # Make alpha's watch.json stale (> 2h old)
+    stale_t = t_now - 3 * 3600
+    os.utime(os.path.join(alpha_run, "watch.json"), (stale_t, stale_t))
+    reset_beta_state()
+    stale_out = run_watch(beta_run, env)
+    assert any(l.startswith("vm 4200001 ") and "unowned" in l and "active sibling runs" not in l for l in stale_out), f"stale sibling must not mask leaked VM: {stale_out}"
+    assert any(l.startswith("hog 4200005 ") for l in stale_out), f"stale sibling must not mask leaked hog: {stale_out}"
+
+    # Fresh mtime but finished sibling also stops masking leaks!
+    alpha_watch["finished"] = stamp(t_now - 60)
+    write_watches()
+    reset_beta_state()
+    fin_out = run_watch(beta_run, env)
+    assert any(l.startswith("vm 4200001 ") and "unowned" in l for l in fin_out), f"finished sibling must not mask VM: {fin_out}"
+    assert any(l.startswith("hog 4200005 ") for l in fin_out), f"finished sibling must not mask hog: {fin_out}"
+
+
+def sc_lease_backpressure_and_review_cue():
+    """L-7P42 CPU lease backpressure line (>= 10m waiters > slots, persisted in state) and
+    missing review.json merge cue (review*/ folders with markdown reports, skipping capture-only folders)."""
+    sub = os.path.join(work, "sc-bp-review")
+    run_dir = os.path.join(sub, "run")
+    repo = init_repo(os.path.join(sub, "repo"))
+    wt_a = os.path.join(sub, "wt-a")
+    git("worktree", "add", "-q", "-b", "task/a", wt_a, cwd=repo)
+    os.makedirs(os.path.join(run_dir, "locks"), exist_ok=True)
+    with open(os.path.join(run_dir, "leases.json"), "w") as f:
+        json.dump({"cpu": {"slots": 2, "max_minutes": 15}}, f)
+    watch = {
+        "started": stamp(time.time() - 3600),
+        "repo": repo,
+        "integration_branch": "main",
+        "tasks": {"A": {"worktree": wt_a, "branch": "task/a", "status": "running", "launched": stamp(time.time() - 1800)}},
+    }
+    with open(os.path.join(run_dir, "watch.json"), "w") as f:
+        json.dump(watch, f)
+    env = base_env(sub)
+    t_now = time.time()
+
+    def write_waiters(waiters):
+        with open(os.path.join(run_dir, "locks", "state.json"), "w") as f:
+            json.dump({"leases": {}, "waiting": waiters}, f)
+
+    # 1) <= slots waiters: silent
+    write_waiters({
+        "cpu:A": {"resource": "cpu", "since": t_now - 900, "seen": t_now},
+        "cpu:B": {"resource": "cpu", "since": t_now - 800, "seen": t_now},
+    })
+    assert not any(l.startswith("lease ") for l in run_watch(run_dir, env))
+
+    # 2) > slots waiters, but 3rd waiter arrived 2m ago (< 10m): silent, persists lease_backpressure_since
+    write_waiters({
+        "cpu:A": {"resource": "cpu", "since": t_now - 900, "seen": t_now},
+        "cpu:B": {"resource": "cpu", "since": t_now - 800, "seen": t_now},
+        "cpu:C": {"resource": "cpu", "since": t_now - 120, "seen": t_now},
+    })
+    assert not any(l.startswith("lease ") for l in run_watch(run_dir, env))
+    st = json.load(open(os.path.join(run_dir, "run-watch.state.json")))
+    assert isinstance(st.get("lease_backpressure_since"), (int, float)), st
+
+    # 3) Stale 3rd waiter (seen 30s ago > 15s) does not count -> clears backpressure state
+    write_waiters({
+        "cpu:A": {"resource": "cpu", "since": t_now - 900, "seen": t_now},
+        "cpu:B": {"resource": "cpu", "since": t_now - 800, "seen": t_now},
+        "cpu:C": {"resource": "cpu", "since": t_now - 700, "seen": t_now - 30},
+    })
+    assert not any(l.startswith("lease ") for l in run_watch(run_dir, env))
+    st = json.load(open(os.path.join(run_dir, "run-watch.state.json")))
+    assert "lease_backpressure_since" not in st, st
+
+    # 4) 3 live waiters all >= 11m old (> slots for >= 10m): emits lease cpu: backpressure line
+    write_waiters({
+        "cpu:A": {"resource": "cpu", "since": t_now - 900, "seen": t_now},
+        "cpu:B": {"resource": "cpu", "since": t_now - 800, "seen": t_now},
+        "cpu:C": {"resource": "cpu", "since": t_now - 660, "seen": t_now},
+    })
+    bp = [l for l in run_watch(run_dir, env) if l.startswith("lease ")]
+    assert len(bp) == 1 and "lease cpu: 3 waiters exceed 2 slots" in bp[0] and "hold new build-heavy launches" in bp[0], bp
+
+    # Queue drains -> silent and clears persisted state
+    write_waiters({})
+    assert not any(l.startswith("lease ") for l in run_watch(run_dir, env))
+    st = json.load(open(os.path.join(run_dir, "run-watch.state.json")))
+    assert "lease_backpressure_since" not in st, st
+
+    # 5) Missing review.json cue at merged:
+    # - review/ has finalized review.json -> OK
+    # - review-fixup/ has round-1.md and NO review.json -> flagged
+    # - review-split-2/ has round-1.md and review.json with "result": "in progress" -> flagged
+    # - review-captures/ has notes.md (non-matching capture-only folder name) -> skipped
+    # - review-2/ has only screenshot.png (no markdown reports) -> skipped
+    for rel, files in (
+        ("A/review", {"round-1.md": "ok\n", "review.json": json.dumps({"result": "passed"})}),
+        ("A/review-fixup", {"round-1-claude.md": "findings\n"}),
+        ("A/review-split-2", {"round-1-kimi.md": "findings\n", "review.json": json.dumps({"result": "in progress"})}),
+        ("A/review-captures", {"capture.md": "notes\n", "shot.png": "x"}),
+        ("A/review-2", {"shot.png": "x"}),
+    ):
+        d = os.path.join(run_dir, rel)
+        os.makedirs(d, exist_ok=True)
+        for fn, body in files.items():
+            with open(os.path.join(d, fn), "w") as fh:
+                fh.write(body)
+
+    with open(os.path.join(wt_a, "f"), "w") as f:
+        f.write("2\n")
+    git("add", "f", cwd=wt_a)
+    git("commit", "-q", "-m", "work", cwd=wt_a)
+    git("merge", "-q", "--no-ff", "task/a", "-m", "merge task/a", cwd=repo)
+
+    defer_path = os.path.join(sub, "defer.json")
+    out = run_watch(run_dir, dict(env, RUN_WATCH_DEFER_ACK=defer_path))
+    rev = [l for l in out if l.startswith("review:")]
+    assert len(rev) == 1, out
+    assert "review-fixup (missing review.json)" in rev[0], rev[0]
+    assert "review-split-2 (review.json still in progress)" in rev[0], rev[0]
+    assert "review-captures" not in rev[0] and "review-2" not in rev[0] and "review (" not in rev[0], rev[0]
+    # Preserved in RUN_WATCH_DEFER_ACK pending one-time queue until acknowledged
+    pending = json.load(open(defer_path))
+    assert any(line.startswith("review:") for _, line in pending), pending
+    ids = ",".join(oid for oid, _ in pending)
+    assert run_cmd([sys.executable, "-I", script, run_dir, "--ack-once", ids], env=env).returncode == 0
+    # Next wake after ack: silent (merge was already told)
+    assert not any(l.startswith("review:") for l in run_watch(run_dir, env))
+
+
 def main():
     term_sig = [0]
 
@@ -3293,6 +3643,8 @@ def main():
         sc_antigravity_ro,
         sc_watcher_and_finishing,
         sc_no_watch_and_often,
+        sc_sibling_vm_and_hog,
+        sc_lease_backpressure_and_review_cue,
     ]
     pool = None
     futures = {}

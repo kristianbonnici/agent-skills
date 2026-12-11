@@ -948,6 +948,99 @@ printf '%s\n' '{"cpu": {"slots": 3, "all_ok": "yes"}}' > "$run5/leases.json"
 status=0; "$lease5" acquire cpu --owner A --all > "$run5/all.out" 2>&1 || status=$?
 test "$status" -ne 0
 grep -q 'all_ok of cpu in leases.json must be true or false' "$run5/all.out"
+
+# lease (L-7P42 & L-ZV72): status reports effective config (slots, capacity, jobs, max/turn/wait_minutes)
+# and per-resource queue depth + oldest waiter age; explicit --minutes > max_minutes prints clamp notice
+# to stderr; exit 124 includes waiter count and "don't rerun whole: split it"; vm resource maintains
+# bounded vm_history (<= 50, pruned after 24h) on acquire, release, give_back, and expiry prune.
+run7="$work/run7"
+mkdir -p "$run7/bin"
+cp "$scripts/lease" "$run7/bin/lease"
+lease7="$run7/bin/lease"
+printf '%s\n' '{"cpu": {"slots": 2, "max_minutes": 10, "turn_minutes": 8, "wait_minutes": 25, "jobs": 4}, "vm": {"slots": 1, "max_minutes": 30}}' > "$run7/leases.json"
+"$lease7" acquire cpu --owner alpha/A --minutes 10 >/dev/null
+"$lease7" acquire cpu --owner alpha/B --minutes 10 >/dev/null
+"$lease7" acquire cpu --owner beta/C --wait-minutes 1 >/dev/null &
+w7=$!
+background="$background $w7"
+wait_for_status "$run7" '"cpu:beta/C"'
+"$lease7" status | python3 -I -c '
+import json, sys
+s = json.load(sys.stdin)
+cfg = s["config"]["cpu"]
+assert cfg["slots"] == 2 and cfg["capacity"] == 2 and cfg["jobs"] == 4, cfg
+assert cfg["max_minutes"] == 10.0 and cfg["turn_minutes"] == 8.0 and cfg["wait_minutes"] == 25.0, cfg
+assert s["config"]["vm"]["slots"] == 1 and s["config"]["vm"]["jobs"] is None, s["config"]["vm"]
+q = s["queues"]["cpu"]
+assert q["depth"] == 1 and isinstance(q["oldest_wait_seconds"], (int, float)) and q["oldest_wait_seconds"] >= 0, q
+assert isinstance(q["oldest_wait_minutes"], (int, float)) and q["oldest_wait_minutes"] >= 0, q
+qv = s["queues"]["vm"]
+assert qv["depth"] == 0 and qv["oldest_wait_seconds"] is None and qv["oldest_wait_minutes"] is None, qv
+'
+kill "$w7" 2>/dev/null || true
+wait "$w7" 2>/dev/null || true
+"$lease7" release cpu --owner alpha/A >/dev/null
+"$lease7" release cpu --owner alpha/B >/dev/null
+
+# --minutes clamp warning on stderr (explicit > max_minutes warns; omitted or <= max_minutes stays quiet)
+"$lease7" run cpu --owner alpha/A --minutes 25 -- true >/dev/null 2>"$run7/clamp-run.err"
+grep -q 'exceeds cpu max_minutes (10); clamped to 10 min' "$run7/clamp-run.err"
+"$lease7" acquire cpu --owner alpha/A --minutes 25 >/dev/null 2>"$run7/clamp-acq.err"
+grep -q 'exceeds cpu max_minutes (10); clamped to 10 min' "$run7/clamp-acq.err"
+"$lease7" release cpu --owner alpha/A >/dev/null
+"$lease7" run cpu --owner alpha/A -- true >/dev/null 2>"$run7/noclamp.err"
+test ! -s "$run7/noclamp.err"
+
+# exit 124 timeout guidance includes current waiter count and "don't rerun whole: split it"
+printf '%s\n' '{"cpu": {"slots": 1, "max_minutes": 10}, "vm": {"slots": 1, "max_minutes": 30}}' > "$run7/leases.json"
+status=0
+"$lease7" run cpu --owner alpha/A --minutes 0.05 -- sleep 30 >/dev/null 2>"$run7/t124.err" &
+r124=$!
+background="$background $r124"
+wait_for_status "$run7" '"owner": "alpha/A"'
+"$lease7" acquire cpu --owner beta/W --wait-minutes 0.5 >/dev/null &
+w124=$!
+background="$background $w124"
+wait_for_status "$run7" '"cpu:beta/W"'
+wait "$r124" || status=$?
+test "$status" -eq 124
+grep -q "1 waiter queued for cpu" "$run7/t124.err"
+grep -q "don't rerun whole: split it" "$run7/t124.err"
+wait "$w124" 2>/dev/null || true
+"$lease7" release cpu --owner beta/W >/dev/null
+
+# vm_history: acquire -> release, lease run -> give_back, expiry prune, 24h prune, and 50-entry cap
+"$lease7" acquire vm --owner alpha/A --minutes 5 >/dev/null
+"$lease7" release vm --owner alpha/A >/dev/null
+"$lease7" run vm --owner beta/B --minutes 5 -- true >/dev/null
+python3 -I - "$run7/locks/state.json" <<'EOF'
+import json, sys, time
+path = sys.argv[1]
+st = json.load(open(path))
+hist = st.get("vm_history")
+assert isinstance(hist, list) and [e["owner"] for e in hist] == ["alpha/A", "beta/B"], hist
+for e in hist:
+    assert e["until"] >= e["since"], e
+# Seed an expired vm lease, an old (>24h) history entry, and 60 recent entries; next status prunes & caps
+now = time.time()
+st["leases"]["vm"] = [{"owner": "gamma/G", "slots": 1, "since": now - 600, "expires": now - 10}]
+st["vm_history"] = (
+    [{"owner": "old/X", "since": now - 90000, "until": now - 87000}]
+    + [{"owner": f"bulk/{i}", "since": now - 500 + i, "until": now - 490 + i} for i in range(60)]
+)
+with open(path, "w") as f:
+    json.dump(st, f)
+EOF
+"$lease7" status >/dev/null
+python3 -I - "$run7/locks/state.json" <<'EOF'
+import json, sys
+st = json.load(open(sys.argv[1]))
+assert st["leases"].get("vm") == [], st["leases"]
+hist = st["vm_history"]
+assert len(hist) == 50, len(hist)
+assert all(e["owner"] != "old/X" for e in hist), "24h-old entry not pruned"
+assert hist[-1]["owner"] == "gamma/G", hist[-1]
+EOF
 wait_subjobs
 }
 

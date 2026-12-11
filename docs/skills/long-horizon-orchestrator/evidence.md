@@ -191,6 +191,21 @@ private records.
   finish sweep. → *settle superseded threads on the launching wake and finished no-merge tasks on the verifying wake
   once idle; record `settle pending <threadId>` on refusal so `scripts/heartbeat` mechanically surfaces unresolved
   entries as `pending settles:` until cleared.*
+- **Concurrent runs misclassified sibling VMs and builds** (2026-12): fuzzy lease-owner prefix matching allowed
+  one run's prefixed owner to match another run's overlapping task ID, all-or-nothing VM lease checks suppressed
+  unrelated VMs indiscriminately while unleased sibling VMs prompted `"stop it at the finish"`, and raw substring
+  path checks misattributed sibling processes and sibling-prefix worktrees. → *auto-discover active sibling runs
+  with liveness proofs, enforce strict `<run>/<task>` / `^<prefix>[-:]<task>($|-)` matching, persist bounded
+  `vm_history` in `locks/state.json`, classify VMs per `(vkey, name)` into Mine / Another active run's / Unowned
+  with a 10-minute debounce and diagnostic-only unowned wording, and unify boundary-safe `run_owned_pids` for `hog`.*
+- **Opaque shared CPU lease saturation and silent clamping** (2026-12): silent `--minutes` clamping and exit-124
+  timeouts without queue visibility caused tasks to rerun full build/test suites whole under CPU contention while
+  concurrent orchestrators lacked a backpressure signal. → *expose effective config and queue depth/oldest-wait age
+  in `lease status`, warn on `stderr` when explicit `--minutes` is clamped, include waiter counts and split guidance
+  on exit 124, and emit a `lease cpu:` backpressure line in `run-watch` after 10 minutes of `waiters > slots`.*
+- **Fix-up merges without finalized `review.json`** (2026-12): fix-up review folders holding markdown round reports
+  without a finalized `review.json` could be missed until after reviewer threads were settled. → *emit a one-line
+  `review:` cue in `run-watch` whenever a newly observed `merged <task>` has unfinalized `review*` markdown folders.*
 
 ### The owner's decisions
 
