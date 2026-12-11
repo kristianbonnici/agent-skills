@@ -20,16 +20,20 @@ Inputs inspected (missing optional files are recorded as coverage gaps, never fa
   - Every collected remote <run directory>/computers/<computer>/**/review*/review.json
 
 Anomaly categories:
-  - reviewer-tail       round wall-clock exceeds slowest paid reviewer by > 2.0m, or one paid
-                        reviewer took >= 3x and > 5.0m longer than the round's 2nd-slowest paid one
+  - reviewer-tail       round wall-clock exceeds slowest paid reviewer by > 2.0m (allowing up to
+                        3.5m in round 1 when an optional free reviewer was intentionally stopped
+                        under the 3m post-paid cap), or one paid reviewer took >= 3x and > 5.0m
+                        longer than the round's 2nd-slowest paid one
   - zero-yield-slot     optional/free reviewer in a >=3-paid Deep round added > 2.0m tail
-                        latency or spent >= 2.0m in a launched skipped attempt for 0 unique blockers
+                        latency or spent >= 2.0m in a launched skipped attempt for 0 unique
+                        blockers (intentional 3m post-paid-cap skips cut off at <= 3.5m past
+                        slowest paid are exempt; > 3.5m still flags)
   - gate-churn          stopped or >=3-round gate (with round-by-round blocker titles inline,
                         >=3-round same-finding blocker recurrence highlights and the round-1
                         follow-ups fixed mid-gate), non-blocker cap breach (reusing sibling
                         review-gate/scripts/review-records cap_diagnostics, including 8.23.0+
                         >3 round-1 follow-up fixes), historical extra zero-blocker round, or
-                        post-gate rework folder (review-fixup*, review-split*)
+                        post-gate rework folder (review-fix*, review-fixup*, review-split*)
   - cost-or-task-outlier  review share >= 35% of complete run/round cost, review > task cost on >= 2
                         tasks, single task > 40% of complete run/round cost (>= 3 tasks, relaunch
                         attempts merged), or single-task wall-clock outlier (> 40% of round/run
@@ -72,9 +76,22 @@ _UNSET = object()
 _REVIEW_RECORDS_CACHE: object = _UNSET
 
 REVIEW_FOLDER = re.compile(r"^review(-[A-Za-z0-9][A-Za-z0-9._-]*)?$")
-REWORK_FOLDER = re.compile(r"^review-(?:fixup|split)", re.I)
+REWORK_FOLDER = re.compile(r"^review-(?:fix(?:up)?|split)", re.I)
+ASSET_FOLDER_SUFFIX = re.compile(r"-(?:pictures|notes|captures|images|assets|screenshots)$", re.I)
+CANONICAL_GATE_FOLDER = re.compile(
+    r"^review(?:-[1-9]\d*|-(?:fix(?:up)?|split)(?:[._-]?[A-Za-z0-9][A-Za-z0-9._-]*)?)?$",
+    re.I,
+)
 GATE_ARTIFACT_FILES = frozenset({"review.json", "threads.txt", "wake.txt"})
 GATE_REPORT_FILE = re.compile(r"^(?:round|look|reply)-[A-Za-z0-9][A-Za-z0-9._-]*\.md$", re.I)
+POST_PAID_CAP_RE = re.compile(
+    r"(?:"
+    r"\b(?:drop(?:ped)?|cancel(?:led|ed)?|cut\s*off|stop(?:ped)?|end(?:ed)?|cap(?:ped)?)\b"
+    r"[^.;\n]*\b3\s*(?:m|min(?:s|utes?)?)\b[^.;\n]*\b(?:after|past)\b[^.;\n]*\bpaid\b"
+    r"|\b(?:3\s*(?:m|-?min(?:ute)?s?)\s+post[- ]paid\s+cap|post[- ]paid\s+(?:3\s*(?:m|-?min(?:ute)?s?)\s+)?cap)\b"
+    r")",
+    re.I,
+)
 STRAY_ROOT_USAGE_FILES = ("providers.jsonl", "machine.jsonl")
 RUN_OWN_FOLDERS = frozenset({"report", "stopped", "scratch", "evidence", "usage", "computers", "pictures", "bin", "locks"})
 MAX_PREV_CHAIN = 8
@@ -111,6 +128,7 @@ CATEGORY_ORDER = (
 )
 
 TAIL_THRESHOLD_MIN = 2.0
+POST_PAID_CAP_ALLOWANCE_MIN = 3.5   # 3m post-paid free-slot cap + 0.5m cancel/turn jitter
 PAID_SKEW_RATIO = 3.0
 PAID_SKEW_MIN = 5.0
 MINUTES_EPS = 1e-6   # minutes are recorded to a tenth: compare thresholds without binary float error
@@ -267,6 +285,17 @@ def classify_reviewer(name: str, provider_instance=None,
     return "other"
 
 
+def is_post_paid_cap_skip(entry: dict, tier_fn) -> bool:
+    """Whether a skipped entry represents an optional free-slot reviewer intentionally stopped
+    under the 3-minute post-paid-finish cap (e.g. 'dropped 3m after paid reviewers finished')."""
+    if entry.get("launched") is False:
+        return False
+    if tier_fn(entry) != "free":
+        return False
+    why = one_line(entry.get("why") or "")
+    return bool(why and POST_PAID_CAP_RE.search(why))
+
+
 # --- fd-anchored read-only file access & traversal -----------------------------------------------
 
 def _read_regular_fd(fd: int, max_bytes: int) -> str | None:
@@ -386,24 +415,33 @@ def _list_dir_entries(dir_fd: int) -> tuple[list[tuple[str, bool, bool]] | None,
 
 
 def _is_gate_artifact_name(name: str) -> bool:
-    """Single classifier for files that prove a review* folder is an actual review gate."""
+    """Single classifier for files that prove any review* folder is an actual review gate."""
     return name in GATE_ARTIFACT_FILES or bool(GATE_REPORT_FILE.match(name))
 
 
-def _inspect_review_folder(dir_fd: int) -> tuple[bool, bool, OSError | None]:
+def _is_canonical_gate_folder(folder_name: str) -> bool:
+    """Whether folder_name is a canonical review or rework folder (excluding asset/capture names)."""
+    return bool(CANONICAL_GATE_FOLDER.match(folder_name)) and not bool(ASSET_FOLDER_SUFFIX.search(folder_name))
+
+
+def _inspect_review_folder(dir_fd: int, folder_name: str = "") -> tuple[bool, bool, OSError | None]:
     """Check whether a candidate review* directory holds gate artifacts (review.json, threads.txt,
-    wake.txt, or round-/look-/reply-*.md files) and whether it has non-capture subdirectories."""
+    wake.txt, round-/look-/reply-*.md, or any regular .md report in a canonical gate/rework folder)
+    and whether it has non-capture subdirectories."""
     listing, err = _list_dir_entries(dir_fd)
     if err is not None or listing is None:
         return False, False, err
+    canonical_gate = _is_canonical_gate_folder(folder_name)
     has_evidence = False
     has_subdirs = False
-    for name, _is_link, is_dir in listing:
+    for name, is_link, is_dir in listing:
         if is_dir:
             if not name.startswith(".") and name.lower() != "captures":
                 has_subdirs = True
             continue
         if _is_gate_artifact_name(name):
+            has_evidence = True
+        elif canonical_gate and not is_link and not name.startswith(".") and name.lower().endswith(".md"):
             has_evidence = True
     return has_evidence, has_subdirs, None
 
@@ -484,7 +522,7 @@ def discover_review_folders(root_fd: int) -> tuple[list[dict], list[dict]]:
                         # Top-level task folder: inspect immediate children for review* gate folders.
                         scan_dir(child_fd, child_rel, None, 1)
                 elif REVIEW_FOLDER.match(name):
-                    has_evidence, has_subdirs, inspect_err = _inspect_review_folder(child_fd)
+                    has_evidence, has_subdirs, inspect_err = _inspect_review_folder(child_fd, name)
                     if inspect_err is not None:
                         issues.append({"rel": child_rel_str, "reason": f"unreadable directory ({inspect_err.strerror})"})
                     elif has_evidence:
@@ -796,8 +834,31 @@ def analyze_gate(
             if s.get("launched") is not False and is_minutes(s.get("minutes")) and float(s["minutes"]) > 0
         ]
         r_label = f"round {rkey}" if POS_INT_KEY.match(rkey) else rkey
+        paid_ref = single_round_paid_max if multi_round_paid else max_paid_bound
+        cap_skip_explains_round = (
+            r_match == 1
+            and any(
+                is_post_paid_cap_skip(s, tier)
+                and (
+                    not is_minutes(s.get("minutes"))
+                    or paid_ref is None
+                    or float(s["minutes"]) >= paid_ref - MINUTES_EPS
+                )
+                for s in skipped
+            )
+            and not any(
+                np["minutes"] is None
+                or (
+                    np["exact_minutes"]
+                    and paid_ref is not None
+                    and np["minutes"] > paid_ref + TAIL_THRESHOLD_MIN + MINUTES_EPS
+                )
+                for np in non_paid_in_round
+            )
+        )
+        tail_threshold = POST_PAID_CAP_ALLOWANCE_MIN if cap_skip_explains_round else TAIL_THRESHOLD_MIN
 
-        if stretch > TAIL_THRESHOLD_MIN:
+        if stretch > tail_threshold + MINUTES_EPS:
             extras = []
             if non_paid_in_round:
                 extras.append(
@@ -845,7 +906,7 @@ def analyze_gate(
                 },
             })
         elif multi_round_paid and (non_paid_in_round or launched_skipped) and (
-            single_round_paid_max is None or r_mins > single_round_paid_max + TAIL_THRESHOLD_MIN
+            single_round_paid_max is None or r_mins > single_round_paid_max + tail_threshold + MINUTES_EPS
         ):
             gap_key = ("tail", r_match)
             if gap_key not in attribution_gaps_seen:
@@ -1013,6 +1074,18 @@ def analyze_gate(
                         ))
 
         if deep_3paid_rounds:
+            r1_paid = [rev for rev in reviewers if 1 in rev["rounds"] and tier(rev) == "paid"]
+            r1_paid_timings = [(rev, *reviewer_round_minutes(rev, 1)) for rev in r1_paid]
+            r1_all_paid_mins = bool(r1_paid_timings) and all(m is not None for _, m, _ in r1_paid_timings)
+            r1_max_paid_bound = (
+                max(float(m) for _, m, _ in r1_paid_timings)  # type: ignore[arg-type]
+                if r1_all_paid_mins
+                else None
+            )
+            r1_exact_paid = [float(m) for _, m, ex in r1_paid_timings if ex and m is not None]
+            r1_single_round_paid_max = max(r1_exact_paid) if r1_exact_paid else None
+            r1_multi_round_paid = [rev["name"] for rev, _, ex in r1_paid_timings if not ex]
+
             for s in skipped:
                 if s.get("launched") is False:
                     continue
@@ -1021,33 +1094,79 @@ def analyze_gate(
                 if not is_minutes(s.get("minutes")):
                     continue
                 s_mins = float(s["minutes"])
-                if s_mins < SKIPPED_MIN_THRESHOLD:
-                    continue
                 canon = reviewer_key(s["name"])
                 if unique_blockers_by_canon.get(canon, 0) > 0:
                     continue
                 why = one_line(s.get("why") or "failed")
+                cap_overrun_excess: float | None = None
+                if is_post_paid_cap_skip(s, tier):
+                    if r1_max_paid_bound is None:
+                        if s_mins > POST_PAID_CAP_ALLOWANCE_MIN + MINUTES_EPS:
+                            gap_key = ("zero-yield-cap-skip-unbounded", s["name"])
+                            if gap_key not in attribution_gaps_seen:
+                                attribution_gaps_seen.add(gap_key)
+                                coverage_gaps.append((
+                                    run_round,
+                                    f"{subject} (skipped free slot): post-paid-cap free reviewer {s['name']} "
+                                    f"({fmt_min(s_mins)}) cannot be bounded because round 1 paid reviewer "
+                                    f"minutes are not recorded",
+                                ))
+                        continue
+                    excess = s_mins - r1_max_paid_bound
+                    if excess <= POST_PAID_CAP_ALLOWANCE_MIN + MINUTES_EPS:
+                        if r1_multi_round_paid and (
+                            r1_single_round_paid_max is None
+                            or s_mins > r1_single_round_paid_max + POST_PAID_CAP_ALLOWANCE_MIN + MINUTES_EPS
+                        ):
+                            gap_key = ("zero-yield-cap-skip", s["name"])
+                            if gap_key not in attribution_gaps_seen and ("tail", 1) not in attribution_gaps_seen:
+                                attribution_gaps_seen.add(gap_key)
+                                coverage_gaps.append((
+                                    run_round,
+                                    f"{subject} (skipped free slot): post-paid-cap free reviewer {s['name']} "
+                                    f"({fmt_min(s_mins)}) could not be bounded against multi-round paid "
+                                    f"reviewer(s) {', '.join(r1_multi_round_paid)} (per-round paid minutes "
+                                    f"not recorded)",
+                                ))
+                        continue
+                    cap_overrun_excess = excess
+                elif s_mins < SKIPPED_MIN_THRESHOLD:
+                    continue
+
+                if cap_overrun_excess is not None and r1_max_paid_bound is not None:
+                    bound_prefix = ">= " if r1_multi_round_paid else ""
+                    msg = (
+                        f"launched skipped free reviewer {s['name']} spent {fmt_min(s_mins)} "
+                        f"({bound_prefix}+{fmt_min(cap_overrun_excess)} past slowest paid "
+                        f"{fmt_min(r1_max_paid_bound)}; {why}) in >=3-paid Deep gate for 0 unique blockers"
+                    )
+                else:
+                    msg = (
+                        f"launched skipped free reviewer {s['name']} spent {fmt_min(s_mins)} ({why}) "
+                        f"in >=3-paid Deep gate for 0 unique blockers"
+                    )
+                det = {
+                    "task": task,
+                    "gate_folder": gate_folder,
+                    "computer": computer,
+                    "source": rel_path,
+                    "deep_3paid_rounds": deep_3paid_rounds,
+                    "skipped_reviewer": s["name"],
+                    "minutes": round(s_mins, 1),
+                    "why": why,
+                    "unique_blockers": 0,
+                }
+                if cap_overrun_excess is not None and r1_max_paid_bound is not None:
+                    det["max_paid_minutes"] = round(r1_max_paid_bound, 1)
+                    det["tail_minutes"] = round(cap_overrun_excess, 1)
                 anomalies.append({
                     "category": "zero-yield-slot",
                     "severity": "warning",
                     "round": run_round,
                     "subject": f"{subject} (skipped free slot)",
                     "source": rel_path,
-                    "message": (
-                        f"launched skipped free reviewer {s['name']} spent {fmt_min(s_mins)} ({why}) "
-                        f"in >=3-paid Deep gate for 0 unique blockers"
-                    ),
-                    "details": {
-                        "task": task,
-                        "gate_folder": gate_folder,
-                        "computer": computer,
-                        "source": rel_path,
-                        "deep_3paid_rounds": deep_3paid_rounds,
-                        "skipped_reviewer": s["name"],
-                        "minutes": round(s_mins, 1),
-                        "why": why,
-                        "unique_blockers": 0,
-                    },
+                    "message": msg,
+                    "details": det,
                 })
 
     # --- 2a. gate-churn: stopped, >=3 numbered rounds, or >=3-round same-finding blocker recurrence
@@ -2678,7 +2797,7 @@ def credit_successor_reviews(
     to_epoch,
 ) -> dict[str, str]:
     """Credit a merged task with no review record of its own when an earlier attempt it continues
-    holds a valid post-gate rework review (review-fixup*, review-split*) written after it launched.
+    holds a valid post-gate rework review (review-fix*, review-fixup*, review-split*) written after it launched.
     A successor's predecessors are the tasks it names in "replaces" (followed back MAX_PREV_CHAIN
     steps) and the tasks marked "replaced" on its own branch that launched no later than it; an
     attempt's initial review/ folder never counts, since it reviewed the attempt that was replaced.
@@ -3263,7 +3382,7 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
             "sibling review-gate/scripts/review-records unavailable; non-blocker cap checks skipped",
         ))
 
-    # Flag post-gate rework folders (review-fixup*, review-split*) per task.
+    # Flag post-gate rework folders (review-fix*, review-fixup*, review-split*) per task.
     for (computer, task, rel_src), folders in sorted(
         rework_by_task.items(), key=lambda kv: (kv[0][0] or "", kv[0][1], kv[0][2])
     ):

@@ -406,6 +406,75 @@ assert done.returncode == 0 and "this computer only" in done.stdout and "no priv
 local_id = ids(done.stdout)[0]
 assert os.path.isfile(os.path.join(work, "c", "state", "agent-skills", "skill-evolution", "lessons", local_id + ".md"))
 assert "x: local" in lessons("c", "show").stdout
+
+# Clean pipe handling: early-closing downstream reader (like `lessons show | head -n 5`) must produce
+# zero BrokenPipeError / Traceback on stderr, leave no .lock behind, still finish mutating commands
+# (add -> commit & push), and never mask a real non-EPIPE stdout write error (e.g. EBADF).
+def run_piped_head(name, cmd_args, max_lines):
+    proc = subprocess.Popen(
+        [sys.executable, "-I", script, *cmd_args],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env[name],
+    )
+    read_lines = []
+    assert proc.stdout is not None and proc.stderr is not None
+    for _ in range(max_lines):
+        line = proc.stdout.readline()
+        if not line:
+            break
+        read_lines.append(line)
+    proc.stdout.close()
+    err = proc.stderr.read()
+    proc.stderr.close()
+    rc = proc.wait(timeout=60)
+    return rc, read_lines, err
+
+# Case 1: small (< 8 KB) show & show --all & --help piped to head (hits EPIPE on final flush).
+lock_a = os.path.join(work, "a", "state", "agent-skills", "skill-evolution", ".lock")
+for cmd_args, nlines in ((["show"], 2), (["show", "--all"], 3), (["--help"], 2)):
+    rc, got_lines, err = run_piped_head("a", cmd_args, nlines)
+    assert rc == 0, (cmd_args, rc, err)
+    assert len(got_lines) == nlines, (cmd_args, got_lines)
+    assert err == "" and "Traceback" not in err and "BrokenPipeError" not in err, (cmd_args, err)
+    assert not os.path.exists(lock_a), (cmd_args, "lock left behind after broken pipe")
+
+# Case 2: large (> 16 KB, exceeding Python's stdout buffer) local show piped to head (hits EPIPE mid-loop).
+local_dir = os.path.join(work, "c", "state", "agent-skills", "skill-evolution", "lessons")
+alpha = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+for idx in range(250):
+    eid = "L-P" + alpha[(idx // 32) % 32] + alpha[idx % 32] + "Z"
+    open(os.path.join(local_dir, eid + ".md"), "w", encoding="utf-8").write(
+        f"## {eid}. skill-evolution: synthetic pipe entry {idx:03d} {'x' * 60}\n"
+        f"- Recorded: 2026-12-12\n- Status: seen\n- Incidents: 2026-12-12 run: {'y' * 60}\n"
+    )
+lock_c = os.path.join(work, "c", "state", "agent-skills", "skill-evolution", ".lock")
+for cmd_args, nlines in ((["show"], 5), (["show", "--all"], 5)):
+    rc, got_lines, err = run_piped_head("c", cmd_args, nlines)
+    assert rc == 0, (cmd_args, rc, err)
+    assert len(got_lines) == nlines, (cmd_args, got_lines)
+    assert "Traceback" not in err and "BrokenPipeError" not in err, (cmd_args, err)
+    assert not os.path.exists(lock_c), (cmd_args, "lock left behind on large piped show")
+
+# Case 3: mutating `lessons add` piped to head -n 1 still writes, commits, and pushes ALL files cleanly.
+pipe_batch = [entry("a", f"x: pipe add {i}", "- Status: seen\n- Incidents: 2026-12-12 run: ok\n") for i in range(1, 5)]
+rc, got_lines, err = run_piped_head("a", ["add", *pipe_batch], 1)
+assert rc == 0 and len(got_lines) == 1 and got_lines[0].startswith("added: L-"), (rc, got_lines, err)
+assert err == "" and "Traceback" not in err and "BrokenPipeError" not in err, err
+assert not os.path.exists(lock_a), "lock left behind after piped add"
+assert git(clone["a"], "status", "--porcelain") == ""
+assert git(clone["a"], "rev-list", "--count", "@{u}..HEAD").strip() == "0"
+shown_after_pipe = lessons("a", "show").stdout
+for i in range(1, 5):
+    assert f"x: pipe add {i}" in shown_after_pipe, (i, shown_after_pipe)
+
+# Case 4: real non-EPIPE stdout write error (writing to a read-only fd -> EBADF) is NOT masked.
+ro_path = os.path.join(work, "readonly-sink")
+open(ro_path, "w").close()
+ro_fd = os.open(ro_path, os.O_RDONLY)
+try:
+    bad_out = subprocess.run([sys.executable, "-I", script, "--help"], stdout=ro_fd, stderr=subprocess.PIPE, text=True, env=env["a"], timeout=60)
+finally:
+    os.close(ro_fd)
+assert bad_out.returncode != 0, (bad_out.returncode, bad_out.stderr)
 EOF
 
 python3 -I - "$repo_root/skills/skill-evolution/scripts/audit-run" "$work" <<'EOF'
@@ -2433,5 +2502,191 @@ for top in ({"integration": {"branch": "lho/sample-run"}}, {"run": {"branch": "l
 integ_facts(integration={"branch": "main"}, run={"branch": "lho/sample-run"})
 got = json.loads(run_audit(integ_run, "--json").stdout)
 assert [a["details"]["reason"] for a in got["anomalies"]] == ["missing_times_log_merge"], got["anomalies"]
+
+
+# 32. L-ETYL alignment: intentional 3m post-paid free-slot cap allows up to 3.5m stretch past slowest
+# paid in round 1 (exempting clean cutoffs in both reviewer-tail and zero-yield-slot, including IEEE-754
+# boundary 13.2 - 9.7), while still flagging > 3.5m overruns, round-2 stretches, paid-reviewer skips,
+# non-cap stall skips, and emitting attribution gaps when multi-round or unrecorded paid minutes prevent bounding.
+cap_run = work / "post-paid-cap-run"
+write_json(cap_run / "facts.json", {
+    "run": {"start": "2026-12-12 01:00", "end": "2026-12-12 01:40"},
+    "tasks": [
+        {"id": "DeepCap3m", "name": "Deep 3-paid clean 3m cap", "status": "merged", "launched": "2026-12-12 01:02", "ended": "2026-12-12 01:20"},
+        {"id": "DeepCap35m", "name": "Deep 3-paid exact 3.5m float boundary", "status": "merged", "launched": "2026-12-12 01:02", "ended": "2026-12-12 01:20"},
+        {"id": "DeepOver", "name": "Deep 3-paid 4m overrun past cap", "status": "merged", "launched": "2026-12-12 01:02", "ended": "2026-12-12 01:20"},
+        {"id": "StdCap3m", "name": "Standard 2-paid clean 3m cap", "status": "merged", "launched": "2026-12-12 01:02", "ended": "2026-12-12 01:20"},
+        {"id": "StdOver", "name": "Standard 2-paid 4m overrun past cap", "status": "merged", "launched": "2026-12-12 01:02", "ended": "2026-12-12 01:20"},
+        {"id": "R2Stretch", "name": "R1 clean cap but R2 unexplained +3m tail", "status": "merged", "launched": "2026-12-12 01:02", "ended": "2026-12-12 01:25"},
+        {"id": "DeepStall", "name": "Deep 3-paid non-cap stall skip", "status": "merged", "launched": "2026-12-12 01:02", "ended": "2026-12-12 01:20"},
+        {"id": "PaidCapBogus", "name": "Paid reviewer cannot use free post-paid cap", "status": "merged", "launched": "2026-12-12 01:02", "ended": "2026-12-12 01:20"},
+        {"id": "MRClean", "name": "Multi-round paid within 3.5m of single-round paid", "status": "merged", "launched": "2026-12-12 01:02", "ended": "2026-12-12 01:25"},
+        {"id": "MRGap", "name": "Multi-round paid unbounded cap skip", "status": "merged", "launched": "2026-12-12 01:02", "ended": "2026-12-12 01:25"},
+        {"id": "MROver", "name": "Multi-round paid proven overrun past gate-wide bound", "status": "merged", "launched": "2026-12-12 01:02", "ended": "2026-12-12 01:25"},
+        {"id": "NoPaidMins", "name": "Unrecorded paid minutes with post-paid cap skip", "status": "merged", "launched": "2026-12-12 01:02", "ended": "2026-12-12 01:20"},
+    ],
+})
+def three_paid(m1, m2, m3):
+    return [
+        {"name": "Codex GPT-6.2 Sol, medium", "provider_instance": "codex", "minutes": m1, "rounds": [1], "reports": ["r1-sol.md"]},
+        {"name": "Claude Opus 5.5, high", "provider_instance": "claudeAgent", "minutes": m2, "rounds": [1], "reports": ["r1-opus.md"]},
+        {"name": "Gemini 4 Neon, xhigh", "provider_instance": "antigravity", "minutes": m3, "rounds": [1], "reports": ["r1-neon.md"]},
+    ]
+write_json(cap_run / "DeepCap3m" / "review" / "review.json", base_review(
+    level="deep", round_minutes={"1": 13.0}, reviewers=three_paid(8.0, 9.0, 10.0),
+    skipped=[{"name": "DeepSeek V4.1 Flash (free)", "provider_instance": "opencode", "minutes": 13.0, "launched": True,
+              "why": "dropped 3m after paid reviewers finished"}],
+))
+write_json(cap_run / "DeepCap35m" / "review" / "review.json", base_review(
+    level="deep", round_minutes={"1": 13.2}, reviewers=three_paid(8.0, 9.0, 9.7),
+    skipped=[{"name": "GLM-5.3 Flash (free)", "provider_instance": "opencode", "minutes": 13.2, "launched": True,
+              "why": "3m post-paid cap"}],
+))
+write_json(cap_run / "DeepOver" / "review" / "review.json", base_review(
+    level="deep", round_minutes={"1": 14.0}, reviewers=three_paid(8.0, 9.0, 10.0),
+    skipped=[{"name": "DeepSeek V4.1 Flash (free)", "provider_instance": "opencode", "minutes": 14.0, "launched": True,
+              "why": "dropped 3m after paid reviewers finished"}],
+))
+write_json(cap_run / "StdCap3m" / "review" / "review.json", base_review(
+    level="standard", round_minutes={"1": 9.0},
+    reviewers=[
+        {"name": "Codex GPT-6.2 Sol, medium", "provider_instance": "codex", "minutes": 5.0, "rounds": [1], "reports": ["r1-sol.md"]},
+        {"name": "Claude Sonnet 5.5, high", "provider_instance": "claudeAgent", "minutes": 6.0, "rounds": [1], "reports": ["r1-sonnet.md"]},
+    ],
+    skipped=[{"name": "DeepSeek V4.1 Flash (free)", "provider_instance": "opencode", "minutes": 9.0, "launched": True,
+              "why": "dropped 3m after paid reviewers finished"}],
+))
+write_json(cap_run / "StdOver" / "review" / "review.json", base_review(
+    level="standard", round_minutes={"1": 10.0},
+    reviewers=[
+        {"name": "Codex GPT-6.2 Sol, medium", "provider_instance": "codex", "minutes": 5.0, "rounds": [1], "reports": ["r1-sol.md"]},
+        {"name": "Claude Sonnet 5.5, high", "provider_instance": "claudeAgent", "minutes": 6.0, "rounds": [1], "reports": ["r1-sonnet.md"]},
+    ],
+    skipped=[{"name": "DeepSeek V4.1 Flash (free)", "provider_instance": "opencode", "minutes": 10.0, "launched": True,
+              "why": "dropped 3m after paid reviewers finished"}],
+))
+write_json(cap_run / "R2Stretch" / "review" / "review.json", base_review(
+    level="standard", round_minutes={"1": 13.0, "2": 7.0},
+    reviewers=[
+        {"name": "Codex GPT-6.2 Sol, medium", "provider_instance": "codex", "minutes": 14.0,
+         "round_minutes": {"1": 10.0, "2": 4.0}, "rounds": [1, 2], "reports": ["r1.md", "r2.md"]},
+        {"name": "Claude Sonnet 5.5, high", "provider_instance": "claudeAgent", "minutes": 9.0, "rounds": [1], "reports": ["r1-s.md"]},
+    ],
+    skipped=[{"name": "DeepSeek V4.1 Flash (free)", "provider_instance": "opencode", "minutes": 13.0, "launched": True,
+              "why": "dropped 3m after paid reviewers finished"}],
+    findings=[blk(1, 1, "Fixed in R1")],
+))
+write_json(cap_run / "DeepStall" / "review" / "review.json", base_review(
+    level="deep", round_minutes={"1": 10.0}, reviewers=three_paid(8.0, 9.0, 10.0),
+    skipped=[{"name": "GLM-5.3 Flash (free)", "provider_instance": "opencode", "minutes": 5.0, "launched": True,
+              "why": "stalled (no activity at 5m pace check)"}],
+))
+write_json(cap_run / "PaidCapBogus" / "review" / "review.json", base_review(
+    level="standard", round_minutes={"1": 9.0},
+    reviewers=[
+        {"name": "Codex GPT-6.2 Sol, medium", "provider_instance": "codex", "minutes": 6.0, "rounds": [1], "reports": ["r1-sol.md"]},
+    ],
+    skipped=[{"name": "Claude Sonnet 5.5, high", "provider_instance": "claudeAgent", "minutes": 9.0, "launched": True,
+              "why": "dropped 3m after paid reviewers finished"}],
+))
+def mr_paid_reviewers(sol_total):
+    return [
+        {"name": "Codex GPT-6.2 Sol, medium", "provider_instance": "codex", "minutes": sol_total, "rounds": [1, 2], "reports": ["r1.md", "r2.md"]},
+        {"name": "Claude Opus 5.5, high", "provider_instance": "claudeAgent", "minutes": 10.0, "rounds": [1], "reports": ["r1-o.md"]},
+        {"name": "Gemini 4 Neon, xhigh", "provider_instance": "antigravity", "minutes": 9.0, "rounds": [1], "reports": ["r1-n.md"]},
+    ]
+write_json(cap_run / "MRClean" / "review" / "review.json", base_review(
+    level="deep", round_minutes={"1": 13.0, "2": 5.0}, reviewers=mr_paid_reviewers(15.0),
+    skipped=[{"name": "DeepSeek V4.1 Flash (free)", "provider_instance": "opencode", "minutes": 13.0, "launched": True,
+              "why": "dropped 3m after paid reviewers finished"}],
+    findings=[blk(1, 1, "Fixed in R1")],
+))
+write_json(cap_run / "MRGap" / "review" / "review.json", base_review(
+    level="deep", round_minutes={"1": 13.0, "2": 5.0}, reviewers=mr_paid_reviewers(15.0),
+    skipped=[{"name": "DeepSeek V4.1 Flash (free)", "provider_instance": "opencode", "minutes": 14.5, "launched": True,
+              "why": "dropped 3m after paid reviewers finished"}],
+    findings=[blk(1, 1, "Fixed in R1")],
+))
+write_json(cap_run / "MROver" / "review" / "review.json", base_review(
+    level="deep", round_minutes={"1": 19.0, "2": 5.0}, reviewers=mr_paid_reviewers(15.0),
+    skipped=[{"name": "DeepSeek V4.1 Flash (free)", "provider_instance": "opencode", "minutes": 19.0, "launched": True,
+              "why": "dropped 3m after paid reviewers finished"}],
+    findings=[blk(1, 1, "Fixed in R1")],
+))
+write_json(cap_run / "NoPaidMins" / "review" / "review.json", base_review(
+    level="deep", round_minutes={"1": 13.0},
+    reviewers=[
+        {"name": "Codex GPT-6.2 Sol, medium", "provider_instance": "codex", "rounds": [1], "reports": ["r1-sol.md"]},
+        {"name": "Claude Opus 5.5, high", "provider_instance": "claudeAgent", "rounds": [1], "reports": ["r1-opus.md"]},
+        {"name": "Gemini 4 Neon, xhigh", "provider_instance": "antigravity", "rounds": [1], "reports": ["r1-neon.md"]},
+    ],
+    skipped=[{"name": "DeepSeek V4.1 Flash (free)", "provider_instance": "opencode", "minutes": 13.0, "launched": True,
+              "why": "dropped 3m after paid reviewers finished"}],
+))
+
+cap_res = run_audit(cap_run, "--json")
+assert cap_res.returncode == 0, cap_res.stderr
+cap_data = json.loads(cap_res.stdout)
+tail_tasks = {(a["details"]["task"], a["details"]["round"]) for a in cap_data["anomalies"] if a["category"] == "reviewer-tail"}
+zy_tasks = {a["details"]["task"]: a for a in cap_data["anomalies"] if a["category"] == "zero-yield-slot"}
+assert tail_tasks == {("DeepOver", 1), ("StdOver", 1), ("R2Stretch", 2), ("PaidCapBogus", 1), ("MROver", 1)}, tail_tasks
+assert set(zy_tasks) == {"DeepOver", "DeepStall", "MROver"}, zy_tasks
+assert zy_tasks["DeepOver"]["details"]["tail_minutes"] == 4.0 and "+4m past slowest paid 10m" in zy_tasks["DeepOver"]["message"], zy_tasks["DeepOver"]
+assert zy_tasks["MROver"]["details"]["tail_minutes"] == 4.0 and ">= +4m past slowest paid 15m" in zy_tasks["MROver"]["message"], zy_tasks["MROver"]
+assert not any("MRClean/review (round 1)" in g or "MRClean/review (skipped free slot)" in g for g in cap_data["coverage_gaps"]), cap_data["coverage_gaps"]
+assert any("MRGap/review (skipped free slot)" in g and "could not be bounded" in g for g in cap_data["coverage_gaps"]), cap_data["coverage_gaps"]
+assert any("NoPaidMins/review (skipped free slot)" in g and "paid reviewer minutes are not recorded" in g for g in cap_data["coverage_gaps"]), cap_data["coverage_gaps"]
+
+
+# 33. Widened REWORK_FOLDER (`review-fix*`, `review-fixup*`, `review-split*`) and missing-review.json
+# detection across canonical gate/rework folders holding round-*.md or plain *.md reports (excluding
+# capture-only and asset folders).
+fix_run = work / "rework-fix-folder-run"
+write_json(fix_run / "facts.json", {
+    "run": {"start": "2026-12-08 01:00", "end": "2026-12-08 02:00"},
+    "tasks": [
+        {"id": "T1", "name": "Valid review-fix1 + missing review.json folders", "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:30"},
+        {"id": "P1", "name": "Replaced attempt", "status": "replaced", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:20"},
+        {"id": "P1-fix", "name": "Successor credited via review-fix1", "status": "merged", "replaces": "P1", "launched": "2026-12-08 01:22", "ended": "2026-12-08 01:45"},
+        {"id": "T3", "name": "Remote missing review.json in review-fix1", "computer": "studio-mac", "status": "merged", "launched": "2026-12-08 01:02", "ended": "2026-12-08 01:30"},
+    ],
+})
+write_json(fix_run / "T1" / "review" / "review.json", base_review())
+write_json(fix_run / "T1" / "review-fix1" / "review.json", base_review())
+write_text(fix_run / "T1" / "review-fix-2" / "round-1-sonnet.md", "# Fix-up round 1\n")
+write_text(fix_run / "T1" / "review-fixup-3" / "sonnet.md", "# Plain markdown report\n")
+write_text(fix_run / "T1" / "review-fix-4" / "captures" / "shot.png", "png-bytes")
+write_text(fix_run / "T1" / "review-fix-pictures" / "caption.md", "screenshot notes\n")
+write_json(fix_run / "P1" / "review" / "review.json", base_review(result="stopped"))
+write_json(fix_run / "P1" / "review-fix1" / "review.json", base_review(result="passed"))
+write_json(fix_run / "computers" / "studio-mac" / "T3" / "review" / "review.json", base_review())
+write_text(fix_run / "computers" / "studio-mac" / "T3" / "review-fix1" / "sonnet.md", "# Remote fix report\n")
+
+fix_res = run_audit(fix_run, "--json")
+assert fix_res.returncode == 0, fix_res.stderr
+fix_data = json.loads(fix_res.stdout)
+fix_rework = {
+    (a["details"]["computer"], a["details"]["task"]): a["details"]["rework_folders"]
+    for a in fix_data["anomalies"]
+    if a["details"].get("reason") == "post_gate_rework"
+}
+assert fix_rework == {
+    (None, "T1"): ["review-fix-2", "review-fix1", "review-fixup-3"],
+    (None, "P1"): ["review-fix1"],
+    ("studio-mac", "T3"): ["review-fix1"],
+}, fix_rework
+fix_missing = sorted(
+    a["subject"] for a in fix_data["anomalies"]
+    if a["details"].get("reason") == "missing_review_json"
+)
+assert fix_missing == [
+    "T1/review-fix-2/review.json",
+    "T1/review-fixup-3/review.json",
+    "computers/studio-mac/T3/review-fix1/review.json",
+], fix_missing
+# P1-fix is credited by P1/review-fix1/review.json (no missing_task_review_json).
+assert not any(a["details"].get("reason") == "missing_task_review_json" for a in fix_data["anomalies"]), fix_data["anomalies"]
+# Capture-only review-fix-4 and asset-suffixed review-fix-pictures are ignored.
+assert not any("review-fix-4" in a["subject"] or "review-fix-pictures" in a["subject"] for a in fix_data["anomalies"]), fix_data["anomalies"]
 EOF
 echo "skill-evolution: ok"
