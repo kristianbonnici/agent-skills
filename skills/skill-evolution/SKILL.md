@@ -18,7 +18,7 @@ Skills evolve from what actually happened to them, never on their own. You colle
   - `moved: ... L-K7QM is now L-P2WD`: two computers picked one ID; use the new one, and tell the owner if they saw the old.
   - `no private state repository` on its error output: it is using this computer's files only; say so.
   - Exit 64 with lines naming entry files: `add` refused a malformed entry (a field without its `- ` bullet, a field twice, or a status other than `proposed` or `seen`) and wrote none of them; fix each line it names and add them all again.
-  - Exit 64 with `batch has N proposed entries (cap is 3)`: `add` refused a batch with more than three `proposed` entries (`seen` entries are unlimited) and wrote none; rank by real prevented cost, keep at most the top three as `proposed`, downgrade the rest to `seen`, and rerun `add` (or pass `--allow-more` when section 4's broader-audit scope applies).
+  - Exit 64 with `batch has N proposed entries (cap is 3)`: `add` refused a batch with more than three `proposed` entries (`seen` entries are unlimited) and wrote none; rank by real prevented cost, keep at most the top three as `proposed`, downgrade the rest to `seen`, and rerun `add` (or pass `--allow-more` outside single-run reports, section 4).
   - Exit 4 (the state repository is mid-rebase or mid-merge), 75 (another run holds the lock for over a minute) or 64 (another mistake): nothing was written. Try once more; if it still fails, say what it printed and give your proposals without IDs. Never work around it with git. What an entry holds: [references/entries.md](references/entries.md).
 
 ## 2. Collect incidents
@@ -88,7 +88,7 @@ Only the owner's explicit answer about a proposal counts ("apply L-K7QM", "skip 
 
 - Change a skill without the owner's yes for that proposal.
 - Propose a change that failed section 3's 3-question kill gate (record it as `seen` instead).
-- Add more than three `proposed` entries in a single-run report, split one run's proposals across multiple `lessons add` calls to bypass the cap, or pass `--allow-more` outside section 4's broader-audit scope.
+- Add more than three `proposed` entries in a single-run report, split one run's proposals across multiple `lessons add` calls to bypass the cap, or pass `--allow-more` outside single-run reports (section 4).
 - Show more than three proposals in full at once, or propose a declined change again without new evidence.
 - Propose from something you didn't verify: read the ledger, the thread or the file.
 - Put private details in the public skills repository, or push it unasked.
