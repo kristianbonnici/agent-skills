@@ -1,5 +1,10 @@
 # disk-cleanup changelog
 
+## 2.0.2 (2026-12-12)
+
+- `scripts/scan` now accepts `DISK_CLEANUP_DISK_KB=<free_kb>:<total_kb>` (for tests) to override the volume's free and total KiB instead of reading the host disk via `shutil.disk_usage`, rejecting invalid or inconsistent values cleanly with exit 1 instead of falling back to the host volume.
+- `tests/disk-cleanup-test` now runs hermetically against synthetic disk usage so low free space on the host Mac no longer breaks `scan --due` assertions, while explicitly testing above-floor, at-floor, below-floor (`< 10%`), custom `--floor-percent`, empty/unset fallback, and invalid-override paths.
+
 ## 2.0.1 (2026-11-16)
 
 - `scripts/decisions init` and `migrate` no longer lose a decision when two rounds run at once on one computer. They hold a lock on the file's folder from reading the file until the new one is in place, so the second waits and then reads what the first wrote, and they read the file again just before replacing it: an entry added by hand in between, which takes no lock, makes them start over from the changed file. A file that keeps changing is left as it is. The review of 2.0.0 found this read-modify-write race.

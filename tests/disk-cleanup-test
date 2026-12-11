@@ -21,7 +21,7 @@ script, work = sys.argv[1], sys.argv[2]
 home = os.path.realpath(os.path.join(work, "home"))
 state = os.path.join(work, "state")
 scans = os.path.join(state, "agent-skills", "disk-cleanup", "scans")
-env = {**os.environ, "HOME": home, "XDG_STATE_HOME": state}
+env = {**os.environ, "HOME": home, "XDG_STATE_HOME": state, "DISK_CLEANUP_DISK_KB": "524288000:1048576000"}
 
 
 def fill(path, mb):
@@ -31,8 +31,9 @@ def fill(path, mb):
             handle.write(os.urandom(1024 * 1024))
 
 
-def run(*args):
-    done = subprocess.run([script, *args], capture_output=True, text=True, env=env)
+def run(*args, extra_env=None):
+    run_env = env if extra_env is None else {**env, **extra_env}
+    done = subprocess.run([script, *args], capture_output=True, text=True, env=run_env)
     assert done.returncode == 0, (args, done.stdout, done.stderr)
     return done.stdout
 
@@ -86,9 +87,13 @@ refused = f"{home}/Locked/private"
 fill(f"{refused}/blob", 1)
 os.chmod(refused, 0)
 
-# the due check before any scan
+# the due check before any scan: normal free disk answers "no scan yet"; below the default 10%
+# floor triggers low-disk first, regardless of the host Mac's real free space
 assert run("--due").startswith("due: no scan yet"), "no scan is due"
 assert not os.path.exists(scans), "the due check wrote nothing"
+low_no_scan = run("--due", extra_env={"DISK_CLEANUP_DISK_KB": "52428800:1048576000"})
+assert low_no_scan.startswith("due: 50.0 GB free, 5% of the disk, under 10%"), low_no_scan
+assert run("--due", extra_env={"DISK_CLEANUP_DISK_KB": "104857600:1048576000"}).startswith("due: no scan yet"), "at the 10% floor is not under it"
 
 os.chmod(refused, 0o700)
 before = tree()
@@ -99,6 +104,7 @@ os.chmod(refused, 0o700)
 assert tree() == before, "the scan changed nothing"
 os.chmod(refused, 0)
 
+assert "Disk: 500.0 GB free of 1000.0 GB (50%)" in first, first
 assert "Compared with: nothing, first scan" in first, first
 biggest = section(first, "Biggest folders")
 assert "~/Forgotten/copy/data" in biggest and "NEW" not in biggest, biggest
@@ -121,7 +127,10 @@ broken = section(first, "LaunchAgents")
 assert "gone.plist: /nonexistent/app/helper" in broken and "here.plist" not in broken, broken
 assert "unplugged.plist" not in broken, "a drive that isn't plugged in isn't a missing program"
 assert "~/Locked/private" in section(first, "Refused"), first
-assert os.path.exists(os.path.join(scans, f"{date.today()}.tsv")), "the scan was saved"
+saved_first = os.path.join(scans, f"{date.today()}.tsv")
+assert os.path.exists(saved_first), "the scan was saved"
+with open(saved_first) as handle:
+    assert handle.readline().strip() == "# free_kb 524288000 total_kb 1048576000"
 
 # compared with an earlier scan: new folders and growth are marked
 os.rename(os.path.join(scans, f"{date.today()}.tsv"), os.path.join(scans, f"{date.today() - timedelta(days=30)}.tsv"))
@@ -148,9 +157,32 @@ assert f"Compared with: {date.today() - timedelta(days=30)}" in third, third
 biggest = section(third, "Biggest folders")
 assert next(l for l in biggest.splitlines() if "~/Fresh/new/data" in l).endswith("NEW"), biggest
 
-assert run("--due").startswith("not due: last scan 0 days ago"), "a scan today isn't due"
+assert run("--due").startswith("not due: last scan 0 days ago, 500.0 GB free"), "a scan today isn't due"
 assert run("--due", "--days", "0").startswith("due:"), "--days is honoured"
-assert run("--due", "--floor-percent", "101").startswith("due:"), "under the floor is due"
+assert run("--due", extra_env={"DISK_CLEANUP_DISK_KB": "52428800:1048576000"}).startswith(
+    "due: 50.0 GB free, 5% of the disk, under 10%"
+), "under the default 10% floor is due even after a scan today"
+assert run("--due", extra_env={"DISK_CLEANUP_DISK_KB": "104857600:1048576000"}).startswith(
+    "not due: last scan 0 days ago, 100.0 GB free"
+), "at the 10% floor is not under it"
+assert run("--due", "--floor-percent", "60").startswith("due: 500.0 GB free, 50% of the disk, under 60%"), "--floor-percent is honoured"
+assert run("--due", "--floor-percent", "5", extra_env={"DISK_CLEANUP_DISK_KB": "52428800:1048576000"}).startswith(
+    "not due: last scan 0 days ago, 50.0 GB free"
+), "at a lowered --floor-percent is not due"
+assert run("--due", extra_env={"DISK_CLEANUP_DISK_KB": "0:1048576000"}).startswith(
+    "due: 0.0 GB free, 0% of the disk, under 10%"
+), "0 free KiB is valid and under the floor"
+# empty or unset DISK_CLEANUP_DISK_KB reads the real volume (floor 101% is always due, whatever the host disk has)
+assert run("--due", "--floor-percent", "101", extra_env={"DISK_CLEANUP_DISK_KB": ""}).startswith("due:"), "empty override uses real volume"
+real_env = {k: v for k, v in env.items() if k != "DISK_CLEANUP_DISK_KB"}
+done = subprocess.run([script, "--due", "--floor-percent", "101"], capture_output=True, text=True, env=real_env)
+assert done.returncode == 0 and done.stdout.startswith("due:"), done
+# bad overrides are refused cleanly without falling back to the host volume (for both --due and full scan)
+for bad in ("not-a-pair", "100", "100:0", "200:100", "-1:100", "100:200:300", " "):
+    done = subprocess.run([script, "--due"], capture_output=True, text=True, env={**env, "DISK_CLEANUP_DISK_KB": bad})
+    assert done.returncode == 1 and "DISK_CLEANUP_DISK_KB" in done.stderr and "Traceback" not in done.stderr, (bad, done)
+done = subprocess.run([script], capture_output=True, text=True, env={**env, "DISK_CLEANUP_DISK_KB": "bad"})
+assert done.returncode == 1 and "DISK_CLEANUP_DISK_KB" in done.stderr and "Traceback" not in done.stderr, done
 
 # only the last 12 scans stay
 for days in range(40, 60):
