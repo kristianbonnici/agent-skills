@@ -2,8 +2,9 @@
 
 ## 2.0.2 (2026-12-12)
 
-- `scripts/scan` now accepts `DISK_CLEANUP_DISK_KB=<free_kb>:<total_kb>` (for tests) to override the volume's free and total KiB instead of reading the host disk via `shutil.disk_usage`, rejecting invalid or inconsistent values cleanly with exit 1 instead of falling back to the host volume.
+- `scripts/scan` now accepts `DISK_CLEANUP_DISK_KB=<free_kb>:<total_kb>` (for tests) to override the volume's free and total KiB instead of reading the host disk via `shutil.disk_usage`, rejecting invalid or inconsistent values cleanly with exit 1 instead of falling back to the host volume, and guards against `total == 0` division when computing free percentage.
 - `tests/disk-cleanup-test` now runs hermetically against synthetic disk usage so low free space on the host Mac no longer breaks `scan --due` assertions, while explicitly testing above-floor, at-floor, below-floor (`< 10%`), custom `--floor-percent`, empty/unset fallback, and invalid-override paths.
+- **Review (Deep, 1 round, blockers 0; Antigravity Claude Opus 5.5 at high, Antigravity Claude Sonnet 5.5 at high, Gemini 4 Neon at extra high, with Codex short; 5.9m total):** 0 blockers; fixed a docstring exit-code nit in `scripts/scan`; left open: 1 follow-up (asserting the empty/unset `DISK_CLEANUP_DISK_KB` fallback differs from the synthetic override in `tests/disk-cleanup-test`) and 3 minor nits (first UTF-8 loop in `tests/sync-schedule-test` not exceeding 3 backups before the `01:09` future-backup check, `-100` count check not distinguishing `%06d` from `%02d`, and not annotating synthetic output when `DISK_CLEANUP_DISK_KB` is set).
 
 ## 2.0.1 (2026-11-16)
 
