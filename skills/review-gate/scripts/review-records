@@ -329,7 +329,7 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False):
             if isinstance(reviewer["round_minutes"], dict) and reviewer["round_minutes"]:
                 has_timing = True
         if checks_827 and not is_in_progress and reviewer["name"] in rev_rounds_map:
-            non_reply = [r for r in rev_rounds_map[reviewer["name"]] if r != "reply"]
+            non_reply = [r for r in rev_rounds_map[reviewer["name"]] if r != "reply" and valid_round_key(str(r))]
             if len(non_reply) >= 2:
                 required_keys = {str(r) for r in non_reply}
                 rrm = reviewer.get("round_minutes")
@@ -406,7 +406,7 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False):
                     '(required from review-gate 8.27.0 when finalized with timing)'
                 )
         else:
-            expected_passes = {str(r) for rs in rev_rounds_map.values() for r in rs if r != "reply"}
+            expected_passes = {str(r) for rs in rev_rounds_map.values() for r in rs if r != "reply" and valid_round_key(str(r))}
             missing = sorted(expected_passes - set(rm), key=round_key_sort)
             if missing:
                 problems.append(
@@ -522,17 +522,13 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False):
             if answers.setdefault(asked_of, finding["reply"]) != finding["reply"]:
                 problems.append(f"{where}: finding {finding['id']} has another reply from the same reviewer in "
                                 f"round {finding['round']}: ask once, and record that one answer")
+    _, cycle_nodes = resolve_recurrence_graph(rec_of_map)
     for fid in sorted(rec_of_map):
         target = rec_of_map[fid]
         if not has_prior and target not in seen_ids:
             problems.append(f'finding {fid}: "recurrence_of" #{target} isn\'t a finding ID in this record')
-        visited, cur = {fid}, target
-        while cur in rec_of_map:
-            if cur in visited:
-                problems.append(f'finding {fid}: "recurrence_of" forms a cycle')
-                break
-            visited.add(cur)
-            cur = rec_of_map[cur]
+        if fid in cycle_nodes:
+            problems.append(f'finding {fid}: "recurrence_of" forms a cycle')
     if record.get("result") == "passed":
         for finding_id in sorted(i for i, tag in tag_of.items() if tag == "blocker" and not latest[i][1]):
             problems.append(f'finding {finding_id} is a blocker with no "commit" in round {latest[finding_id][0]}, '
@@ -608,6 +604,29 @@ def finding_look_labels(finding, rev_rounds, rev_numbered, numbered_set):
     return tuple(dict.fromkeys(candidates))
 
 
+def resolve_recurrence_graph(edges):
+    """Resolve each node's chain root and cycle membership in O(N) iterative time (no recursion)."""
+    state, roots, cycle_nodes = {}, {}, set()
+    for start in sorted(edges):
+        if state.get(start, 0) != 0:
+            continue
+        path, cur = [], start
+        while cur in edges and state.get(cur, 0) == 0:
+            state[cur] = 1
+            path.append(cur)
+            cur = edges[cur]
+        if (cur in edges and state.get(cur, 0) == 1) or cur in cycle_nodes:
+            for node in path:
+                cycle_nodes.add(node)
+                state[node] = 2
+        else:
+            root = roots.get(cur, cur)
+            for node in path:
+                roots[node] = root
+                state[node] = 2
+    return roots, cycle_nodes
+
+
 def strip_trailing_slash(path):
     name = path
     while len(name) > 1 and (name.endswith("/") or name.endswith("/.")):
@@ -616,39 +635,35 @@ def strip_trailing_slash(path):
 
 
 def resolve_prior_dir(prior, folder):
-    """Resolve record['prior'] relative to folder without following symlinks on the traversed path."""
+    """Resolve record['prior'] relative to folder without following symlinks on any traversed component."""
     cleaned = strip_trailing_slash(prior.strip())
     base_abs = os.path.abspath(folder)
     if os.path.isabs(cleaned):
-        try:
-            mode = os.lstat(cleaned).st_mode
-        except (FileNotFoundError, NotADirectoryError):
-            return None, f'"prior" folder "{one_line(prior)}" doesn\'t exist'
-        except (OSError, ValueError) as error:
-            return None, f'"prior" folder "{one_line(prior)}" can\'t be read ({error.__class__.__name__})'
-        if stat.S_ISLNK(mode):
-            return None, f'"prior" folder "{one_line(prior)}" is a link'
-        if not stat.S_ISDIR(mode):
-            return None, f'"prior" folder "{one_line(prior)}" isn\'t a folder'
-        return cleaned, None
-
-    if "/" not in cleaned and "\\" not in cleaned and RECORD_FOLDER.match(cleaned):
+        base_parts = [p for p in base_abs.split("/") if p]
+        raw_parts = [p for p in cleaned.split("/") if p and p != "."]
+        shared = 0
+        while (shared < len(base_parts) and shared < len(raw_parts)
+               and raw_parts[shared] == base_parts[shared]):
+            shared += 1
+        cur = "/" + "/".join(base_parts[:shared]) if shared else "/"
+        parts = raw_parts[shared:]
+    elif "/" not in cleaned and "\\" not in cleaned and RECORD_FOLDER.match(cleaned):
         sibling = os.path.join(os.path.dirname(base_abs), cleaned)
         child = os.path.join(base_abs, cleaned)
         if os.path.lexists(sibling) and not os.path.lexists(child):
-            try:
-                mode = os.lstat(sibling).st_mode
-            except (OSError, ValueError) as error:
-                return None, f'"prior" folder "{one_line(prior)}" can\'t be read ({error.__class__.__name__})'
-            if stat.S_ISLNK(mode):
-                return None, f'"prior" folder "{one_line(prior)}" is a link'
-            if not stat.S_ISDIR(mode):
-                return None, f'"prior" folder "{one_line(prior)}" isn\'t a folder'
-            return sibling, None
+            cur, parts = os.path.dirname(base_abs), [cleaned]
+        else:
+            cur, parts = base_abs, [cleaned]
+    else:
+        raw_parts = [p for p in cleaned.split("/") if p and p != "."]
+        cur, idx = base_abs, 0
+        while idx < len(raw_parts) and raw_parts[idx] == "..":
+            cur = os.path.dirname(cur)
+            idx += 1
+        parts = raw_parts[idx:]
 
-    cur = base_abs
-    for part in cleaned.split("/"):
-        if not part or part == ".":
+    for part in parts:
+        if part == ".":
             continue
         if part == "..":
             cur = os.path.dirname(cur)
@@ -716,6 +731,14 @@ def load_prior_blockers(record, folder):
         cur_rec, cur_folder = prior_rec, prior_dir
     if not problems:
         cur_ids = {f["id"] for f in record["findings"]}
+        if all_prior_ids:
+            max_prior_id = max(all_prior_ids)
+            for fid in sorted(cur_ids):
+                if fid <= max_prior_id:
+                    problems.append(
+                        f'finding {fid}: "id" overlaps prior gate IDs (max #{max_prior_id}); '
+                        f'number findings in a "prior"-linked gate from #{max_prior_id + 1} up and link recurrences via "recurrence_of"'
+                    )
         known = cur_ids | all_prior_ids
         checked = set()
         for finding in record["findings"]:
@@ -812,19 +835,10 @@ def cap_diagnostics(record, prior_blockers=None):
             else:
                 slot["numbered"] = True
 
-    def chain_ids(fid):
-        chain, seen_c, cur = [fid], {fid}, fid
-        while cur in recurrence_parent:
-            nxt = recurrence_parent[cur]
-            if nxt in seen_c:
-                break
-            seen_c.add(nxt)
-            chain.append(nxt)
-            cur = nxt
-        return chain
+    roots, _ = resolve_recurrence_graph(recurrence_parent)
 
     def chain_root(fid):
-        return chain_ids(fid)[-1]
+        return roots.get(fid, fid)
 
     round1_has_blocker = 1 in numbered_set and bool(numbered_blockers.get(1))
 
@@ -968,12 +982,30 @@ def cap_diagnostics(record, prior_blockers=None):
                 "verify they aren't variants of one root cause"
             )
 
-    # Guard 3: blocker recurring from a prior stopped gate.
+    # Guard 3: blocker recurring from a prior stopped gate (explicit recurrence_of link only; O(N) memoized).
     prior_recurring = []
     if prior_blockers:
         prior_map = prior_blockers if isinstance(prior_blockers, dict) else {fid: "prior gate" for fid in prior_blockers}
+        prior_hit = {}
         for fid in sorted(all_blocker_ids):
-            matched = next((anc for anc in chain_ids(fid) if anc in prior_map), None)
+            parent = recurrence_parent.get(fid)
+            if parent is None:
+                continue
+            path, seen_p, cur, matched = [], set(), parent, None
+            while cur is not None:
+                if cur in prior_hit:
+                    matched = prior_hit[cur]
+                    break
+                if cur in prior_map:
+                    matched = cur
+                    break
+                if cur in seen_p:
+                    break
+                seen_p.add(cur)
+                path.append(cur)
+                cur = recurrence_parent.get(cur)
+            for node in path:
+                prior_hit[node] = matched
             if matched is not None:
                 prior_recurring.append({"id": fid, "prior_id": matched, "prior": prior_map[matched]})
 
