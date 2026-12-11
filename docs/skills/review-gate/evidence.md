@@ -899,6 +899,14 @@ Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers
 
 → *review-gate 8.26.0 (owner, 2026-12-10, `L-SDM4`).*
 
+## Post-paid free-slot cap, machine-checkable stop causes, and fix-up completeness (2026-12-12, L-ETYL, L-597R)
+
+- **3-minute post-paid-finish cap on optional free-slot reviewers (`L-ETYL`):** even after 8.23.0 stopped refilling an optional free slot on failure past paid completion (`L-WEMZ`), an optional free-timed model (`DeepSeek`/`GLM` flash or `Haiku`) that stayed slow or silent after every required paid reviewer had reported still held rounds open until its 15–20m deadline or 10m stall check, while benchmark and production data already showed optional free slots add near-zero unique blockers on top of required paid coverage (`L-3MGS` above). Anchoring a 3-minute post-paid-finish cutoff once at least one paid report is delivered and every required paid reviewer (including late replacements and supplemental passes) has reported — while authors immediately verify paid findings and never apply the cap to `Kimi K3.1 Pro (Go)` (paid-timed), Light, or required same-family fallbacks, and never count the cutoff toward 2-stall demotion — bounds free-slot tail latency without sacrificing cross-family coverage.
+- **Machine-checkable stop causes and new-ID recurring blocker tracking (`L-597R`):** multi-round gates that stopped on non-convergence still lacked a machine-readable stop class in `check-next` and handoffs, ran `check-next` only after coding round 2+ fixes (leaving unreviewed commits on stopping gates), and could evade same-ID 3-round tracking whenever mutated variants of a recurring defect received fresh finding IDs or persisted across a fix-up gate. Adding stable `STOP [<class>]: ...` tags and `--json` output to `check-next`, printing `*Stopped: <cause>.*` in `table` on `"result": "stopped"`, running `check-next` right after tagging round 2+ findings and before coding fixes, and combining explicit `"recurrence_of"` chains, per-`area` `>= 2` non-decreasing transition checks (with a non-stopping advisory on 3+ consecutive strictly decreasing rounds in one area so converging single-area diffs never false-stop), and `"prior"` stopped-gate recurrence checks makes convergence stops mechanical and auditable.
+- **Version-gated `8.27.0` record completeness and rework folder discovery:** widening `RECORD_FOLDER` to include named rework folders (`review-fix*`, `review-fixup*`, `review-split*`) aligns `totals` and `hotspots` with how fix-up and split gates are recorded, and gating required record-level `round_minutes` (when finalized with timing), multi-pass per-reviewer `round_minutes`, and blocker `area` to `gate >= 8.27.0` closes audit coverage gaps on new gates while keeping every historical `< 8.27.0` record readable.
+
+→ *review-gate 8.27.0 (owner, 2026-12-12, `L-ETYL` and `L-597R`).*
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change:
