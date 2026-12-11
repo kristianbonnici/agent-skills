@@ -179,9 +179,10 @@ private records.
 - **Whole-diff fix-up looks failed to converge** (2026-12): sending every incremental fix-up to a fresh whole-diff
   look repeatedly surfaced unrelated findings across large branches, so 0 of 7 fix-ups converged in a recent
   run. → *scope incremental fix-up looks to everything since the last reviewed head plus all open findings
-  (reserving whole-diff fresh looks strictly for when the fix-up itself splits or implements a pre-recorded
-  `approach changed` replacement architecture), with one extra scoped re-review round for 1–2 surgical residual
-  blockers inside the two-fix-up hard cap.*
+  (reserving whole-diff fresh looks for when the fix-up itself splits, implements a pre-recorded `approach changed`
+  replacement architecture, or lacks a verified ancestor anchor SHA — including an amended first-look commit), with
+  one extra scoped re-review round for 1–2 new, non-recurring surgical residual blockers inside the two-fix-up hard
+  cap.*
 - **Blocking question tools after approval** (2026-12): global instructions about calling a question tool when
   blocked could stall an unattended orchestrator thread mid-run. → *explicitly ban calling blocking question tools
   (`AskUserQuestion`, OrbOS `ask`, `request_user_input`) from the orchestrator thread after approval; tasks needing
@@ -219,7 +220,8 @@ private records.
   loops. → *declare an Environment-specific checks boundary table in the contract with hard billed-CI caps (default
   2–3 runs, final run budgeted first), run unbilled local VM checks early on boundary-touching heads or wave ends,
   coalesce billed CI to one canary after the first boundary-touching merge, reproduce failures locally/in VM before
-  pushing a fix, and skip at finish when no boundary-touching commit landed since green.*
+  pushing a fix, and skip at finish only when the recorded tested SHA covers every boundary-touching commit on the
+  integration head.*
 - **Shared CPU saturation and long leased suites** (2026-12): concurrent runs inflating `cpu.slots` or rerunning
   whole suites after exit-124 timeouts amplified queue starvation. → *keep `cpu.slots` hardware-sized, cap combined
   build-heavy concurrency across active runs at `<= 2 × cpu.slots` while honoring `lease cpu:` backpressure, and run
