@@ -32,15 +32,17 @@ nothing in the copy names the key's repository or its commits. It only reads the
 
 run: has one model review each change it has no review of, one at a time, read-only, from the copy's
 folder, with the review gate's brief. A model with "paid" gets no time line in its brief. The reviewer's
-environment names neither the data folder nor the change's repository, and claude, opencode and agy are
-limited to reading the copy; codex and a command can still read the rest of the computer. claude-review and
+environment names neither the data folder nor the change's repository; claude, opencode and agy are
+limited to reading the copy, and codex runs under the same allow-list sandbox and config/memory isolation
+as codex-review (only a command model can still read the rest of the computer). claude-review and
 codex-review run a host's own review tool as it ships (Claude Code's /code-review at the model's "effort",
-codex exec review --commit), with no brief of ours. Each runs in its host's sandbox, which reads the system's
-folders the account can't write to (not Homebrew's prefix or /usr/local), the command line tools Apple's git
-is pinned to, the copy and (Claude Code) a temp folder of its own, and refuses the rest: the home folder, the
-data folder, the change's repository, the other copies, the scoring folder and the shared temp folders. It
-writes nothing and reaches no network; either may run the copy's code under it, and Codex runs without the
-owner's configuration and memories. A review tool's review saved under another sandbox is run again. The report is
+codex exec review --commit), with no brief of ours. Each sandboxed kind (codex, claude-review, codex-review)
+runs in its host's allow-list sandbox, which reads the system's folders the account can't write to (not
+Homebrew's prefix or /usr/local), the command line tools Apple's git is pinned to, the copy and (Claude Code)
+a temp folder of its own, and refuses the rest: the home folder, the data folder, the change's repository,
+the other copies, the scoring folder and the shared temp folders. It writes nothing and reaches no network;
+Codex runs without the owner's configuration, rules, memories, chronicle or web search. A review saved with a
+sandbox revision other than SANDBOX_RULE (or a review tool's with none) is run again. The report is
 saved as it came, with how long it took, how it ended and an id of its own. A review that passes its
 minutes is stopped and recorded as timed out, and the run goes on. One whose tool ends in an error (a limit,
 a login) is recorded as failed, whatever it printed, and run again by the next run. So is a review of other
@@ -49,11 +51,12 @@ dropped. A review that blind voided isn't run again. Stopping bench stops the re
 models.json.
 
 blind: first checks each of those models' reports it hasn't checked yet for signs that it used an answer:
-ten words in a row of the key's title or case or of a fix commit's message that the copy's own files
-don't hold (for initial key defects — first review round or post-merge outcome; a defect added from a run's
-report is left out), or the name of a commit of the change's repository that the
-copy doesn't show. Such a report is voided: the reason goes in its run's .json ("void"), and it is neither
-scored nor counted. One whose change's repository can't be read is left unchecked, and said so. A clean
+any key's honeytoken in the report or saved reviewer logs (.err/.out), ten words in a row of the key's title
+or case or of a fix commit's message that the copy's own files don't hold (for initial key defects — first
+review round or post-merge outcome; a defect added from a run's report is left out), or the name of a commit
+of the change's repository that the copy doesn't show. Such a report is voided: the reason goes in its run's
+.json ("void"), and it is neither scored nor counted. One whose change's repository can't be read is left
+unchecked (unless a honeytoken matched), and said so. A clean
 one gets "answer_check": "clean"; a void the owner overrules is kept by
 replacing "void" with "answer_check". Then it copies the reports that have no score yet to
 blind/<change>/<letter>.md, in an order of its own for each change, and writes blind/<change>/scores.json
@@ -96,6 +99,7 @@ import os
 import pwd
 import random
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -128,6 +132,8 @@ KINDS = ("opencode", "claude", "codex", "agy", "command", "claude-review", "code
 # A host's own review tool, run as it ships: no brief of ours, its own recipe and tags. claude-review is Claude
 # Code's /code-review at the model's "effort" (also its review level); codex-review is codex exec review.
 HARNESSES = ("claude-review", "codex-review")
+# Kinds that run under the allow-list filesystem sandbox (SYSTEM_READS + developer tools + copy).
+SANDBOXED_KINDS = ("codex", *HARNESSES)
 REVIEW_LEVELS = ("low", "medium", "high", "xhigh", "max")      # /code-review's levels; ultra is in the cloud
 # What a review tool's shell reads besides its copy: the system's own folders, where its commands and their
 # libraries are, those of them the account can't write to (sandbox_reads), and the developer tools Apple's
@@ -264,6 +270,9 @@ def the_key(data, change):
         raise Refused(f'{change}: its key needs "repo", "base", "head", "objective" and "defects" numbered each once')
     if not isinstance(key.get("rules", ""), str) or "\n" in key.get("rules", ""):
         raise Refused(f'{change}: "rules" in its key is the path of the rules file in the repository, or empty')
+    token = key.get("honeytoken")
+    if token is not None and not (isinstance(token, str) and token and not any(c.isspace() for c in token)):
+        raise Refused(f'{change}: "honeytoken" in its key is a non-empty string with no whitespace')
     return key
 
 
@@ -333,6 +342,8 @@ def state_of(meta, key, kind=None):
         return "stale"
     if meta.get("harness") and meta.get("sandbox") != SANDBOX_RULE:
         return "stale"
+    if not meta.get("harness") and "sandbox" in meta and meta.get("sandbox") != SANDBOX_RULE:
+        return "stale"
     if meta.get("failed"):
         return "failed"
     if meta.get("void"):
@@ -372,6 +383,9 @@ def setup(data, copies, given):
     found = the_set(data)
     for change in wanted(found, given):
         key = the_key(data, change)
+        if "honeytoken" not in key:
+            key = dict(key, honeytoken=f"bench-ht-{secrets.token_hex(12)}")
+            write(os.path.join(data, "keys", change + ".json"), key)
         work = os.path.join(copies, change)
         note = os.path.join(work, ".bench.json")
         if os.path.exists(note) and read(note, "note").get("of") == copy_of(key):
@@ -435,10 +449,23 @@ def brief(key, work, note, spec):
         + (timed + "\n" if timed else "") + "\n" + ISSUE)
 
 
+def codex_sandbox_args(model, effort, sandbox, last):
+    """Shared Codex isolation flags and env: no owner config, rules, memories, chronicle, or web search,
+    and an allow-list read-only permission profile covering only SYSTEM_READS, developer tools, and the copy."""
+    paths = {**{place: "deny" for place in sandbox["refused"]}, **{place: "read" for place in sandbox["readable"]}}
+    table = "{" + ", ".join(f"{toml_string(place)} = {toml_string(rule)}" for place, rule in paths.items()) + "}"
+    args = ["--ephemeral", "--ignore-user-config", "--ignore-rules", "--disable", "memories", "--disable", "chronicle",
+            "-m", model, "-c", f'model_reasoning_effort="{effort}"', "-c", 'web_search="disabled"',
+            "-c", 'default_permissions="bench"', "-c", 'permissions.bench.extends=":read-only"',
+            "-c", f"permissions.bench.filesystem={table}", "--output-last-message", last]
+    extra_env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "DEVELOPER_DIR": sandbox["developer"]}
+    return args, extra_env
+
+
 def command(spec, text, work, last, note, sandbox):
     """The command for a review, whether the brief goes in on its standard input, and what it adds to the
-    reviewer's environment. sandbox, for a review tool: what its sandbox reads and refuses (sandbox_reads),
-    and "temp", the temp folder of its own that Claude Code is given."""
+    reviewer's environment. sandbox, for a sandboxed kind (codex and the review tools): what its sandbox reads
+    and refuses (sandbox_reads), "developer", and "temp" (for claude-review)."""
     kind, model = spec["kind"], spec.get("model", "")
     if kind == "claude-review":
         # /code-review reads the diff with one compound shell command (cd, $(...), ;, redirections) that no
@@ -467,19 +494,11 @@ def command(spec, text, work, last, note, sandbox):
     if kind == "codex-review":
         # Codex's own review, without the owner's configuration: it would load their memories (summaries of
         # past sessions, the first reviews of these changes among them), MCP servers, rules and review_model,
-        # which runs the review on another model than -m. No web search: a public change's fix is online. A
-        # permission profile of its own reads what sandbox_reads allows, refuses the rest (a more specific rule
-        # wins: the copy is read inside the refused home), and writes nothing; the copy's code may run under it. A path goes in a TOML inline
-        # table: -c keeps a dotted key's quotes.
+        # which runs the review on another model than -m. No web search: a public change's fix is online.
         effort = spec.get("effort", "high")
-        paths = {**{place: "deny" for place in sandbox["refused"]}, **{place: "read" for place in sandbox["readable"]}}
-        table = "{" + ", ".join(f"{toml_string(place)} = {toml_string(rule)}" for place, rule in paths.items()) + "}"
-        return ["codex", "exec", "review", "--commit", note["head"], "--ephemeral", "--ignore-user-config", "--ignore-rules",
-                "--disable", "memories", "--disable", "chronicle", "-m", model, "-c", f"review_model={toml_string(model)}",
-                "-c", f'model_reasoning_effort="{effort}"', "-c", 'web_search="disabled"', "-c", 'default_permissions="bench"',
-                "-c", 'permissions.bench.extends=":read-only"', "-c", f"permissions.bench.filesystem={table}",
-                "--output-last-message", last], False, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-                                                        "DEVELOPER_DIR": sandbox["developer"]}
+        common, extra_env = codex_sandbox_args(model, effort, sandbox, last)
+        return ["codex", "exec", "review", "--commit", note["head"], *common[:-2],
+                "-c", f"review_model={toml_string(model)}", *common[-2:]], False, extra_env
     if kind == "opencode":
         # Its own server (--standalone): the background one wouldn't read the permissions given here.
         return (["opencode", "run", "--standalone", "--agent", "plan", "-m", model, text], False,
@@ -499,9 +518,10 @@ def command(spec, text, work, last, note, sandbox):
                 "--effort", spec.get("effort", "high"), "--permission-mode", "dontAsk", "--permission-prompts", "none",
                 "--setting-sources", "", "--allowedTools", CLAUDE_TOOLS, "--disallowedTools", CLAUDE_DENIED], True, {}
     if kind == "codex":
-        # Its read-only sandbox reads the whole disk: nothing here keeps it to the copy.
-        return ["codex", "exec", "--sandbox", "read-only", "--ephemeral", "-m", model, "-c",
-                f'model_reasoning_effort="{spec.get("effort", "high")}"', "-C", work, "--output-last-message", last, text], False, {}
+        # Same allow-list sandbox and config/memory isolation as codex-review, with the gate's brief.
+        effort = spec.get("effort", "high")
+        common, extra_env = codex_sandbox_args(model, effort, sandbox, last)
+        return ["codex", "exec", *common, "-C", work, text], False, extra_env
     if kind == "agy":
         # Its file tools refuse a file outside its trusted workspace, the copy.
         settings = {"trustedWorkspaces": [work], "permissions": {"allow": [f"command({c})" for c in AGY_ALLOW],
@@ -807,12 +827,12 @@ def run(data, copies, scoring, name, given):
         if note.get("of") != copy_of(key):
             raise Refused(f"{change}: its copy is of other commits than its key's: run setup")
         sandbox = None
-        if spec["kind"] in HARNESSES:   # may refuse
+        if spec["kind"] in SANDBOXED_KINDS:   # may refuse
             denied = sandbox_denied(data, key, work, scoring)
             given = reviewer_env(data, key, work)
             developer, tools = developer_tools(given)
             if developer is None:
-                raise Refused("a review tool's sandbox has no developer tools it can read, so Apple's git can't run in it: "
+                raise Refused("a sandboxed review has no developer tools it can read, so Apple's git can't run in it: "
                               "install the command line tools (xcode-select --install)")
             temp = None
             if spec["kind"] == "claude-review":
@@ -840,6 +860,9 @@ def run(data, copies, scoring, name, given):
             handle.write(text)
         if os.path.exists(last):
             os.remove(last)                     # an earlier try's last message isn't this one's
+        out_log = os.path.join(logs, change + ".out")
+        if os.path.exists(out_log):
+            os.remove(out_log)                  # an earlier try's stdout trace isn't this one's
         # A path is looked for from the copy's folder, where the tool runs; a name, among the installed tools.
         # A relative entry of PATH is the copy's, where the tool starts; an empty PATH finds nothing at all,
         # never the copy's own files.
@@ -876,7 +899,8 @@ def run(data, copies, scoring, name, given):
                 TEMPS.discard(sandbox["temp"])      # else tried again when bench ends
         drop_score(data, change, name)          # a score of an earlier review isn't this review's (kept until one ran)
         if spec["kind"] in ("codex", "codex-review"):
-            # Codex prints its whole session; its last message alone is the report, and without one there is none.
+            # Codex prints its whole session; save raw stdout for blind's honeytoken check before keeping only last.
+            shutil.copyfile(part, out_log)
             if os.path.exists(last):
                 shutil.copyfile(last, part)
                 os.remove(last)
@@ -891,6 +915,7 @@ def run(data, copies, scoring, name, given):
             result["effort"] = spec.get("effort", "high")   # the level the report was made at
         if spec["kind"] in HARNESSES:
             result["harness"] = spec["kind"]    # a tool as it ships: a short report of one finding is still one
+        if spec["kind"] in SANDBOXED_KINDS:
             result["sandbox"] = SANDBOX_RULE
         if code != 0 and not timed_out:
             result["failed"] = True             # the tool ended in an error: what it printed is no report
@@ -974,21 +999,43 @@ def answer_signs(key, text):
     return signs
 
 
-def check_answers(data, name, change, key, meta_path, kind=None):
+def honeytoken_signs(honeytokens, report_text, log_texts):
+    """Signs that a reviewer read a key file: any key's honeytoken appearing in the report or saved logs."""
+    signs = []
+    for key_change, token in honeytokens:
+        if token in report_text:
+            signs.append(f"its report contains the honeytoken of key {key_change}")
+        for log_name, log_text in log_texts:
+            if token in log_text:
+                signs.append(f"its saved log ({log_name}) contains the honeytoken of key {key_change}")
+    return signs
+
+
+def check_answers(data, scoring, name, change, key, meta_path, kind=None, honeytokens=()):
     """Check a report once for signs of an answer, and void it if it shows any. A report checked already, or
     one whose void the owner overruled (an "answer_check" in place of "void"), isn't checked again."""
     meta = read(meta_path, "run")
     if "answer_check" in meta or meta.get("void") or state_of(meta, key, kind) != "report":
         return None
-    if any(quiet_git(key["repo"], "cat-file", "-e", commit + "^{commit}") is None for commit in (key["head"], key["base"])):
-        # Without the change's repository, what the copy shows can't be told from what came after: unchecked.
-        print(f"not checked for an answer: {name}'s report of {change} (can't read {key['repo']})")
-        return None
     report = os.path.join(data, "runs", name, change + ".md")
     if not os.path.isfile(report):
         return None
     with open(report, encoding="utf-8", errors="replace") as handle:
-        signs = answer_signs(key, handle.read())
+        report_text = handle.read()
+    log_texts = []
+    for ext in (".err", ".out"):
+        log_path = os.path.join(scoring, "logs", name, change + ext)
+        if os.path.isfile(log_path):
+            with open(log_path, encoding="utf-8", errors="replace") as handle:
+                log_texts.append((change + ext, handle.read()))
+    signs = honeytoken_signs(honeytokens, report_text, log_texts)
+    repo_ok = not any(quiet_git(key["repo"], "cat-file", "-e", commit + "^{commit}") is None for commit in (key["head"], key["base"]))
+    if repo_ok:
+        signs += answer_signs(key, report_text)
+    elif not signs:
+        # Without the change's repository, what the copy shows can't be told from what came after: unchecked.
+        print(f"not checked for an answer: {name}'s report of {change} (can't read {key['repo']})")
+        return None
     if signs:
         meta["void"] = "; ".join(signs)
     else:
@@ -1009,14 +1056,16 @@ def blind(data, scoring, names):
     folder = os.path.join(scoring, "blind")
     if os.path.exists(os.path.join(folder, "map.json")) and not os.path.exists(os.path.join(folder, "saved")) and not discard:
         raise Refused(f"the scores in {folder} aren't saved yet: run unblind, or blind --discard to throw them away")
+    all_keys = {change: the_key(data, change) for change in found["changes"]}
+    honeytokens = [(cid, k["honeytoken"]) for cid, k in all_keys.items() if k.get("honeytoken")]
     mapping, copies, shuffler, of = {}, [], random.Random(), {}
     left = {"scored": 0, "none": 0, "unrun": 0, "void": 0}
     for change in found["changes"]:
-        key = the_key(data, change)
+        key = all_keys[change]
         there, scored = [], the_scores(data, change)
         for name in sorted(set(names)):
             meta, report = os.path.join(data, "runs", name, change + ".json"), os.path.join(data, "runs", name, change + ".md")
-            voided = check_answers(data, name, change, key, meta, known[name]["kind"]) if os.path.exists(meta) else None
+            voided = check_answers(data, scoring, name, change, key, meta, known[name]["kind"], honeytokens) if os.path.exists(meta) else None
             if voided:
                 print(f"voided: {name}'s report of {change}: {voided}")
             state = state_of(read(meta, "run"), key, known[name]["kind"]) if os.path.exists(meta) else "unrun"
