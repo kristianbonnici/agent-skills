@@ -102,7 +102,7 @@ Each line starts with a word saying what it is:
                      - Another active run's (or shared standing VM while an active sibling declares it): silent
                      - Unowned: silent when an active sibling declares vm while this run does not; otherwise a
                        diagnostic-only line naming active siblings (never "stop it at the finish")
-  lease <res>:     shared lease saturation: cpu waiters exceed slots for 10+ minutes (persisted in state),
+  lease cpu:       shared lease saturation: cpu waiters exceed slots for 10+ minutes (persisted in state),
                    telling concurrent orchestrators to hold new build-heavy launches until the queue drains
   review:          emitted alongside a newly observed `merged <task>` when any `<run>/<task>/review*` folder
                    holds markdown round reports without a finalized `review.json` (or `"result": "in progress"`)
@@ -443,7 +443,7 @@ VM_CLAIM_MAX_AGE_S = 24 * 3600
 SIBLING_FRESH_S = float(os.environ.get("RUN_WATCH_SIBLING_FRESH_SECONDS", 7200))   # 2h freshness proof for active sibling
 LEASE_BACKPRESSURE_MIN = float(os.environ.get("RUN_WATCH_LEASE_BACKPRESSURE_MINUTES", 10))
 LEASE_WAITER_STALE_S = 15
-REVIEW_DIR = re.compile(r"^review(?:-[1-9]\d*|-(?:fix(?:up)?|split)(?:-[1-9]\d*)?)?$")
+REVIEW_DIR = re.compile(r"^review(?:-[1-9]\d*|-(?:fix(?:up)?|split)(?:-?[1-9]\d*|-?[A-Za-z])?)?$")
 
 
 def now() -> float:
@@ -1520,26 +1520,74 @@ def common_dir(path: str) -> str | None:
 DONE = {"merged", "ready", "blocked", "failed", "stopped", "parked", "cancelled"}   # statuses that won't run again
 
 
-def lease_owner_is(owner: str, task: str, run_id: str = "", prefix: str = "", allow_bare: bool = True) -> bool:
-    """Whether a lease owner strictly names this run's task:
-    - structured "<run>/<task>" (or "<run>/<task>-<suffix>"), matching run_id or prefix
-    - prefixed "<ident>-<task>" or "<ident>:<task>" (with optional "-<suffix>"), matching prefix or run_id
-    - bare "<task>" (or "<task>-<suffix>") only when allow_bare is True
-    Never lets another run's prefix (e.g. "alpha-A" for beta's task "A") match."""
+def normalize_prefix(value) -> str:
+    """Normalizes a run ID or lease_prefix by stripping whitespace and trailing separator characters."""
+    return str(value or "").strip().rstrip("-:_/")
+
+
+def dict_tasks(watch) -> dict:
+    """Extracts a validated task dict from watch['tasks'], returning {} if absent or malformed."""
+    raw = watch.get("tasks") if isinstance(watch, dict) else None
+    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, dict)} if isinstance(raw, dict) else {}
+
+
+def lease_owner_is(owner: str, task: str, run_id: str = "", prefix: str = "", allow_bare: bool = True,
+                   allow_legacy_prefix: bool = False) -> bool:
+    """Whether a lease owner names this run's task:
+    - structured "<run>/<task>" (or "<run>/<task>-<suffix>"), matching run_id or normalized prefix
+    - prefixed "<ident>[-:_]<task>" (with optional "-<suffix>"), matching normalized prefix or run_id
+    - bare "<task>" (or "<task>-<suffix>") when allow_bare is True
+    - legacy boundary match "(^|[^A-Za-z0-9])<task>($|-)" only when allow_legacy_prefix is True
+      (solo run with no active sibling sharing the lease folder and no explicit lease_prefix;
+      structured "<other>/<task>" never falls back to legacy matching)."""
     owner = str(owner or "").strip()
     task = str(task or "").strip()
     if not owner or not task:
         return False
-    ids = [x for x in (str(prefix or "").strip(), str(run_id or "").strip()) if x]
+    norm_prefix = normalize_prefix(prefix)
+    norm_run = normalize_prefix(run_id)
+    ids = [x for x in (norm_prefix, norm_run) if x]
     task_re = rf"{re.escape(task)}(?:-.+)?"
     if "/" in owner:
         owner_run, rest = owner.split("/", 1)
+        owner_run = owner_run.strip()
         return bool(owner_run) and owner_run in ids and re.fullmatch(task_re, rest) is not None
     for ident in ids:
-        if re.fullmatch(rf"{re.escape(ident)}[-:]{task_re}", owner) is not None:
+        if re.fullmatch(rf"{re.escape(ident)}[-:_]{task_re}", owner) is not None:
             return True
     if allow_bare and re.fullmatch(task_re, owner) is not None:
         return True
+    if allow_legacy_prefix and not norm_prefix:
+        return re.search(rf"(^|[^A-Za-z0-9]){re.escape(task)}($|-)", owner) is not None
+    return False
+
+
+def owner_positively_foreign(owner: str, self_run_id: str, self_prefix: str, self_tasks: list,
+                             sib_entries: list) -> bool:
+    """Whether a lease owner positively belongs to another run (not merely unresolved):
+    - matches any active sibling's task strictly, OR
+    - uses structured "<other>/<rest>" where <other> does not match self_run_id/self_prefix, OR
+    - self has an explicit lease_prefix and owner has a distinct prefix "<other>[-:_]<rest>" that
+      matches neither self's prefix/run_id nor a bare self task."""
+    owner = str(owner or "").strip()
+    if not owner:
+        return False
+    norm_prefix = normalize_prefix(self_prefix)
+    norm_run = normalize_prefix(self_run_id)
+    self_ids = {x for x in (norm_prefix, norm_run) if x}
+    for s, s_bare in sib_entries:
+        if any(lease_owner_is(owner, t, run_id=s["run_id"], prefix=s["prefix"],
+                              allow_bare=s_bare, allow_legacy_prefix=False) for t in s["tasks"]):
+            return True
+    if "/" in owner:
+        owner_run = owner.split("/", 1)[0].strip()
+        return bool(owner_run) and owner_run not in self_ids
+    if norm_prefix:
+        if any(re.fullmatch(rf"{re.escape(t)}(?:-.+)?", owner) is not None for t in self_tasks):
+            return False
+        m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*?)[-:_](.+)$", owner)
+        if m and m.group(1) not in self_ids:
+            return True
     return False
 
 
@@ -1582,7 +1630,7 @@ def run_infra_pids(watch: dict, run_dir: str, procs: dict, strict: bool = False)
 
 def run_paths_for(watch: dict, run_dir: str, include_repo: bool = True, exclude_paths: set | None = None) -> list:
     """Canonical local filesystem roots owned by a run (its run_dir, local task worktrees, and optionally repo)."""
-    all_tasks = {k: v for k, v in (watch.get("tasks") or {}).items() if isinstance(v, dict)} if isinstance(watch, dict) else {}
+    all_tasks = dict_tasks(watch)
     _, elsewhere = where_tasks_run(watch, all_tasks) if isinstance(watch, dict) else (None, {})
     raw = [run_dir]
     for tid, task in all_tasks.items():
@@ -1690,19 +1738,15 @@ def discover_active_siblings(run_dir: str, self_watch: dict, procs: dict, kids: 
                 continue
         except OSError:
             continue
-        sib_watch = load_json(wpath)
-        if not isinstance(sib_watch, dict) or sib_watch.get("finished"):
-            continue
-        sib_tasks = {k: v for k, v in (sib_watch.get("tasks") or {}).items() if isinstance(v, dict)}
-        active_tasks = sorted(t for t, v in sib_tasks.items() if str(v.get("status", "running")) not in DONE)
-        alive_infra = run_infra_pids(sib_watch, sib_dir, procs, strict=True)
-        is_active = bool(alive_infra)
-        if not is_active and (sib_watch.get("finishing") or active_tasks):
-            work_pids = run_owned_pids(sib_watch, sib_dir, procs, kids, cwd,
-                                       include_repo=False, check_infra=False) - self_pids
-            if work_pids:
-                is_active = True
-            else:
+        try:
+            sib_watch = load_json(wpath)
+            if not isinstance(sib_watch, dict) or sib_watch.get("finished"):
+                continue
+            sib_tasks = dict_tasks(sib_watch)
+            active_tasks = sorted(t for t, v in sib_tasks.items() if str(v.get("status", "running")) not in DONE)
+            alive_infra = run_infra_pids(sib_watch, sib_dir, procs, strict=True)
+            is_active = bool(alive_infra)
+            if not is_active and (sib_watch.get("finishing") or active_tasks):
                 fresh = (t_now - wst.st_mtime) < SIBLING_FRESH_S
                 if not fresh:
                     spath = os.path.join(sib_dir, "run-watch.state.json")
@@ -1712,40 +1756,48 @@ def discover_active_siblings(run_dir: str, self_watch: dict, procs: dict, kids: 
                             fresh = True
                     except OSError:
                         pass
-                is_active = fresh
-        if not is_active:
+                if fresh:
+                    is_active = True
+                else:
+                    work_pids = run_owned_pids(sib_watch, sib_dir, procs, kids, cwd,
+                                               include_repo=False, check_infra=False) - self_pids
+                    is_active = bool(work_pids)
+            if not is_active:
+                continue
+            sib_claimed = {}
+            spath = os.path.join(sib_dir, "run-watch.state.json")
+            try:
+                if stat.S_ISREG(os.lstat(spath).st_mode):
+                    sdata = load_json(spath)
+                    if isinstance(sdata, dict) and isinstance(sdata.get("vm_claimed"), dict):
+                        sib_claimed = {
+                            k: float(v) for k, v in sdata["vm_claimed"].items()
+                            if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)
+                            and t_now - float(v) <= VM_CLAIM_MAX_AGE_S
+                        }
+            except OSError:
+                pass
+            raw_leases = sib_watch.get("leases")
+            lease_dir = os.path.expanduser(raw_leases.strip()) if isinstance(raw_leases, str) and raw_leases.strip() else sib_dir
+            owned_pids = run_owned_pids(sib_watch, sib_dir, procs, kids, cwd,
+                                        include_repo=True, check_infra=True, strict_infra=True) - self_pids
+            vm_paths = run_paths_for(sib_watch, sib_dir, include_repo=True, exclude_paths=self_repo_paths)
+            siblings.append({
+                "dir": sib_dir,
+                "name": run_name(sib_watch, sib_dir),
+                "run_id": run_name(sib_watch, sib_dir),
+                "prefix": normalize_prefix(sib_watch.get("lease_prefix")),
+                "watch": sib_watch,
+                "lease_dir": lease_dir,
+                "tasks": sorted(sib_tasks),
+                "active_tasks": active_tasks,
+                "owned_pids": owned_pids,
+                "vm_paths": vm_paths,
+                "vm_claimed": sib_claimed,
+                "declares_vm": run_declares_vm(sib_watch, sib_dir),
+            })
+        except Exception:   # noqa: BLE001 — isolate any malformed sibling watch/state so it never crashes this run
             continue
-        sib_claimed = {}
-        spath = os.path.join(sib_dir, "run-watch.state.json")
-        try:
-            if stat.S_ISREG(os.lstat(spath).st_mode):
-                sdata = load_json(spath)
-                if isinstance(sdata, dict) and isinstance(sdata.get("vm_claimed"), dict):
-                    sib_claimed = {
-                        k: float(v) for k, v in sdata["vm_claimed"].items()
-                        if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)
-                        and t_now - float(v) <= VM_CLAIM_MAX_AGE_S
-                    }
-        except OSError:
-            pass
-        lease_dir = os.path.expanduser(str(sib_watch.get("leases") or sib_dir))
-        owned_pids = run_owned_pids(sib_watch, sib_dir, procs, kids, cwd,
-                                    include_repo=True, check_infra=True, strict_infra=True) - self_pids
-        vm_paths = run_paths_for(sib_watch, sib_dir, include_repo=True, exclude_paths=self_repo_paths)
-        siblings.append({
-            "dir": sib_dir,
-            "name": run_name(sib_watch, sib_dir),
-            "run_id": run_name(sib_watch, sib_dir),
-            "prefix": str(sib_watch.get("lease_prefix") or "").strip(),
-            "watch": sib_watch,
-            "lease_dir": lease_dir,
-            "tasks": sorted(sib_tasks),
-            "active_tasks": active_tasks,
-            "owned_pids": owned_pids,
-            "vm_paths": vm_paths,
-            "vm_claimed": sib_claimed,
-            "declares_vm": run_declares_vm(sib_watch, sib_dir),
-        })
     return siblings
 
 
@@ -1969,7 +2021,7 @@ def next_run_line(watch: dict, run_dir: str, active_siblings: list | None = None
     nxt = watch.get("next_run")
     if not isinstance(nxt, dict) or nxt.get("started") or not isinstance(nxt.get("thread"), str) or not nxt["thread"]:
         return None
-    tasks = {k: v for k, v in (watch.get("tasks") or {}).items() if isinstance(v, dict)}
+    tasks = dict_tasks(watch)
     active = sorted(t for t, v in tasks.items() if str(v.get("status", "running")) not in DONE)
     env = f" (environmentId {nxt['environmentId']})" if isinstance(nxt.get("environmentId"), str) and nxt["environmentId"] else ""
     say = (f"next-run {nxt['thread']}{env}: send the waiting run its start message (the skill versions, the lease folder, "
@@ -2004,9 +2056,16 @@ def next_run_line(watch: dict, run_dir: str, active_siblings: list | None = None
                 return None   # a lease state it can't read: can't tell who holds what
             leases = {}
         rid = run_name(watch, run_dir)
-        prefix = str(watch.get("lease_prefix") or "").strip()
-        lease_reals = [os.path.realpath(folder)] + [os.path.realpath(s["lease_dir"]) for s in (active_siblings or [])]
+        prefix = normalize_prefix(watch.get("lease_prefix"))
+        folder_real = os.path.realpath(folder)
+        sibs_list = list(active_siblings or [])
+        lease_reals = [folder_real] + [os.path.realpath(s["lease_dir"]) for s in sibs_list]
         bare = allow_bare_for(run_dir, folder, prefix, lease_reals)
+        sibling_shares_folder = any(os.path.realpath(s["lease_dir"]) == folder_real for s in sibs_list)
+        allow_legacy = not sibling_shares_folder and not prefix
+        sib_pairs = [(s, allow_bare_for(s["dir"], s["lease_dir"], s["prefix"], lease_reals))
+                     for s in sibs_list if os.path.realpath(s["lease_dir"]) == folder_real]
+        all_self_ids = sorted(tasks)
         t_now = now()
         for res in needs:
             held = leases.get(res, [])
@@ -2019,8 +2078,14 @@ def next_run_line(watch: dict, run_dir: str, active_siblings: list | None = None
                 if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires <= t_now:
                     continue   # over (one whose end can't be read counts as held)
                 owner = str(lease.get("owner", ""))
-                if any(lease_owner_is(owner, t, run_id=rid, prefix=prefix, allow_bare=bare) for t in active):
+                if any(lease_owner_is(owner, t, run_id=rid, prefix=prefix, allow_bare=bare,
+                                      allow_legacy_prefix=allow_legacy) for t in active):
                     return None
+                # 3-state resolution: ignore only owners positively belonging to another run; fail closed
+                # on unresolved owners that could match an active task of this run (e.g. bare ID on shared folder).
+                if not owner_positively_foreign(owner, rid, prefix, all_self_ids, sib_pairs):
+                    if any(re.search(rf"(^|[^A-Za-z0-9]){re.escape(t)}($|-)", owner) is not None for t in active):
+                        return None
     return say.format(left=", ".join(active)) + " (none in its repository, none holding what it needs)"
 
 
@@ -2695,7 +2760,7 @@ def main(argv: list[str]) -> int:
                     watch[name] = int(open(os.path.join(run_dir, path)).read().strip())
                 except (OSError, ValueError):
                     pass
-    all_tasks = {k: v for k, v in (watch.get("tasks") or {}).items() if isinstance(v, dict)}
+    all_tasks = dict_tasks(watch)
     # A task on another computer (T3's linked environments): its worktree and logs are over there, and a
     # folder of the same path here would be another one, so it is only named, as blind, unless that
     # computer is reached over SSH, where its own run-watch checks it.
@@ -2754,9 +2819,6 @@ def main(argv: list[str]) -> int:
         roots = [pid for pid, c in cwd.items() if any(inside(c, f) for f in folders) and pid in procs]
         direct_task_roots[tid] = roots
         task_procs[tid] = descendants(roots, kids)
-    runs_own = run_owned_pids(watch, run_dir, procs, kids, cwd,
-                              extra_pids=set().union(*task_procs.values()) if task_procs else set(),
-                              include_repo=True, check_infra=True, strict_infra=False) | me
 
     # Per task: its log, its open calls, its files.
     findings = {}
@@ -2982,8 +3044,9 @@ def main(argv: list[str]) -> int:
     sibling_owned_pids = set().union(*(s["owned_pids"] for s in active_siblings)) if active_siblings else set()
 
     self_run_id = run_name(watch, run_dir)
-    self_prefix = str(watch.get("lease_prefix") or "").strip()
-    self_lease_dir = os.path.expanduser(str(watch.get("leases") or run_dir))
+    self_prefix = normalize_prefix(watch.get("lease_prefix"))
+    raw_self_leases = watch.get("leases")
+    self_lease_dir = os.path.expanduser(raw_self_leases.strip()) if isinstance(raw_self_leases, str) and raw_self_leases.strip() else run_dir
     self_lease_real = os.path.realpath(self_lease_dir)
     self_all_task_ids = sorted(all_tasks)
     self_active_task_ids = sorted(t for t, v in all_tasks.items() if str(v.get("status", "running")) not in DONE)
@@ -2991,76 +3054,98 @@ def main(argv: list[str]) -> int:
     self_declares_vm = run_declares_vm(watch, run_dir)
     all_lease_reals = [self_lease_real] + [os.path.realpath(s["lease_dir"]) for s in active_siblings]
     self_allow_bare = allow_bare_for(run_dir, self_lease_dir, self_prefix, all_lease_reals)
-    shared_lease_folder = (self_lease_real != os.path.realpath(run_dir)) or (all_lease_reals.count(self_lease_real) > 1)
+    sibling_shares_self_lease = any(os.path.realpath(s["lease_dir"]) == self_lease_real for s in active_siblings)
+    shared_lease_folder = (self_lease_real != os.path.realpath(run_dir)) or sibling_shares_self_lease
+    self_allow_legacy = not sibling_shares_self_lease and not self_prefix
     lease_cache: dict = {}
 
     self_live_vm, self_vm_hist = vm_lease_state(self_lease_dir, t_now, lease_cache)
     self_live_leases = [
         l for l in self_live_vm
-        if any(lease_owner_is(l["owner"], t, run_id=self_run_id, prefix=self_prefix, allow_bare=self_allow_bare)
+        if any(lease_owner_is(l["owner"], t, run_id=self_run_id, prefix=self_prefix,
+                              allow_bare=self_allow_bare, allow_legacy_prefix=self_allow_legacy)
                for t in self_active_task_ids)
     ]
-    self_live_holders = sorted({
-        t for l in self_live_leases for t in self_active_task_ids
-        if lease_owner_is(l["owner"], t, run_id=self_run_id, prefix=self_prefix, allow_bare=self_allow_bare)
-    })
     self_hist_entries = [
         h for h in self_vm_hist
-        if any(lease_owner_is(h["owner"], t, run_id=self_run_id, prefix=self_prefix, allow_bare=self_allow_bare)
+        if any(lease_owner_is(h["owner"], t, run_id=self_run_id, prefix=self_prefix,
+                              allow_bare=self_allow_bare, allow_legacy_prefix=self_allow_legacy)
                for t in self_all_task_ids)
     ]
-    # Track last time an active task of this run (or an active sibling on the same lease folder) held vm
-    last_leased_candidates = []
-    prev_last_leased = state.get("vm_last_leased")
-    if isinstance(prev_last_leased, (int, float)) and not isinstance(prev_last_leased, bool) and math.isfinite(prev_last_leased):
-        if float(prev_last_leased) <= t_now:
-            last_leased_candidates.append(float(prev_last_leased))
-    if self_live_leases:
-        last_leased_candidates.append(t_now)
-    for h in self_vm_hist:
-        if any(lease_owner_is(h["owner"], t, run_id=self_run_id, prefix=self_prefix, allow_bare=self_allow_bare)
-               for t in self_active_task_ids):
-            last_leased_candidates.append(min(t_now, h["until"]))
+    self_active_hist_entries = [
+        h for h in self_vm_hist
+        if any(lease_owner_is(h["owner"], t, run_id=self_run_id, prefix=self_prefix,
+                              allow_bare=self_allow_bare, allow_legacy_prefix=self_allow_legacy)
+               for t in self_active_task_ids)
+    ]
     sib_vm_meta = []
+    same_folder_sib_pairs = []
     for s in active_siblings:
         s_allow_bare = allow_bare_for(s["dir"], s["lease_dir"], s["prefix"], all_lease_reals)
         s_live_all, s_hist_all = vm_lease_state(s["lease_dir"], t_now, lease_cache)
         s_live = [
             l for l in s_live_all
-            if any(lease_owner_is(l["owner"], t, run_id=s["run_id"], prefix=s["prefix"], allow_bare=s_allow_bare)
+            if any(lease_owner_is(l["owner"], t, run_id=s["run_id"], prefix=s["prefix"],
+                                  allow_bare=s_allow_bare, allow_legacy_prefix=False)
                    for t in s["active_tasks"])
         ]
         s_hist = [
             h for h in s_hist_all
-            if any(lease_owner_is(h["owner"], t, run_id=s["run_id"], prefix=s["prefix"], allow_bare=s_allow_bare)
+            if any(lease_owner_is(h["owner"], t, run_id=s["run_id"], prefix=s["prefix"],
+                                  allow_bare=s_allow_bare, allow_legacy_prefix=False)
                    for t in s["tasks"])
         ]
         if os.path.realpath(s["lease_dir"]) == self_lease_real:
-            if s_live:
-                last_leased_candidates.append(t_now)
-            for h in s_hist_all:
-                if any(lease_owner_is(h["owner"], t, run_id=s["run_id"], prefix=s["prefix"], allow_bare=s_allow_bare)
-                       for t in s["active_tasks"]):
-                    last_leased_candidates.append(min(t_now, h["until"]))
+            same_folder_sib_pairs.append((s, s_allow_bare))
         sib_vm_meta.append((s, s_allow_bare, s_live, s_hist))
 
-    # Foreign unexpired vm leases in a shared lease folder (not matching any task of this run, active or done)
+    # 3-state resolution for shared lease folder: only positively foreign owners go into foreign_shared_live;
+    # unresolved active lease owners emit a watch: diagnostic suggesting lease_prefix / <run>/<task>.
     foreign_shared_live = []
     if shared_lease_folder:
         for l in self_live_vm:
             matches_any_self = any(
-                lease_owner_is(l["owner"], t, run_id=self_run_id, prefix=self_prefix, allow_bare=self_allow_bare)
+                lease_owner_is(l["owner"], t, run_id=self_run_id, prefix=self_prefix,
+                               allow_bare=self_allow_bare, allow_legacy_prefix=self_allow_legacy)
                 for t in self_all_task_ids
             )
-            if not matches_any_self:
+            if not matches_any_self and owner_positively_foreign(
+                    l["owner"], self_run_id, self_prefix, self_all_task_ids, same_folder_sib_pairs):
                 foreign_shared_live.append(l)
+        if as_computer is None and watch_readable and not watch.get("finished") and not watch.get("finishing"):
+            raw_lstate = load_json(os.path.join(self_lease_real, "locks", "state.json"))
+            leases_map = raw_lstate.get("leases") if isinstance(raw_lstate, dict) and isinstance(raw_lstate.get("leases"), dict) else {}
+            unresolved_owners = []
+            for res_held in leases_map.values():
+                for lease in res_held if isinstance(res_held, list) else []:
+                    if not isinstance(lease, dict):
+                        continue
+                    exp = lease.get("expires")
+                    own_s = lease.get("owner")
+                    if not (isinstance(own_s, str) and own_s.strip()
+                            and isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp > t_now):
+                        continue
+                    own_s = own_s.strip()
+                    is_mine = any(
+                        lease_owner_is(own_s, t, run_id=self_run_id, prefix=self_prefix,
+                                       allow_bare=self_allow_bare, allow_legacy_prefix=self_allow_legacy)
+                        for t in self_all_task_ids
+                    )
+                    if not is_mine and not owner_positively_foreign(
+                            own_s, self_run_id, self_prefix, self_all_task_ids, same_folder_sib_pairs):
+                        if own_s not in unresolved_owners:
+                            unresolved_owners.append(own_s)
+            if unresolved_owners:
+                lines.append(f"watch: shared lease folder has unresolved owner(s) ({', '.join(unresolved_owners)}): "
+                             'record "lease_prefix" in watch.json or use "<run>/<task>" owners so runs don\'t collide')
 
-    vm_last_leased = max(last_leased_candidates) if last_leased_candidates else None
-    if vm_last_leased is not None and t_now - vm_last_leased <= VM_CLAIM_MAX_AGE_S:
-        state["vm_last_leased"] = round(vm_last_leased, 1)
-    else:
-        state.pop("vm_last_leased", None)
-    in_vm_debounce = vm_last_leased is not None and (t_now - vm_last_leased) < VM_DEBOUNCE_S
+    raw_last_leased = state.get("vm_last_leased")
+    vm_last_leased_map = (
+        {k: float(v) for k, v in raw_last_leased.items()
+         if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool)
+         and math.isfinite(v) and float(v) <= t_now and t_now - float(v) <= VM_CLAIM_MAX_AGE_S}
+        if isinstance(raw_last_leased, dict) else {}
+    )
 
     raw_claimed = state.get("vm_claimed")
     vm_claimed = (
@@ -3098,21 +3183,33 @@ def main(argv: list[str]) -> int:
         name = grp["name"]
         raw_name = grp["raw_name"]
         starts = [procs[pid]["start"] for pid in pids]
+        earliest_start = min(starts)
 
-        # Positive ownership by THIS run: (a) declared, (b) live lease covering start, (c) vm_history / vm_claimed, (d) paths/PIDs
+        # Per-VM positive ownership by THIS run:
+        # (a) declared, (b) live lease covering start, (c) vm_history / vm_claimed, (d) paths/PIDs
         self_a = vm_matches_declared(watch, vkey, raw_name, disks)
+        covering_self_live = [
+            l for l in self_live_leases
+            if (l["since"] is not None and any(s >= l["since"] - 10 for s in starts)) or self_a
+        ]
+        vm_self_holders = sorted({
+            t for l in covering_self_live for t in self_active_task_ids
+            if lease_owner_is(l["owner"], t, run_id=self_run_id, prefix=self_prefix,
+                              allow_bare=self_allow_bare, allow_legacy_prefix=self_allow_legacy)
+        })
         self_b = any(
             l["since"] is not None and any(s >= l["since"] - 10 for s in starts)
             for l in self_live_leases
         )
-        self_c = (
-            vkey in vm_claimed
-            or any(any(h["since"] - 10 <= s <= h["until"] + 10 for s in starts) for h in self_hist_entries)
-        )
+        self_hist_match = any(any(h["since"] - 10 <= s <= h["until"] + 10 for s in starts) for h in self_hist_entries)
+        self_claimed_match = vkey in vm_claimed
+        self_c = self_claimed_match or self_hist_match
         self_d = vm_matches_paths(pids, disks, procs, cwd, runs_own, self_vm_paths)
-        owned_by_self = self_a or self_b or self_c or self_d
+        self_direct = self_a or self_b or self_hist_match or self_d
+        owned_by_self = self_direct or self_claimed_match
 
-        # Positive ownership by any active sibling run
+        # Per-VM positive ownership by any active sibling run; instance-fresh claim check
+        # prevents an old name-only claim from hiding a newer VM started later by this run.
         owning_siblings = []
         for s, _s_bare, s_live, s_hist in sib_vm_meta:
             sib_a = vm_matches_declared(s["watch"], vkey, raw_name, disks)
@@ -3120,12 +3217,12 @@ def main(argv: list[str]) -> int:
                 l["since"] is not None and any(st >= l["since"] - 10 for st in starts)
                 for l in s_live
             )
-            sib_c = (
-                vkey in s["vm_claimed"]
-                or any(any(h["since"] - 10 <= st <= h["until"] + 10 for st in starts) for h in s_hist)
-            )
+            sib_hist_match = any(any(h["since"] - 10 <= st <= h["until"] + 10 for st in starts) for h in s_hist)
+            sib_claimed_ts = s["vm_claimed"].get(vkey)
+            sib_claimed_fresh = sib_claimed_ts is not None and sib_claimed_ts >= earliest_start - 10
             sib_d = vm_matches_paths(pids, disks, procs, cwd, s["owned_pids"], s["vm_paths"])
-            if sib_a or sib_b or sib_c or sib_d:
+            sib_direct = sib_a or sib_b or sib_hist_match or sib_d
+            if sib_direct or (sib_claimed_fresh and not self_direct):
                 owning_siblings.append(s["name"])
 
         leased_by_other_shared = any(
@@ -3133,21 +3230,35 @@ def main(argv: list[str]) -> int:
             for l in foreign_shared_live
         )
 
+        # Per-VM debounce: ONLY from THIS run's own active-task leases covering THIS VM (never unrelated or sibling leases).
+        vkey_leased_cands = []
+        if vkey in vm_last_leased_map:
+            vkey_leased_cands.append(vm_last_leased_map[vkey])
+        if vm_self_holders:
+            vkey_leased_cands.append(t_now)
+        for h in self_active_hist_entries:
+            if self_a or any(h["since"] - 10 <= st <= h["until"] + 10 for st in starts):
+                vkey_leased_cands.append(min(t_now, h["until"]))
+        vkey_last_leased = max(vkey_leased_cands) if vkey_leased_cands else None
+        if vkey_last_leased is not None:
+            vm_last_leased_map[vkey] = round(vkey_last_leased, 1)
+        vkey_in_debounce = vkey_last_leased is not None and (t_now - vkey_last_leased) < VM_DEBOUNCE_S
+
         pid, others = pids[0], pids[1:]
         also = f" (with {', '.join(map(str, others))})" if others else ""
         if owning_siblings or leased_by_other_shared:
-            if (self_a or self_d) and self_live_holders:
+            if (self_a or self_d) and vm_self_holders:
                 vms.append(f"vm {pid} {short(name, 50)}{also}: still running, {vm_memory(pid)}, "
-                           f"{', '.join(self_live_holders)} {'holds' if len(self_live_holders) == 1 else 'hold'} the vm lease")
+                           f"{', '.join(vm_self_holders)} {'holds' if len(vm_self_holders) == 1 else 'hold'} the vm lease")
             else:
                 sibling_vm_pids |= descendants(pids, kids) & set(procs)
         elif owned_by_self:
-            if self_live_holders:
+            if vm_self_holders:
                 vm_claimed[vkey] = round(t_now, 1)
                 vm_told.pop(vkey, None)
                 vms.append(f"vm {pid} {short(name, 50)}{also}: still running, {vm_memory(pid)}, "
-                           f"{', '.join(self_live_holders)} {'holds' if len(self_live_holders) == 1 else 'hold'} the vm lease")
-            elif in_vm_debounce:
+                           f"{', '.join(vm_self_holders)} {'holds' if len(vm_self_holders) == 1 else 'hold'} the vm lease")
+            elif vkey_in_debounce:
                 if vkey in vm_claimed:
                     vm_claimed[vkey] = round(t_now, 1)
                 vms.append(f"vm {pid} {short(name, 50)}{also}: still running, {vm_memory(pid)}, vm lease recently released")
@@ -3179,6 +3290,10 @@ def main(argv: list[str]) -> int:
                                "diagnostic only — check what started it before touching it")
             vm_told[vkey] = t_now
 
+    if vm_last_leased_map:
+        state["vm_last_leased"] = vm_last_leased_map
+    else:
+        state.pop("vm_last_leased", None)
     if vm_claimed:
         state["vm_claimed"] = vm_claimed
     else:
