@@ -205,7 +205,35 @@ private records.
   on exit 124, and emit a `lease cpu:` backpressure line in `run-watch` after 10 minutes of `waiters > slots`.*
 - **Fix-up merges without finalized `review.json`** (2026-12): fix-up review folders holding markdown round reports
   without a finalized `review.json` could be missed until after reviewer threads were settled. → *emit a one-line
-  `review:` cue in `run-watch` whenever a newly observed `merged <task>` has unfinalized `review*` markdown folders.*
+  `review:` cue in `run-watch` whenever a newly observed `merged <task>` has unfinalized `review*` markdown folders,
+  and require every follow-up, split, or fix-up look to write and validate its own finalized `review.json` carrying
+  `"prior"` before reporting.*
+- **Non-convergence stops routed into extra patch passes** (2026-12): evaluating `"Only the last fixes unreviewed"`
+  before checking why the gate stopped let recurring or non-decreasing stalls take another incremental pass instead
+  of stepping back to a second opinion or a split. → *classify the stop reason first (`*Stopped: <cause>.*` /
+  `check-next`), exclude every non-convergence stop from `"Only the last fixes unreviewed"` and from fix-up extra
+  scoped rounds, drop `"One fix that removes code"`, and fall back strictly to whole-diff when an amended first
+  fix-up look commit is no longer an ancestor of `HEAD`.*
+- **Late environment-specific failures vs billed CI loops** (2026-12): deferring older-OS/VM or CI-only checks until
+  finish let boundary-touching regressions pile up, while unbudgeted remote CI retries risked push-and-pray billing
+  loops. → *declare an Environment-specific checks boundary table in the contract with hard billed-CI caps (default
+  2–3 runs, final run budgeted first), run unbilled local VM checks early on boundary-touching heads or wave ends,
+  coalesce billed CI to one canary after the first boundary-touching merge, reproduce failures locally/in VM before
+  pushing a fix, and skip at finish when no boundary-touching commit landed since green.*
+- **Shared CPU saturation and long leased suites** (2026-12): concurrent runs inflating `cpu.slots` or rerunning
+  whole suites after exit-124 timeouts amplified queue starvation. → *keep `cpu.slots` hardware-sized, cap combined
+  build-heavy concurrency across active runs at `<= 2 × cpu.slots` while honoring `lease cpu:` backpressure, and run
+  long suites piece-wise (compile once, enumerate authoritative inventory once, run disjoint `< 50%` `turn_minutes`
+  shards on one immutable `HEAD`, reconcile `executed == enumerated`).*
+- **Live-UI pasteboard and capture leaks** (2026-12): clipboard checks on the general pasteboard or full-screen /
+  unfocused captures risked touching the owner's clipboard or capturing unrelated windows. → *require private named
+  pasteboards, window-ID-only captures, frontmost-under-pointer verification before input gestures, and immediate
+  deletion of stray captures.*
+- **Retired-orchestrator reply loops and provider-400 thread corruption** (2026-12): bare acknowledgements or replies
+  to retired/finished orchestrators woke dead threads unnecessarily, and consecutive provider `400` /
+  `INVALID_ARGUMENT` failures on a thread that had already committed real progress risked stranding work as `failed`.
+  → *enforce one-way `[one-way, do not reply]` orchestrator handoffs with no replies to retired threads, and recover
+  consecutive provider-400 failures after real progress via a fresh `existing_worktree` continuation thread.*
 
 ### The owner's decisions
 
