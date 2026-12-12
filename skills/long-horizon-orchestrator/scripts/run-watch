@@ -9,7 +9,7 @@ Usage: run-watch <run directory> [--watch <file>|-] [--as <computer>]
        run-watch <run directory> --update-watch <JSON|->   (merge a JSON patch into watch.json atomically, under run-watch.lock; null deletes a key; new tasks require 'worktree' or 'thread';
                    each task it touches: "ready" needs a "ready_reason" from READY_REASONS, any other status drops it;
                    a non-null "finishing" first adds the times.log lines not yet told and prints them;
-                   a top-level key outside WATCH_KEYS, or of another JSON type, is refused (exit 2), with a hint)
+                   a top-level key outside WATCH_KEYS, a usage_marks key outside USAGE_MARK_KEYS (and observed providers.jsonl windows), or another JSON type is refused (exit 2), with a hint)
 
 It reads <run directory>/watch.json (or --watch), which the orchestrator writes in Prepare and
 adds each task to at launch:
@@ -144,12 +144,13 @@ Each line starts with a word saying what it is:
                    crossing 30m, then at most hourly while still uncleaned)
   note             watch.json is missing or unreadable (the machine checks still ran)
   watch: <what>    (each wake, until fixed; never in --as mode, nor once "finished") a check watch.json turns
-                   off without a word (L-R233, L-8KBM): a top-level key outside WATCH_KEYS (with "did you mean"), one of
-                   another type, and, unless "finishing": "repo" without "integration_branch" (or the reverse),
-                   <run directory>/usage without "sampler_pid" or usage/sampler.pid, keep-awake.pid without
-                   "keep_awake_pid", or an explicit "usage_marks" object that is empty or missing a never-set weekly
-                   mark for a primary provider with running tasks (marks previously set or cleared via --update-watch
-                   stay silent)
+                   off without a word (L-R233, L-8KBM, L-XEXJ): a top-level key outside WATCH_KEYS (with "did you mean"),
+                   a usage_marks key outside USAGE_MARK_KEYS / observed providers.jsonl windows (with "did you mean"),
+                   a key or mark value of another type, and, unless "finishing": "repo" without "integration_branch"
+                   (or the reverse), <run directory>/usage without "sampler_pid" or usage/sampler.pid, keep-awake.pid
+                   without "keep_awake_pid", or an explicit "usage_marks" object that is empty or missing a never-set
+                   weekly mark for a primary provider with running tasks (marks previously set or cleared via
+                   --update-watch stay silent)
   unreachable <computer>   (each wake it happens) the SSH check of that computer gave nothing: ssh
                    failed or timed out, no run directory or no copy of run-watch there, a copy
                    older than 5.10.0 (no --as), a Python too old, run-watch out of time there, or
@@ -307,6 +308,32 @@ WATCH_KEY_HINTS = {
     "sampler": ("sampler_pid",), "lease": ("leases",), "lease_name": ("lease_prefix",), "vm": ("vms",),
     "previous": ("previous_run",),
 }
+# L-XEXJ: canonical usage_marks keys ("<provider>.<window>") matching scripts/provider-usage and scripts/heartbeat,
+# one owner (heartbeat reads these from here via RUN_WATCH_SHARED, and tests hold them against provider-usage,
+# heartbeat, run-watch, and references/).
+USAGE_MARK_PROVIDERS = ("claude", "codex", "antigravity", "opencode_go", "copilot")
+USAGE_MARK_KEYS = (
+    "claude.five_hour",
+    "claude.weekly",
+    "claude.weekly_fable",
+    "codex.five_hour",
+    "codex.weekly",
+    "antigravity.gemini_models_five_hour",
+    "antigravity.gemini_models_weekly",
+    "antigravity.claude_and_gpt_models_five_hour",
+    "antigravity.claude_and_gpt_models_weekly",
+    "antigravity.gemini_4_argon_weekly",
+    "opencode_go.five_hour",
+    "opencode_go.weekly",
+    "opencode_go.monthly",
+    "copilot.monthly",
+)
+USAGE_MARK_PROVIDER_ALIASES = {
+    "opencode": "opencode_go",
+    "agy": "antigravity",
+    "claude_code": "claude",
+    "claudeagent": "claude",
+}
 
 
 def json_type(value) -> str:
@@ -323,6 +350,140 @@ def watch_key_hint(key) -> str:
     said = str(key).strip().casefold().replace("-", "_").replace(" ", "_")
     near = list(WATCH_KEY_HINTS.get(said, ())) or difflib.get_close_matches(said, list(WATCH_KEYS), 2, 0.75)
     return f" (did you mean {' or '.join(json.dumps(k) for k in near)}?)" if near else ""
+
+
+def observed_usage_mark_keys(run_dir) -> tuple:
+    """Additional '<provider>.<window>' keys observed in <run_dir>/usage/providers.jsonl for known window-bearing
+    providers, so newly added dynamic provider windows (e.g. a new model-specific Claude week or Antigravity group)
+    work automatically once sampled without loosening validation for typos."""
+    import json
+    import os
+    import re
+    if not isinstance(run_dir, str) or not run_dir:
+        return ()
+    path = os.path.join(run_dir, "usage", "providers.jsonl")
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, os.path.getsize(path) - 300_000))
+            rows = fh.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return ()
+    base = set(USAGE_MARK_KEYS)
+    providers = set(USAGE_MARK_PROVIDERS)
+    win_re = re.compile(r"^[a-z0-9][a-z0-9_]*$")
+    found = set()
+    for row in rows:
+        try:
+            rec = json.loads(row)
+        except ValueError:
+            continue
+        provs = rec.get("providers") if isinstance(rec, dict) else None
+        if not isinstance(provs, dict):
+            continue
+        for pname, pval in provs.items():
+            if pname not in providers or not isinstance(pval, dict):
+                continue
+            wins = pval.get("windows")
+            if not isinstance(wins, dict):
+                continue
+            for wname in wins:
+                if isinstance(wname, str) and win_re.fullmatch(wname):
+                    full = f"{pname}.{wname}"
+                    if full not in base:
+                        found.add(full)
+    return tuple(sorted(found))
+
+
+def valid_usage_mark_keys(run_dir=None, candidates=None) -> tuple:
+    """Canonical USAGE_MARK_KEYS plus any additional valid windows observed in providers.jsonl (loaded lazily only
+    when needed)."""
+    if run_dir and (candidates is None or any(k not in USAGE_MARK_KEYS for k in candidates)):
+        extra = observed_usage_mark_keys(run_dir)
+        if extra:
+            return USAGE_MARK_KEYS + extra
+    return USAGE_MARK_KEYS
+
+
+def usage_mark_hint(key, valid=None) -> str:
+    """' (did you mean "provider.window"?)' for a usage_marks key outside USAGE_MARK_KEYS, else ''."""
+    import difflib
+    import json
+    import re
+    valid_list = list(USAGE_MARK_KEYS if valid is None else valid)
+    raw = str(key).strip().casefold()
+    if not raw:
+        return ""
+    if "." in raw:
+        p, w = raw.split(".", 1)
+    elif ":" in raw:
+        p, w = raw.split(":", 1)
+    elif "/" in raw:
+        p, w = raw.split("/", 1)
+    else:
+        p, w = "", raw
+    p = re.sub(r"[-\s]+", "_", p).strip("_")
+    p = USAGE_MARK_PROVIDER_ALIASES.get(p, p)
+    w = re.sub(r"[-\s]+", "_", w.strip()).strip("_")
+    w = re.sub(r"(?:^|(?<=_))(?:5h|5hr|5_hours?|five_hours|rolling|session)(?=_|$)", "five_hour", w)
+    w = re.sub(r"(?:^|(?<=_))(?:7d|7_days?|seven_days?|week)(?=_|$)", "weekly", w)
+    w = re.sub(r"(?:^|(?<=_))(?:30d|month)(?=_|$)", "monthly", w)
+    norm = f"{p}.{w}" if p else w
+    near = []
+    if norm in valid_list:
+        near = [norm]
+    elif not p and w:
+        by_win = [k for k in valid_list if k.endswith("." + w)]
+        if 1 <= len(by_win) <= 2:
+            near = by_win
+    if not near and p and w:
+        same_p = [k for k in valid_list if k.startswith(p + ".")]
+        if same_p:
+            wset = {t for t in w.split("_") if t}
+            if wset:
+                near = [k for k in same_p if set(k.split(".", 1)[1].split("_")) == wset]
+                if not near:
+                    subs = [k for k in same_p if wset < set(k.split(".", 1)[1].split("_"))]
+                    if subs:
+                        subs.sort(key=lambda k: (
+                            len(set(k.split(".", 1)[1].split("_")) - wset),
+                            -difflib.SequenceMatcher(None, w, k.split(".", 1)[1]).ratio(),
+                        ))
+                        near = subs[:2]
+            if not near:
+                wins = [k.split(".", 1)[1] for k in same_p]
+                near = [f"{p}.{m}" for m in difflib.get_close_matches(w, wins, 2, 0.65)]
+    if not near:
+        near = difflib.get_close_matches(norm, valid_list, 2, 0.72)
+    if not near:
+        return ""
+    joined = " or ".join(json.dumps(k) for k in near)
+    return f" (did you mean {joined}?)"
+
+
+def usage_mark_faults(marks, keys=None, run_dir=None) -> list:
+    """What is wrong with usage_marks entries (all of them, or those named): an unknown '<provider>.<window>' key
+    (with a nearest-name hint), or a non-numeric / non-finite value (null stands for a mark not set)."""
+    import json
+    import math
+    if not isinstance(marks, dict):
+        return []
+    check_keys = [k for k in (marks if keys is None else keys) if k in marks and marks[k] is not None]
+    if not check_keys:
+        return []
+    valid = valid_usage_mark_keys(run_dir, check_keys)
+    valid_set = set(valid)
+    faults = []
+    for key in check_keys:
+        if key not in valid_set:
+            faults.append(f"unknown usage_marks key {json.dumps(key)}{usage_mark_hint(key, valid)}")
+        else:
+            val = marks[key]
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                t = json_type(val)
+                faults.append(f"usage_marks key {json.dumps(key)} is {'an' if t[0] in 'aeiou' else 'a'} {t}, not a number")
+            elif not math.isfinite(val):
+                faults.append(f"usage_marks key {json.dumps(key)} is not a finite number")
+    return faults
 
 
 def watch_key_faults(watch: dict, keys=None) -> list:
@@ -342,19 +503,23 @@ def watch_key_faults(watch: dict, keys=None) -> list:
 
 
 def watch_key_lines(watch: dict, run_dir: str) -> list:
-    """L-R233 / L-8KBM: one "watch:" line on each wake for each check watch.json turns off without a word: a key
-    unknown or of another type, and, while the run is active, a check set up halfway (the repository without its
-    branch, the run's usage/ folder or keep-awake.pid without the process ID the check reads, or an explicit
-    "usage_marks" object that is empty or missing a weekly mark for a primary provider with running tasks). A whole
-    watch.json gives none, and a finished one none either."""
+    """L-R233 / L-8KBM / L-XEXJ: one "watch:" line on each wake for each check watch.json turns off without a word:
+    a top-level or usage_marks key unknown or of another type, and, while the run is active, a check set up halfway
+    (the repository without its branch, the run's usage/ folder or keep-awake.pid without the process ID the check
+    reads, or an explicit "usage_marks" object that is empty or missing a weekly mark for a primary provider with
+    running tasks). A whole watch.json gives none, and a finished one none either."""
     import json
     import math
     import os
     import re
     if not isinstance(watch, dict) or watch.get("finished"):
         return []
+    faults = list(watch_key_faults(watch))
+    marks = watch.get("usage_marks")
+    if isinstance(marks, dict):
+        faults.extend(usage_mark_faults(marks, run_dir=run_dir))
     lines = [f"watch: {fault}: nothing reads it" if fault.startswith("unknown") else f"watch: {fault}: its check is off"
-             for fault in watch_key_faults(watch)]
+             for fault in faults]
     if watch.get("finishing"):
         return lines
     for have, lack, check in (("repo", "integration_branch", "merge times aren't read"),
@@ -377,19 +542,20 @@ def watch_key_lines(watch: dict, run_dir: str) -> list:
                 lines.append('watch: "leases" points outside the run directory with no "lease_prefix" or "run": '
                              'shared leases need "<run>/<task>" or "<lease_prefix>-<task>" owners so runs don\'t collide; '
                              'record "lease_prefix" or "run" with --update-watch')
-    marks = watch.get("usage_marks")
     tasks = watch.get("tasks")
     if isinstance(marks, dict) and isinstance(tasks, dict):
         running = [v for v in tasks.values() if isinstance(v, dict) and v.get("status", "running") == "running"]
         if running:
-            marks_seen = set()
+            raw_seen = set()
             try:
                 with open(os.path.join(run_dir, "run-watch.state.json"), encoding="utf-8") as fh:
                     st = json.load(fh)
                 if isinstance(st, dict) and isinstance(st.get("marks_seen"), list):
-                    marks_seen = {x for x in st["marks_seen"] if isinstance(x, str)}
+                    raw_seen = {x for x in st["marks_seen"] if isinstance(x, str)}
             except (OSError, ValueError):
                 pass
+            valid_marks_set = set(valid_usage_mark_keys(run_dir, list(marks) + list(raw_seen)))
+            marks_seen = {x for x in raw_seen if x in valid_marks_set}
             needed = set()
             for v in running:
                 harness = str(v.get("harness") or "").lower()
@@ -409,21 +575,23 @@ def watch_key_lines(watch: dict, run_dir: str) -> list:
                     needed.add("codex.weekly")
             def valid_mark(val):
                 return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+            bad_type_keys = {k for k, val in marks.items() if k in valid_marks_set and val is not None and not valid_mark(val)}
             missing = [
                 k for k in sorted(needed)
-                if not valid_mark(marks.get(k))
+                if k not in bad_type_keys and not valid_mark(marks.get(k))
                 and not ((k not in marks or marks.get(k) is None) and k in marks_seen)
             ]
-            has_any = any(valid_mark(val) for val in marks.values())
+            has_any = any(k in valid_marks_set and valid_mark(val) for k, val in marks.items())
+            has_any_entry = any(val is not None for val in marks.values())
             if missing:
                 names = ", ".join(json.dumps(k) for k in missing)
-                if not has_any and not marks_seen:
+                if not has_any and not has_any_entry and not marks_seen:
                     lines.append(f'watch: "usage_marks" is empty while tasks run (missing {names}): '
                                  "weekly thresholds aren't watched; record them with --update-watch")
                 else:
                     lines.append(f'watch: "usage_marks" is missing {names} for running tasks: '
                                  "weekly thresholds aren't watched; record them with --update-watch")
-            elif not has_any and not marks_seen:
+            elif not has_any and not has_any_entry and not marks_seen:
                 lines.append('watch: "usage_marks" is empty while tasks run: '
                              "weekly thresholds aren't watched; record them with --update-watch")
     return lines
@@ -2658,9 +2826,18 @@ def main(argv: list[str]) -> int:
                             print(f"run-watch: --update-watch refuses unknown task '{tid}' without 'worktree' or 'thread'", file=sys.stderr)
                             return 2
             updated = merge_watch_patch(cur or {}, patch)
-            faults = watch_key_faults(updated, list(patch))   # L-R233: the keys it sets, as merged; null removes any
+            top_faults = watch_key_faults(updated, list(patch))   # L-R233: the keys it sets, as merged; null removes any
+            mark_faults = (usage_mark_faults(updated["usage_marks"], list(patch["usage_marks"]), run_abs)
+                           if isinstance(patch.get("usage_marks"), dict) and isinstance(updated.get("usage_marks"), dict)
+                           else [])
+            faults = top_faults + mark_faults
             if faults:
-                known = f"; the keys are {', '.join(WATCH_KEYS)}" if any(f.startswith("unknown") for f in faults) else ""
+                notes = []
+                if any(f.startswith("unknown key ") for f in top_faults):
+                    notes.append(f"the keys are {', '.join(WATCH_KEYS)}")
+                if any(f.startswith("unknown usage_marks key ") for f in mark_faults):
+                    notes.append(f"valid usage_marks keys are {', '.join(valid_usage_mark_keys(run_abs))}")
+                known = ("; " + "; ".join(notes)) if notes else ""
                 print(f"run-watch: --update-watch refuses {'; '.join(faults)}{known}: nothing changed", file=sys.stderr)
                 return 2
             refusal = settle_ready_reasons(patch, updated)
@@ -2684,9 +2861,10 @@ def main(argv: list[str]) -> int:
                 print(f"run-watch: couldn't write {wpath}: {e}", file=sys.stderr)
                 return 1
             if isinstance(patch.get("usage_marks"), dict):
+                valid_mk_set = set(valid_usage_mark_keys(run_abs, list(patch["usage_marks"])))
                 mark_keys = {
                     k for k, v in patch["usage_marks"].items()
-                    if isinstance(k, str) and (
+                    if isinstance(k, str) and k in valid_mk_set and (
                         v is None or (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v))
                     )
                 }
@@ -2697,8 +2875,9 @@ def main(argv: list[str]) -> int:
                         if st is None and not os.path.exists(st_path):
                             st = {}
                         if isinstance(st, dict):
-                            seen_m = ({x for x in st.get("marks_seen", []) if isinstance(x, str)}
-                                      if isinstance(st.get("marks_seen"), list) else set())
+                            raw_seen = [x for x in st.get("marks_seen", []) if isinstance(x, str)] if isinstance(st.get("marks_seen"), list) else []
+                            valid_all = set(valid_usage_mark_keys(run_abs, list(mark_keys) + raw_seen))
+                            seen_m = {x for x in raw_seen if x in valid_all}
                             merged_m = sorted(seen_m | mark_keys)
                             if merged_m != st.get("marks_seen"):
                                 st["marks_seen"] = merged_m
@@ -3762,14 +3941,18 @@ def main(argv: list[str]) -> int:
                   "blind": sorted(blind_told), "told": told, "idle": idle_now,
                   "hogs": sorted(hogs_told)})
     if as_computer is None and watch_readable and isinstance(watch.get("usage_marks"), dict):
-        seen_marks = ({x for x in state.get("marks_seen", []) if isinstance(x, str)}
-                      if isinstance(state.get("marks_seen"), list) else set())
+        raw_seen = [x for x in state.get("marks_seen", []) if isinstance(x, str)] if isinstance(state.get("marks_seen"), list) else []
+        valid_mk_set = set(valid_usage_mark_keys(run_dir, list(watch["usage_marks"]) + raw_seen))
+        seen_marks = {x for x in raw_seen if x in valid_mk_set}
         seen_marks |= {
             k for k, v in watch["usage_marks"].items()
-            if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+            if isinstance(k, str) and k in valid_mk_set
+            and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
         }
         if seen_marks:
             state["marks_seen"] = sorted(seen_marks)
+        else:
+            state.pop("marks_seen", None)
     failed_runs_state = {tid: (info["run_id"] or str(info["ordinal"])) for tid, info in sorted(failed_runs.items())}
     if failed_runs_state:
         state["failed_runs"] = failed_runs_state

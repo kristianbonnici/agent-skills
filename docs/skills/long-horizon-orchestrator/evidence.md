@@ -236,6 +236,13 @@ private records.
   `INVALID_ARGUMENT` failures on a thread that had already committed real progress risked stranding work as `failed`.
   → *enforce one-way `[one-way, do not reply]` orchestrator handoffs with no replies to retired threads, and recover
   consecutive provider-400 failures after real progress via a fresh `existing_worktree` continuation thread.*
+- **Misspelled `usage_marks` keys silently disabled quota threshold alerts** (2026-12): `run-watch --update-watch` and
+  per-wake `watch:` checks validated top-level `watch.json` keys but accepted arbitrary string keys inside
+  `usage_marks`, so a shorthand or misspelled window name (such as omitting `_models_` or writing `5h` for
+  `five_hour`) never matched `heartbeat`'s `f"{provider}.{window}"` lookup and never fired. → *validate `usage_marks`
+  keys and numeric values against one canonical `USAGE_MARK_KEYS` table (plus observed `providers.jsonl` windows for
+  known providers), refusing typos with nearest-name suggestions in `--update-watch`, warning per wake (and in
+  `heartbeat`'s fallback) without crashing, and holding the table against `provider-usage` and references in tests.*
 
 ### The owner's decisions
 

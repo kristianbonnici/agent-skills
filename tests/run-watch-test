@@ -2374,7 +2374,7 @@ def sc_cleanup_reflog_and_update():
         [sys.executable, "-I", script, upd_run, "--update-watch",
          json.dumps({
              "next_run": {"drop": None, "keep": 1, "deep": {"gone": None, "ok": 2}},
-             "usage_marks": {"drop": None, "keep": 3},
+             "usage_marks": {"claude.five_hour": None, "claude.weekly": 3},
              "machines": {"drop": None, "added": 4},
              "tasks": {"T1": {"cleaned": "2026-12-06T00:00:00Z"},
                        "T1-prev": {"thread": "thr-old", "status": "stopped"},
@@ -2392,7 +2392,7 @@ def sc_cleanup_reflog_and_update():
 
     upd_data = json.load(open(upd_wpath))
     assert upd_data["next_run"] == {"keep": 1, "deep": {"ok": 2}}, upd_data
-    assert upd_data["usage_marks"] == {"keep": 3}, upd_data
+    assert upd_data["usage_marks"] == {"claude.weekly": 3}, upd_data
     assert upd_data["machines"] == {"stay": 2, "added": 4}, upd_data
     assert upd_data["tasks"]["T1"]["cleaned"] == "2026-12-06T00:00:00Z", upd_data
     assert upd_data["tasks"]["T1-prev"] == {"thread": "thr-old", "status": "stopped"}, upd_data
@@ -2605,6 +2605,198 @@ def sc_watch_keys():
     # Finishing / finished suppress missing usage_marks diagnostic
     assert fresh_watch_lines("finishing", dict(base_ok, usage_marks={}, finishing=stamp(time.time()), tasks=multi_tasks))[0] == []
     assert fresh_watch_lines("finished", dict(base_ok, usage_marks={}, finished=stamp(time.time()), tasks=multi_tasks))[0] == []
+
+    # L-XEXJ: canonical usage_marks key validation (--update-watch refusal + per-wake watch: + marks_seen hygiene + drift check)
+    mark_keys = rw["USAGE_MARK_KEYS"]
+    mark_providers = set(rw["USAGE_MARK_PROVIDERS"])
+    assert len(mark_keys) == len(set(mark_keys)), f"duplicate USAGE_MARK_KEYS: {mark_keys}"
+    assert all("." in k and k.split(".", 1)[0] in mark_providers for k in mark_keys), mark_keys
+    assert not any(k.startswith("claude_api.") for k in mark_keys), mark_keys
+    # Drift check: exercise provider-usage's actual window emitters + scan run-watch, heartbeat, and references/*.md
+    pu_path = os.path.join(scripts, "provider-usage")
+    pu_mod = {"__name__": "lho_provider_usage", "__file__": pu_path}
+    with open(pu_path, encoding="utf-8") as fh:
+        exec(compile(fh.read(), pu_path, "exec"), pu_mod)
+    emitted = set()
+    # Claude live parser: session, all models, and Fable
+    pu_claude_out = (
+        "Current session: 10% used · resets 5pm (UTC)\n"
+        "Current week (all models): 25% used · resets Oct 10 at 12pm (UTC)\n"
+        "Current week (Fable): 5% used · resets Oct 10 at 12pm (UTC)\n"
+    )
+    orig_sub_run = pu_mod["subprocess"].run
+    try:
+        pu_mod["subprocess"].run = lambda *a, **kw: subprocess.CompletedProcess(
+            a[0], 0, json.dumps({"result": pu_claude_out}), "")
+        emitted |= {f"claude.{k}" for k in pu_mod["claude_live"](time.time())["windows"]}
+    finally:
+        pu_mod["subprocess"].run = orig_sub_run
+    # Codex windows
+    emitted |= {f"codex.{k}" for k in pu_mod["codex_windows"](
+        {"usedPercent": 10, "windowDurationMins": 300},
+        {"usedPercent": 20, "windowDurationMins": 10080},
+        time.time(), ("usedPercent", "windowDurationMins"))}
+    # Antigravity live groups (Ultra + Pro Argon)
+    orig_agy = pu_mod["agy_command"]
+    try:
+        def fake_agy(cmd):
+            if cmd == "/usage":
+                return {"groups": [
+                    {"name": "Gemini Models", "buckets": [
+                        {"window": "5h", "remaining_fraction": 0.9},
+                        {"window": "weekly", "remaining_fraction": 0.8},
+                    ]},
+                    {"name": "Claude and GPT Models", "buckets": [
+                        {"window": "5h", "remaining_fraction": 0.7},
+                        {"window": "weekly", "remaining_fraction": 0.6},
+                    ]},
+                    {"name": "Gemini 4 Argon", "buckets": [
+                        {"window": "weekly", "remaining_fraction": 0.5},
+                    ]},
+                ]}
+            return {}
+        pu_mod["agy_command"] = fake_agy
+        emitted |= {f"antigravity.{k}" for k in pu_mod["antigravity_live"](time.time())["windows"]}
+    finally:
+        pu_mod["agy_command"] = orig_agy
+    # Copilot live
+    try:
+        pu_mod["subprocess"].run = lambda *a, **kw: subprocess.CompletedProcess(
+            a[0], 0, json.dumps({"quota_snapshots": {"premium_interactions": {"percent_remaining": 80}}}), "")
+        emitted |= {f"copilot.{k}" for k in pu_mod["copilot_live"](time.time())["windows"]}
+    finally:
+        pu_mod["subprocess"].run = orig_sub_run
+    # OpenCode Go live
+    orig_go_keys, orig_go_usage = pu_mod["opencode_go_keys"], pu_mod["go_usage"]
+    try:
+        pu_mod["opencode_go_keys"] = lambda: ["k"]
+        pu_mod["go_usage"] = lambda _k: {"usage": {
+            "rolling": {"percent": 10}, "weekly": {"percent": 20}, "monthly": {"percent": 30},
+        }}
+        emitted |= {f"opencode_go.{k}" for k in pu_mod["opencode_go_live"](time.time())["windows"]}
+    finally:
+        pu_mod["opencode_go_keys"], pu_mod["go_usage"] = orig_go_keys, orig_go_usage
+    assert emitted <= set(mark_keys), f"provider-usage emitted keys missing from USAGE_MARK_KEYS: {sorted(emitted - set(mark_keys))}"
+    # Every provider.window key referenced by run-watch, heartbeat, and skill references must be in USAGE_MARK_KEYS
+    referenced = set()
+    ref_pat = re.compile(r"\b(?:claude|codex|antigravity|opencode_go|copilot)\.(?:five_hour|weekly(?:_[a-z0-9_]+)?|monthly|[a-z0-9_]+_(?:five_hour|weekly|monthly))\b(?![\"'`]*\s*→)")
+    for p in (os.path.join(scripts, "run-watch"), os.path.join(scripts, "heartbeat")):
+        referenced |= set(ref_pat.findall(open(p, encoding="utf-8").read()))
+    ref_dir = os.path.join(os.path.dirname(scripts), "references")
+    for fn in os.listdir(ref_dir):
+        if fn.endswith(".md"):
+            referenced |= set(ref_pat.findall(open(os.path.join(ref_dir, fn), encoding="utf-8").read()))
+    assert referenced <= set(mark_keys), f"referenced keys missing from USAGE_MARK_KEYS: {sorted(referenced - set(mark_keys))}"
+    assert {"antigravity.claude_and_gpt_models_weekly", "antigravity.gemini_models_weekly",
+            "claude.weekly", "claude.weekly_fable", "codex.weekly"} <= referenced, referenced
+
+    # --update-watch accepts every canonical USAGE_MARK_KEYS entry (int and float) and null removal
+    d_um = os.path.join(sub, "run-usage-mark-keys")
+    os.makedirs(d_um, exist_ok=True)
+    um_wpath = os.path.join(d_um, "watch.json")
+    all_valid_marks = {k: (50.5 if i % 2 else 50) for i, k in enumerate(mark_keys)}
+    r_all = update_watch(d_um, env, dict(base_ok, usage_marks=all_valid_marks, tasks={}))
+    assert r_all.returncode == 0 and r_all.stderr == "", (r_all.returncode, r_all.stderr)
+    assert json.load(open(um_wpath))["usage_marks"] == all_valid_marks
+    assert [l for l in run_watch(d_um, env) if l.startswith("watch:")] == []
+    # Null removal deletes a valid key cleanly
+    assert update_watch(d_um, env, {"usage_marks": {"copilot.monthly": None}}).returncode == 0
+    assert "copilot.monthly" not in json.load(open(um_wpath))["usage_marks"]
+
+    def refused_um(patch, *words):
+        before = open(um_wpath, "rb").read()
+        r = update_watch(d_um, env, patch)
+        assert r.returncode == 2, (patch, r.returncode, r.stdout, r.stderr)
+        for w in words:
+            assert w in r.stderr, (patch, w, r.stderr)
+        assert open(um_wpath, "rb").read() == before, patch
+
+    # Misspelled / shorthand / bogus keys refused with nearest-name hints and watch.json untouched
+    refused_um({"usage_marks": {"antigravity.claude_and_gpt_weekly": 80}},
+               'unknown usage_marks key "antigravity.claude_and_gpt_weekly"',
+               'did you mean "antigravity.claude_and_gpt_models_weekly"?',
+               "valid usage_marks keys are", "nothing changed")
+    refused_um({"usage_marks": {"antigravity.claude_and_gpt_5h": 80}},
+               'did you mean "antigravity.claude_and_gpt_models_five_hour"?')
+    refused_um({"usage_marks": {"antigravity.gemini_5h": 85}},
+               'did you mean "antigravity.gemini_models_five_hour"?')
+    refused_um({"usage_marks": {"codex.5h": 60}},
+               'unknown usage_marks key "codex.5h"', 'did you mean "codex.five_hour"?')
+    refused_um({"usage_marks": {"claude.seven_day": 50}},
+               'did you mean "claude.weekly"?')
+    refused_um({"usage_marks": {"claude.fable_weekly": 20}},
+               'did you mean "claude.weekly_fable"?')
+    refused_um({"usage_marks": {"opencode.weekly": 50}},
+               'did you mean "opencode_go.weekly"?')
+    refused_um({"usage_marks": {"opencode_go.rolling": 50}},
+               'did you mean "opencode_go.five_hour"?')
+    refused_um({"usage_marks": {"copilot.month": 80}},
+               'did you mean "copilot.monthly"?')
+    refused_um({"usage_marks": {"gemini_models_weekly": 50}},
+               'did you mean "antigravity.gemini_models_weekly"?')
+    refused_um({"usage_marks": {"foo.bar": 50}},
+               'unknown usage_marks key "foo.bar"; valid usage_marks keys are')
+    refused_um({"usage_marks": {"": 50}},
+               'unknown usage_marks key ""')
+    # Invalid value types on valid keys refused without corrupting watch.json
+    refused_um({"usage_marks": {"claude.weekly": "50"}},
+               'usage_marks key "claude.weekly" is a string, not a number', "nothing changed")
+    refused_um({"usage_marks": {"claude.weekly": True}},
+               'usage_marks key "claude.weekly" is a boolean, not a number')
+    refused_um({"usage_marks": {"claude.weekly": [50]}},
+               'usage_marks key "claude.weekly" is an array, not a number')
+    refused_um({"usage_marks": {"claude.weekly": {"limit": 50}}},
+               'usage_marks key "claude.weekly" is an object, not a number')
+    # Non-finite float (NaN) refused
+    r_nan = run_cmd([sys.executable, "-I", script, d_um, "--update-watch", '{"usage_marks": {"claude.weekly": NaN}}'],
+                    env=env, timeout=60)
+    assert r_nan.returncode == 2 and "not a finite number" in r_nan.stderr, (r_nan.returncode, r_nan.stderr)
+
+    # Hand-edited unknown key in watch.json: per-wake watch: warns with hint, never crashes, never enters marks_seen,
+    # allows unrelated patches, and can be deleted atomically with null (even alongside adding the right key)
+    d_hand = os.path.join(sub, "run-marks-hand")
+    os.makedirs(d_hand, exist_ok=True)
+    hand_wpath = os.path.join(d_hand, "watch.json")
+    hand_watch = dict(base_ok, usage_marks={"antigravity.claude_and_gpt_weekly": 80, "codex.5h": 60},
+                      tasks={"C": {"worktree": "/wt/c", "harness": "antigravity", "model": "claude-sonnet-5-5", "status": "running"}})
+    json.dump(hand_watch, open(hand_wpath, "w"))
+    said_hand = [l for l in run_watch(d_hand, env) if l.startswith("watch:")]
+    assert any('unknown usage_marks key "antigravity.claude_and_gpt_weekly" (did you mean "antigravity.claude_and_gpt_models_weekly"?): nothing reads it' in l for l in said_hand), said_hand
+    assert any('unknown usage_marks key "codex.5h" (did you mean "codex.five_hour"?): nothing reads it' in l for l in said_hand), said_hand
+    assert any('"usage_marks" is missing "antigravity.claude_and_gpt_models_weekly" for running tasks' in l for l in said_hand), said_hand
+    hand_state = json.load(open(os.path.join(d_hand, "run-watch.state.json")))
+    assert "antigravity.claude_and_gpt_weekly" not in hand_state.get("marks_seen", []), hand_state
+    assert "codex.5h" not in hand_state.get("marks_seen", []), hand_state
+    # Unrelated patch succeeds while bad key is still there, and null removes bad keys without adding them to marks_seen
+    assert update_watch(d_hand, env, {"queued": []}).returncode == 0
+    assert update_watch(d_hand, env, {"usage_marks": {
+        "antigravity.claude_and_gpt_weekly": None, "codex.5h": None,
+        "antigravity.claude_and_gpt_models_weekly": 80,
+    }}).returncode == 0
+    assert json.load(open(hand_wpath))["usage_marks"] == {"antigravity.claude_and_gpt_models_weekly": 80}
+    hand_state2 = json.load(open(os.path.join(d_hand, "run-watch.state.json")))
+    assert hand_state2.get("marks_seen") == ["antigravity.claude_and_gpt_models_weekly"], hand_state2
+    assert [l for l in run_watch(d_hand, env) if l.startswith("watch:")] == []
+    # Finishing still flags unknown usage_marks keys; finished suppresses all watch: lines
+    assert watch_lines(dict(base_ok, finishing=stamp(time.time()), usage_marks={"codex.5h": 60})) == [
+        'watch: unknown usage_marks key "codex.5h" (did you mean "codex.five_hour"?): nothing reads it']
+    assert watch_lines(dict(base_ok, finished=stamp(time.time()), usage_marks={"codex.5h": 60})) == []
+
+    # Dynamic provider window observed in usage/providers.jsonl is accepted for known providers, while claude_api / bogus ignored
+    d_dyn = os.path.join(sub, "run-marks-dynamic")
+    os.makedirs(os.path.join(d_dyn, "usage"), exist_ok=True)
+    with open(os.path.join(d_dyn, "usage", "providers.jsonl"), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"t": stamp(time.time()), "providers": {
+            "claude": {"windows": {"weekly_sonnet": {"used": 12.0}}},
+            "claude_api": {"windows": {"monthly": {"used": 5.0}}},
+            "bogus_provider": {"windows": {"weekly": {"used": 5.0}}},
+        }}) + "\n")
+    assert update_watch(d_dyn, env, dict(base_ok, usage_marks={"claude.weekly_sonnet": 40}, tasks={})).returncode == 0
+    assert [l for l in run_watch(d_dyn, env) if l.startswith("watch:")] == []
+    r_api = update_watch(d_dyn, env, {"usage_marks": {"claude_api.monthly": 40}})
+    assert r_api.returncode == 2 and 'unknown usage_marks key "claude_api.monthly"' in r_api.stderr, (r_api.returncode, r_api.stderr)
+    r_bog = update_watch(d_dyn, env, {"usage_marks": {"bogus_provider.weekly": 40}})
+    assert r_bog.returncode == 2 and 'unknown usage_marks key "bogus_provider.weekly"' in r_bog.stderr, (r_bog.returncode, r_bog.stderr)
 
 
 def sc_failed_run():
