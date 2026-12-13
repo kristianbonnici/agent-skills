@@ -2,7 +2,7 @@
 name: review-gate
 description: Review a finished code change with independent reviewer agents before it merges. Pick a level (light, standard or deep) from what the diff touches, choose reviewers from other model families with fallbacks when a subscription is short, brief them neutrally, verify and tag every finding, fix what is real, and re-review only logic fixes while the review converges (five rounds at most). Use before an agent merges its own change, whenever a brief says to run the review gate, and when the user asks for an independent review of a change by other models.
 metadata:
-  version: 8.27.0
+  version: 8.28.0
 ---
 
 # Review Gate
@@ -86,9 +86,9 @@ Then report non-convergence, list open blockers and follow-ups with needed fixes
 
 ## 6. Record the result
 
-Keep the gate's record in one folder outside the repository (in an orchestrated run, `<run directory>/<your task ID>/review/`): each reviewer's report, whole and unedited, saved when it arrives, and `review.json`, the gate's facts with one entry per finding per reviewer who raised it, your tag beside the reviewer's, and `area` (required on blockers; ranked across gates by `scripts/review-records hotspots`). [references/record.md](references/record.md) has the rest: where, and each field.
+Keep the record in one folder outside the repo (in an orchestrated run, `<run directory>/<task ID>/review/`): each reviewer's unedited report saved on arrival, and `review.json` (one entry per finding per reviewer, your tag beside theirs, `area` required on blockers and ranked by `scripts/review-records hotspots`; [references/record.md](references/record.md)).
 
-Then run `scripts/review-records table [--forbid-instance <id> ...] <folder>`: it checks the record, warns on stderr on a cap breach (if it flags an out-of-cap follow-up fix no later round reviewed, undo it, drop its `commit` in `review.json`, list it open, and rerun `table` before merging), and prints the Review section's first lines. Start your handoff's or reply's Review section with those stdout lines as printed (don't paste the stderr warning) and finish the verdict line ([references/record.md](references/record.md#the-review-section)):
+Before merging, run `scripts/review-records check-merge [--forbid-instance <id> ...] <folder>` (exit `0` = merge-eligible; nonzero = do not merge — undo any unreviewed out-of-cap follow-up fix, drop its `commit`, list it open, and rerun; [references/record.md](references/record.md#the-review-lines)). Run `scripts/review-records table [--forbid-instance <id> ...] <folder>` (warns on stderr on a cap breach) to print the Review section's first lines; paste stdout as printed (no stderr warning) and finish the verdict line ([references/record.md](references/record.md#the-review-section)):
 
 ```markdown
 **Review: <Light, Standard or Deep>, <1 round or n rounds>.** <Why that level, in a few words.> <What the table adds up to, and what is still open.>
@@ -114,7 +114,7 @@ Then run `scripts/review-records table [--forbid-instance <id> ...] <folder>`: i
 *Record: <the record folder's path>.*
 ```
 
-After the lines, list every finding with its commit, open fix or reason, a `Pictures:` line and "A reviewer held", as [references/record.md](references/record.md#the-review-section) says.
+Below those lines, list every finding (commit, open fix or reason), `Pictures:`, and "A reviewer held" ([references/record.md](references/record.md#the-review-section)).
 
 In T3, once the gate ends (every reviewer reported or stopped, the wake deleted), settle every finished or cancelled reviewer thread you started, passing `threadId` explicitly on every call, and list any you couldn't in your handoff or reply ([references/launching.md](references/launching.md#in-t3)).
 

@@ -374,7 +374,8 @@ for place in [p for p in places(example) if p]:
             problems = module.shape_problems(record)
             mid_problems = module.shape_problems(record, mid_gate=True)
             if not problems:
-                module.counts(record), module.lowered_defects(record), module.round_count(record), module.cap_diagnostics(record)
+                diag = module.cap_diagnostics(record)
+                module.counts(record), module.lowered_defects(record), module.round_count(record), module.merge_diagnostics(record, diag)
             if not mid_problems:
                 module.cap_diagnostics(record)
         except Exception as error:
@@ -391,6 +392,12 @@ for args in ((), ("table",), ("table", ""), ("table", good, "extra"), ("table", 
              ("table", "--forbid-instance", "-foo", good), ("table", "--unknown", good), ("table", "--"),
              ("check-next",), ("check-next", ""), ("check-next", good, "extra"),
              ("check-next", "--unknown", good), ("check-next", "--"), ("check-next", "--", ""),
+             ("check-merge",), ("check-merge", ""), ("check-merge", good, "extra"),
+             ("check-merge", "--json"), ("check-merge", "--unknown", good),
+             ("check-merge", "--"), ("check-merge", "--", ""),
+             ("check-merge", "--forbid-instance"), ("check-merge", "--forbid-instance", "", good),
+             ("check-merge", "--forbid-instance=", good), ("check-merge", "--forbid-instance", "-foo", good),
+             ("check-merge", "--forbid-instance", "--forbid-instance=claudeAgent_api", good),
              ("totals", "--since", "yesterday"), ("totals", "--all"), ("sum",)):
     done = run(*args)
     assert done.returncode == 64 and done.stderr.startswith("Usage:") and done.stdout == "", (args, done.stderr)
@@ -3157,6 +3164,274 @@ tot_hist = json.loads(subprocess.run([sys.executable, "-I", script, "totals", "-
 assert tot_hist["gates"] == 5 and tot_hist["unread"] == [], tot_hist
 hs_hist = json.loads(run("hotspots", "--json", hist_dir).stdout)
 assert hs_hist["records"] == 1 and hs_hist["skipped"] == [], hs_hist
+
+# 23. 8.28.0: review-records check-merge (L-LM3T + L-XHT2) — strict merge admission over full gate history.
+assert "scripts/review-records check-merge" in skill_text
+assert "scripts/review-records check-merge [--forbid-instance <id> ...] [--json] <folder>" in record_doc
+
+# 23a. Clean passed gates pass (exit 0) in plain and --json modes, with --forbid-instance and -- support.
+for label, ok_dir, exp_prefix in (
+    ("example-deep-2r", good, "PASS: Deep gate (2 rounds, passed) meets merge admission checks."),
+    ("clean-std-1r", os.path.join(work, "clean"), "PASS: Standard gate (1 round, passed) meets merge admission checks."),
+    ("r1-zero", r1_zero_dir, "PASS: Standard gate (1 round, passed) meets merge admission checks."),
+    ("r1-blocker-fu", r1_ok_dir, "PASS: Standard gate (1 round, passed) meets merge admission checks."),
+    ("r1-limit-3", os.path.join(work, "cap", "r1-limit-3"), "PASS: Standard gate (1 round, passed) meets merge admission checks."),
+    ("r2-clean", r2_clean_dir, "PASS: Standard gate (2 rounds, passed) meets merge admission checks."),
+    ("conv-420", conv_r3_dir, "PASS: Standard gate (3 rounds, passed) meets merge admission checks."),
+    ("visual-r3-clean", v_blk_r3_dir, "PASS: Standard gate (2 rounds, passed) meets merge admission checks."),
+):
+    cm_plain = run("check-merge", ok_dir)
+    cm_json = run("check-merge", "--json", ok_dir)
+    assert cm_plain.returncode == 0 and cm_plain.stderr == "" and cm_plain.stdout.strip() == exp_prefix, (label, cm_plain)
+    assert cm_json.returncode == 0 and cm_json.stderr == "", (label, cm_json)
+    js = json.loads(cm_json.stdout)
+    assert js["decision"] == "PASS" and js["reasons"] == [] and js["refusal_class"] is None and js["cap_breaches"]["breached"] is False, (label, js)
+
+# Flag ordering, --forbid-instance, -- separator, and dash-prefixed folder name in check-merge.
+for args in (
+    ("check-merge", "--forbid-instance", "claudeAgent_api", excl_ok_dir),
+    ("check-merge", excl_ok_dir, "--forbid-instance=claudeAgent_api", "--json"),
+    ("check-merge", "--json", "--forbid-instance", "claudeAgent_api", "--", excl_ok_dir),
+):
+    res = run(*args)
+    assert res.returncode == 0 and res.stderr == "", (args, res)
+cm_dash = subprocess.run([sys.executable, "-I", script, "check-merge", "-review"],
+                         capture_output=True, text=True, env=env, cwd=work, timeout=60)
+assert cm_dash.returncode == 0 and cm_dash.stdout.startswith("PASS: Standard gate (1 round, passed)"), cm_dash
+
+# 5-round converging gate ending in 0 blockers (5->4->3->2->0) passes merge admission.
+conv_5_pass = make_blocker_rounds([5, 4, 3, 2, 0])
+conv_5_pass["result"] = "passed"
+assert run("check-merge", save(os.path.join(work, "cm", "conv-5-pass"), conv_5_pass)).returncode == 0
+
+def finalize_827(rec, result="passed", date="2026-12-13"):
+    rec["result"], rec["date"] = result, date
+    all_keys = {}
+    for rev in rec["reviewers"]:
+        non_reply = [str(r) for r in rev["rounds"] if r != "reply"]
+        if len(non_reply) >= 2:
+            rev["round_minutes"] = {k: 1.0 for k in non_reply}
+        for k in non_reply:
+            all_keys[k] = 1.0
+    if all_keys:
+        rec["round_minutes"] = all_keys
+    return rec
+
+# Single-area 3-round decreasing convergence ending at 0 blockers passes WITH advisory note.
+area_conv_pass = copy.deepcopy(area_conv_631)
+area_conv_pass["findings"][-1]["commit"] = "0000020"
+area_conv_pass["reviewers"][0]["rounds"] = [1, 2, 3, 4]
+area_conv_pass["reviewers"][0]["reports"].append("round-4-sol.md")
+finalize_827(area_conv_pass)
+cm_area_adv = run("check-merge", save(os.path.join(work, "cm", "area-conv-pass"), area_conv_pass))
+assert cm_area_adv.returncode == 0 and cm_area_adv.stdout.startswith("PASS: Standard gate (4 rounds, passed)"), cm_area_adv
+assert 'Note: area "src/foo" had blockers in 3 consecutive decreasing rounds' in cm_area_adv.stdout, cm_area_adv.stdout
+
+# 23b. Schema / file / forbidden-instance / prior errors exit 64 (stderr "the record fails its check:", empty stdout).
+# L-XHT2: hand-edited invalid tag "fixed" in review.json -> exit 64!
+fixed_tag = copy.deepcopy(example)
+fixed_tag["findings"][0]["tag"] = "fixed"
+fixed_tag["findings"][1]["tag"] = "fixed"
+cm_fixed_tag = run("check-merge", save(os.path.join(work, "cm", "bad-fixed-tag"), fixed_tag))
+assert cm_fixed_tag.returncode == 64 and cm_fixed_tag.stdout == "" and "the record fails its check:" in cm_fixed_tag.stderr
+assert '"tag" isn\'t one of blocker, follow-up, nit, pre-existing, rejected' in cm_fixed_tag.stderr, cm_fixed_tag.stderr
+
+# Forbidden provider_instance via --forbid-instance (reviewer and launched skipped) and via excluded_instances -> exit 64.
+bad_prior_fin = finalize_827(rec827([copy.deepcopy(sol_r1)], [], prior="../no-such-dir"))
+bad_prior_fin_dir = save(os.path.join(prior_task, "bad-prior-missing-fin"), bad_prior_fin)
+for bad_args, exp_err in (
+    (("check-merge", "--forbid-instance", "claudeAgent_api", cli_bad_dir), '"provider_instance" "claudeAgent_api" is excluded'),
+    (("check-merge", "--forbid-instance=claudeAgent_api", "--json", cli_skip_dir), 'skipped "Claude Opus 5.5": "provider_instance" "claudeAgent_api" is excluded'),
+    (("check-merge", os.path.join(work, "bad", "excluded-in-record")), '"provider_instance" "claudeAgent_api" is excluded'),
+    (("check-merge", mid_ok_dir), '"result" isn\'t one of passed, stopped, no reviewer, reported'),
+    (("check-merge", os.path.join(work, "bad", "no-report")), 'report "round-1-terra.md" isn\'t a file'),
+    (("check-merge", no_area_dir), 'finding 1: "area" is missing'),
+    (("check-merge", bad_prior_fin_dir), "doesn't exist"),
+    (("check-merge", os.path.join(work, "nowhere")), "no review.json"),
+    (("check-merge", os.path.join(work, "bad", "not-json")), "isn't valid JSON"),
+):
+    res = run(*bad_args)
+    assert res.returncode == 64 and res.stdout == "" and exp_err in res.stderr, (bad_args, res.returncode, res.stdout, res.stderr)
+
+# 23c. Non-passed finalized results exit 1 (REFUSE [result]) while table still exits 0.
+reported_rec = copy.deepcopy(clean)
+reported_rec["result"] = "reported"
+reported_dir = save(os.path.join(work, "cm", "reported"), reported_rec)
+for label, non_pass_dir, exp_classes, exp_substr in (
+    ("stopped-note", os.path.join(work, "cap", "note-stop"), ["result"], 'gate result is "stopped", not "passed"'),
+    ("stopped-5r", five_dir, ["result", "round-cap"], "reached the 5-round limit (5 numbered rounds)"),
+    ("no-reviewer", os.path.join(work, "none"), ["result", "no-rounds"], 'gate result is "no reviewer", not "passed"'),
+    ("reported", reported_dir, ["result"], 'gate result is "reported", not "passed"'),
+):
+    cm_p = run("check-merge", non_pass_dir)
+    cm_j = run("check-merge", "--json", non_pass_dir)
+    tb_p = run("table", non_pass_dir)
+    assert cm_p.returncode == 1 and cm_p.stderr == "" and cm_p.stdout.startswith("REFUSE [result]:") and exp_substr in cm_p.stdout, (label, cm_p)
+    assert cm_j.returncode == 1 and json.loads(cm_j.stdout)["decision"] == "REFUSE" and json.loads(cm_j.stdout)["refusal_classes"] == exp_classes, (label, cm_j.stdout)
+    assert tb_p.returncode == 0, (label, tb_p.stderr)
+
+# Passed gate with only a reply-only reviewer (0 numbered rounds) -> REFUSE [no-rounds].
+cm_reply_only = run("check-merge", os.path.join(work, "cap", "reply-only"))
+assert cm_reply_only.returncode == 1 and cm_reply_only.stdout.startswith("REFUSE [no-rounds]:"), cm_reply_only
+
+# 23d. Whole-history stop violations on "result": "passed" gates (L-LM3T) -> exit 1 while table exits 0.
+# 9-round gate that ignored R4 non-convergence and the 5-round max before ending at 0 blockers.
+l_lm3t_9r = make_blocker_rounds([5, 3, 3, 3, 2, 2, 1, 1, 0])
+l_lm3t_9r["result"] = "passed"
+l_lm3t_dir = save(os.path.join(work, "cm", "l-lm3t-9r"), l_lm3t_9r)
+cm_9r = run("check-merge", l_lm3t_dir)
+cm_9r_js = json.loads(run("check-merge", "--json", l_lm3t_dir).stdout)
+assert cm_9r.returncode == 1 and cm_9r.stdout.startswith("REFUSE [non-convergence]: do not merge:\n"), cm_9r.stdout
+assert "[non-convergence] blocker count did not fall" in cm_9r.stdout
+assert "[round-cap] exceeded the 5-round limit (9 numbered rounds)" in cm_9r.stdout, cm_9r.stdout
+assert cm_9r_js["decision"] == "REFUSE" and cm_9r_js["refusal_classes"] == ["non-convergence", "round-cap"], cm_9r_js
+assert run("table", l_lm3t_dir).returncode == 0
+# check-next also flags round-cap on >5 numbered rounds even when latest round has 0 blockers.
+cn_9r = run("check-next", l_lm3t_dir)
+assert cn_9r.returncode == 1 and "[round-cap] exceeded the 5-round limit (9 numbered rounds)" in cn_9r.stdout, cn_9r.stdout
+
+# 6-round monotonically decreasing gate (6->5->4->3->2->0, no non-convergence, but >5 rounds) -> REFUSE [round-cap]!
+mono_6r = make_blocker_rounds([6, 5, 4, 3, 2, 0])
+mono_6r["result"] = "passed"
+mono_6r_dir = save(os.path.join(work, "cm", "mono-6r"), mono_6r)
+cm_6r = run("check-merge", mono_6r_dir)
+assert cm_6r.returncode == 1 and cm_6r.stdout == "REFUSE [round-cap]: exceeded the 5-round limit (6 numbered rounds).\n", cm_6r.stdout
+assert run("table", mono_6r_dir).returncode == 0
+cn_6r = run("check-next", mono_6r_dir)
+assert cn_6r.returncode == 1 and "[round-cap] exceeded the 5-round limit (6 numbered rounds)" in cn_6r.stdout, cn_6r.stdout
+
+# 5-round gate whose round 5 still had 1 committed blocker, marked "passed" -> REFUSE [round-cap]!
+five_passed = make_blocker_rounds([5, 4, 3, 2, 1])
+five_passed["result"] = "passed"
+cm_5p = run("check-merge", save(os.path.join(work, "cm", "five-passed-blk"), five_passed))
+assert cm_5p.returncode == 1 and cm_5p.stdout == "REFUSE [round-cap]: reached the 5-round limit (5 numbered rounds).\n", cm_5p.stdout
+
+# 5-round gate ending 0 blockers + post-round visual look blocker committed -> REFUSE [round-cap]!
+five_vis_blk = copy.deepcopy(conv_5_pass)
+five_vis_blk["reviewers"][0]["rounds"].append("visual look")
+five_vis_blk["reviewers"][0]["reports"].append("look-1-sol.md")
+five_vis_blk["findings"].append(
+    {"id": 99, "round": 6, "look": "visual look", "reviewer": five_vis_blk["reviewers"][0]["name"],
+     "reviewer_tag": "blocker", "tag": "blocker", "checked": "run", "commit": "0000099", "title": "Visual blocker after R5"}
+)
+cm_5vis = run("check-merge", save(os.path.join(work, "cm", "five-vis-blk"), five_vis_blk))
+assert cm_5vis.returncode == 1 and cm_5vis.stdout.startswith("REFUSE [round-cap]:"), cm_5vis.stdout
+
+# Earlier non-convergence ignored and continued to 0 blockers (4->4->4->0 and sawtooth 4->4->2->2->0) -> REFUSE [non-convergence]!
+for label, seq in (("nc-4440", [4, 4, 4, 0]), ("nc-44220", [4, 4, 2, 2, 0])):
+    rec_nc = make_blocker_rounds(seq)
+    rec_nc["result"] = "passed"
+    res = run("check-merge", save(os.path.join(work, "cm", label), rec_nc))
+    assert res.returncode == 1 and res.stdout.startswith("REFUSE [non-convergence]:"), (label, res.stdout)
+
+# 3-round recurring blocker (same ID and recurrence_of chain) that later reached R4=0 -> REFUSE [non-convergence]!
+recur_id_pass = finalize_827(rec827(
+    [{"name": sol_r1["name"], "rounds": [1, 2, 3, 4], "reports": [f"round-{i}-sol.md" for i in range(1, 5)]}],
+    [
+        blk_area(1, 1, "src/a", commit="0000001"), blk_area(2, 1, "src/b", commit="0000002"),
+        blk_area(3, 1, "src/c", commit="0000003"), blk_area(4, 1, "src/d", commit="0000004"),
+        blk_area(1, 2, "src/a", commit="0000011"), blk_area(5, 2, "src/b", commit="0000005"),
+        blk_area(1, 3, "src/a", commit="0000021"),
+    ],
+))
+cm_rid = run("check-merge", save(os.path.join(work, "cm", "recur-id-pass"), recur_id_pass))
+assert cm_rid.returncode == 1 and "finding #1 was a blocker in 3 consecutive numbered rounds (rounds 1, 2, 3)" in cm_rid.stdout, (cm_rid.returncode, cm_rid.stdout, cm_rid.stderr)
+
+chain3_pass = copy.deepcopy(chain_3)
+chain3_pass["findings"][-1]["commit"] = "0000009"
+chain3_pass["reviewers"][0]["rounds"] = [1, 2, 3, 4]
+chain3_pass["reviewers"][0]["reports"].append("round-4-sol.md")
+finalize_827(chain3_pass)
+cm_c3 = run("check-merge", save(os.path.join(work, "cm", "chain-3-pass"), chain3_pass))
+assert cm_c3.returncode == 1 and "finding #1 (recurrence chain #1 -> #5 -> #9) was a blocker in 3 consecutive numbered rounds" in cm_c3.stdout, (cm_c3.returncode, cm_c3.stdout, cm_c3.stderr)
+
+# Per-area non-convergence (src/foo 1->1->1->0 while total fell 5->3->1->0) -> REFUSE [non-convergence]!
+area_flat_pass = copy.deepcopy(area_flat)
+area_flat_pass["findings"][-1]["commit"] = "0000009"
+area_flat_pass["reviewers"][0]["rounds"] = [1, 2, 3, 4]
+area_flat_pass["reviewers"][0]["reports"].append("round-4-sol.md")
+finalize_827(area_flat_pass)
+cm_af = run("check-merge", save(os.path.join(work, "cm", "area-flat-pass"), area_flat_pass))
+assert cm_af.returncode == 1 and 'area "src/foo" blocker count did not fall in 2 rounds' in cm_af.stdout, (cm_af.returncode, cm_af.stdout, cm_af.stderr)
+
+# Prior stopped-gate recurrence fixed in R1, R2=0, marked "passed" -> REFUSE [non-convergence]!
+prior_pass = finalize_827(rec827([copy.deepcopy(sol_r12)], [blk_area(5, 1, "src/auth", commit="0000005", recurrence_of=3)],
+                                 prior="../review"))
+cm_pr = run("check-merge", save(os.path.join(prior_task, "review-fixup-passed"), prior_pass))
+assert cm_pr.returncode == 1 and "finding #5 (recurrence of #3) was already a blocker in the prior stopped gate" in cm_pr.stdout, (cm_pr.returncode, cm_pr.stdout, cm_pr.stderr)
+
+# Named-look blockers (rebase look, second opinion, ambiguous look) even when followed by a 0-blocker round -> REFUSE [look]!
+for label, look_rounds, look_reports, look_finding in (
+    ("rebase-then-r3-zero", [1, "rebase look", 3], ["round-1-s.md", "look-1-s.md", "round-3-s.md"],
+     {"id": 2, "round": 2, "look": "rebase look", "reviewer": "Claude Sonnet 5.5, high",
+      "reviewer_tag": "blocker", "tag": "blocker", "checked": "test", "commit": "b2c3d4e", "title": "Rebase bug"}),
+    ("second-opinion-then-r3-zero", [1, "second opinion", 3], ["round-1-s.md", "look-1-s.md", "round-3-s.md"],
+     {"id": 2, "round": 2, "look": "second opinion", "reviewer": "Claude Sonnet 5.5, high",
+      "reviewer_tag": "blocker", "tag": "blocker", "checked": "second opinion", "commit": "b2c3d4e", "title": "Second opinion bug"}),
+    ("ambig-then-r3-zero", [1, "visual look", "rebase look", 3], ["round-1-s.md", "look-1-s.md", "look-2-s.md", "round-3-s.md"],
+     {"id": 2, "round": 2, "reviewer": "Claude Sonnet 5.5, high",
+      "reviewer_tag": "blocker", "tag": "blocker", "checked": "test", "commit": "b2c3d4e", "title": "Ambiguous look bug"}),
+):
+    look_rec = base_cap(
+        [{"name": "Claude Sonnet 5.5, high", "rounds": look_rounds, "reports": look_reports}],
+        [{"id": 1, "round": 1, "reviewer": "Claude Sonnet 5.5, high", "reviewer_tag": "blocker",
+          "tag": "blocker", "checked": "test", "commit": "a1b2c3d", "title": "R1 blocker"}, look_finding],
+        result="passed",
+    )
+    ldir = save(os.path.join(work, "cm", label), look_rec)
+    cm_l = run("check-merge", ldir)
+    assert cm_l.returncode == 1 and cm_l.stdout.startswith("REFUSE [look]:"), (label, cm_l.stdout)
+    # Ordering-independent check-next also flags [look] even after later numbered round 3.
+    cn_l = run("check-next", ldir)
+    assert cn_l.returncode == 1 and "[look]" in cn_l.stdout, (label, cn_l.stdout)
+
+# 23e. Out-of-cap follow-up fixes on "result": "passed" gates -> REFUSE [cap-breach] while table exits 0 with warning.
+for label, fu_dir, exp_substr in (
+    ("r1-zero-fu", r1_fu_dir, "follow-up #2 fixed in-gate in round 1 with 0 round-1 blockers"),
+    ("r2-fu", r2_fu_dir, "follow-up #3 fixed in-gate in round 2"),
+    ("visual-look-fu", os.path.join(work, "cap", "visual-look"), "follow-up #2 fixed in-gate in visual look"),
+    ("rebase-look-fu", os.path.join(work, "cap", "rebase-look"), "follow-up #2 fixed in-gate in rebase look"),
+    ("second-opinion-fu", so_fu_dir, "follow-up #2 fixed in-gate in second opinion"),
+    ("r1-over-limit-4", os.path.join(work, "cap", "r1-limit-4"), "round 1 fixed 4 follow-ups in-gate (#100, #101, #102, #103), over the limit of 3"),
+    ("extra-plus-fu", extra_combined_dir, "follow-up #1 fixed in-gate in round 1 with 0 round-1 blockers"),
+):
+    cm_fu = run("check-merge", fu_dir)
+    assert cm_fu.returncode == 1 and cm_fu.stdout.startswith("REFUSE [cap-breach]:") and exp_substr in cm_fu.stdout, (label, cm_fu.stdout)
+    tb_fu = run("table", fu_dir)
+    assert tb_fu.returncode == 0 and "warning: non-blocker cap exceeded:" in tb_fu.stderr, (label, tb_fu.returncode, tb_fu.stderr)
+
+# Version gating & fail-closed on unparseable gate versions:
+assert run("check-merge", os.path.join(work, "cap", "pre-cap-8.14.0")).returncode == 0
+assert run("check-merge", os.path.join(work, "cap", "r1-limit-old-8.22.0")).returncode == 0
+unparseable_fu = copy.deepcopy(r2_fu_breach)
+unparseable_fu["gate"] = "custom-gate"
+cm_unp = run("check-merge", save(os.path.join(work, "cm", "unparseable-fu"), unparseable_fu))
+assert cm_unp.returncode == 1 and cm_unp.stdout.startswith("REFUSE [cap-breach]:"), cm_unp.stdout
+
+# 23f. Extra zero-blocker rounds: 0 blockers found passes with advisory (matching SKILL.md §5);
+#      extra round that raised a blocker refuses merge even if committed and later followed by 0 blockers.
+for label, ez_dir, exp_note in (
+    ("extra-zero-clean", extra_zero_dir, "Note: extra numbered round 2 ran after 0 blockers in round 1 (0 blockers found; cap diagnostic retained in table)."),
+    ("extra-r3-zero", extra_r3_dir, "Note: extra numbered round 3 ran after 0 blockers in round 2 (0 blockers found; cap diagnostic retained in table)."),
+):
+    cm_ez = run("check-merge", ez_dir)
+    cm_ez_js = json.loads(run("check-merge", "--json", ez_dir).stdout)
+    assert cm_ez.returncode == 0 and cm_ez.stdout.startswith("PASS:") and exp_note in cm_ez.stdout, (label, cm_ez.stdout)
+    assert cm_ez_js["decision"] == "PASS" and cm_ez_js["cap_breaches"]["breached"] is True and cm_ez_js["cap_breaches"]["extra_rounds_with_blockers"] == [], (label, cm_ez_js)
+    assert run("table", ez_dir).returncode == 0
+
+cm_churn = run("check-merge", extra_churn_dir)
+cm_churn_js = json.loads(run("check-merge", "--json", extra_churn_dir).stdout)
+assert cm_churn.returncode == 1 and cm_churn.stdout == "REFUSE [cap-breach]: extra numbered round 2 ran after 0 blockers in round 1 and raised 1 blocker.\n", cm_churn.stdout
+assert cm_churn_js["decision"] == "REFUSE" and cm_churn_js["cap_breaches"]["extra_rounds_with_blockers"] == [[2, 1, 1]], cm_churn_js
+assert run("table", extra_churn_dir).returncode == 0
+
+# Extra round raising a blocker followed by a later 0-blocker round still refuses merge.
+extra_churn_r3 = copy.deepcopy(extra_churn)
+extra_churn_r3["reviewers"][0]["rounds"] = [1, 2, 3]
+extra_churn_r3["reviewers"][0]["reports"].append("round-3-sol.md")
+cm_churn_r3 = run("check-merge", save(os.path.join(work, "cm", "extra-churn-r3"), extra_churn_r3))
+assert cm_churn_r3.returncode == 1 and "extra numbered round 2 ran after 0 blockers in round 1 and raised 1 blocker" in cm_churn_r3.stdout, cm_churn_r3.stdout
 
 print("review-gate-test: ok")
 EOF

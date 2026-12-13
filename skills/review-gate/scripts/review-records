@@ -6,6 +6,7 @@ SKILL.md (section 6) says when to use it, and references/record.md what a record
 Usage:
   review-records table [--forbid-instance <id>]... <record folder>
   review-records check-next [--json] <record folder>
+  review-records check-merge [--forbid-instance <id>]... [--json] <record folder>
   review-records totals [--since <YYYY-MM-DD>] [--json]
   review-records hotspots [--json] [--min-count <n>] [--levels <tag>,...] [--] <folder or review.json>...
 
@@ -46,11 +47,24 @@ consecutive decreasing rounds) when the latest numbered round (or an unambiguous
 look) has at least one blocker, blocker counts are still converging under the 5-round limit (fewer
 than two non-decreasing numbered rounds after round 1 overall and per area, no finding ID or
 recurrence_of chain appearing as a blocker in 3 consecutive numbered rounds, and no blocker recurring
-from a prior stopped gate), no rebase-look, ambiguous-look, or post-round non-visual named-look
-blocker (such as "second opinion") is present, and no non-blocker cap breach is present (from
-review-gate 8.23.0 that includes more than 3 distinct follow-ups fixed in round 1); prints
-"STOP [<class>]: ..." (exit 1) otherwise. With --json, prints the structured verdict and diagnostics
-with the same exit codes. Exits 64 on a missing, unreadable, or invalid record.
+from a prior stopped gate), no rebase-look, ambiguous-look, or non-visual named-look blocker (such
+as "second opinion") is present, and no non-blocker cap breach is present (from review-gate 8.23.0
+that includes more than 3 distinct follow-ups fixed in round 1); prints "STOP [<class>]: ..."
+(exit 1) otherwise. With --json, prints the structured verdict and diagnostics with the same exit
+codes. Exits 64 on a missing, unreadable, or invalid record.
+
+check-merge: strict merge-admission check on a finalized <record folder>/review.json (with optional
+repeatable --forbid-instance <id> and --json). Runs full finalized schema, report-file, forbidden-
+instance, and prior-chain validation (exit 64 on any failure), then enforces merge eligibility over
+the entire gate history (exit 1 with "REFUSE [<class>]: ..." on failure; exit 0 with "PASS: ..." on
+success): requires "result" == "passed", at least one completed numbered round, no violated stop
+rule anywhere in the gate (non-convergence overall or per area, 3-consecutive-round finding/chain
+recurrence, prior stopped-gate recurrence, > 5 numbered rounds even if ending at 0 blockers, round 5
+still finding a blocker, or any rebase-look, ambiguous-look, or non-visual named-look blocker), no
+out-of-cap follow-up fix (on 0 round-1 blockers, in round 2+, in a named look, or > 3 distinct
+follow-ups in round 1), and no extra round after 0 blockers that raised a blocker. An earlier extra
+zero-blocker round that raised 0 blockers (with no other violation) passes with a "Note:" advisory,
+matching SKILL.md section 5 and retaining table's cap diagnostic.
 
 totals: reads every record under ${XDG_STATE_HOME:-~/.local/state}/agent-skills:
   - long-horizon-orchestrator/<run>/<task>/review/review.json (and review-2/, review-3/ ...);
@@ -87,7 +101,7 @@ records that name none print no hotspots.
 It only reads. Links are never followed: not inside the folders it reads, and not one given by name,
 with or without a trailing "/" (the folders above a name given are the caller's own path).
 
-Exit 0: done (or check-next: OK to proceed); 1: check-next STOP (do not launch another numbered round); 64: a mistake in the command, or a record that fails its check.
+Exit 0: done (check-next: OK to proceed; check-merge: PASS, eligible to merge); 1: check-next STOP or check-merge REFUSE; 64: a mistake in the command, or a record that fails its check.
 """
 
 import datetime
@@ -116,6 +130,7 @@ ROUND1_FOLLOW_UP_LIMIT = 3   # the most distinct follow-ups a gate may fix in-ga
 NAMED_LOOKS = ("second opinion", "rebase look", "visual look", "reply")
 FINDING_LOOKS = ("visual look", "rebase look", "second opinion")
 STOP_CLASS_PRIORITY = ("non-convergence", "round-cap", "look", "cap-breach", "zero-blockers", "no-rounds")
+MERGE_REFUSAL_PRIORITY = ("result", "non-convergence", "round-cap", "look", "cap-breach", "no-rounds")
 STOPPED_LINE_CLASSES = ("non-convergence", "round-cap", "look", "cap-breach")
 MAX_PRIOR_DEPTH = 10
 # How much a tag holds back: a nit and a pre-existing finding are both listed, neither above the other.
@@ -887,6 +902,12 @@ def cap_diagnostics(record, prior_blockers=None):
         if not prev_blockers and not intervening_visual:
             extra_rounds.append((curr, prev))
 
+    extra_rounds_with_blockers = [
+        (curr, prev, len(numbered_blockers[curr]))
+        for curr, prev in extra_rounds
+        if numbered_blockers.get(curr)
+    ]
+
     breached = bool(extra_rounds or fixed_follow_ups or round1_over)
 
     non_decreasing = [
@@ -1021,10 +1042,8 @@ def cap_diagnostics(record, prior_blockers=None):
 
     all_ambig = [lr for lr in sorted(ambiguous_look_blockers) if ambiguous_look_blockers[lr]["ids"]]
     all_rebase = [lr for lr in sorted(rebase_look_blockers) if rebase_look_blockers[lr]]
-    post_other = [
-        lr for lr in sorted(other_look_blockers)
-        if lr > (latest_round or 0) and other_look_blockers[lr]["ids"]
-    ]
+    all_other = [lr for lr in sorted(other_look_blockers) if other_look_blockers[lr]["ids"]]
+    post_other = [lr for lr in all_other if lr > (latest_round or 0)]
     post_visual = [
         lr for lr in sorted(visual_look_blockers)
         if latest_round is not None and lr > latest_round and visual_look_blockers[lr]
@@ -1044,7 +1063,7 @@ def cap_diagnostics(record, prior_blockers=None):
             "look",
             f"rebase look (round {lr}) found {n} {word}; stop instead of launching another numbered round",
         )
-    for lr in post_other:
+    for lr in all_other:
         labels = "/".join(other_look_blockers[lr]["labels"])
         n = len(other_look_blockers[lr]["ids"])
         word = "blocker" if n == 1 else "blockers"
@@ -1103,7 +1122,13 @@ def cap_diagnostics(record, prior_blockers=None):
                 f'area "{one_line(item["area"])}" blocker count did not fall in '
                 f'{len(item["transitions"])} rounds ({steps}); stop instead of launching another numbered round',
             )
-        if len(numbered_rounds) >= MAX_ROUNDS and latest_blockers > 0:
+        if len(numbered_rounds) > MAX_ROUNDS:
+            add_stop(
+                "round-cap",
+                f"exceeded the {MAX_ROUNDS}-round limit ({len(numbered_rounds)} numbered rounds); "
+                "stop instead of launching another numbered round",
+            )
+        elif len(numbered_rounds) == MAX_ROUNDS and latest_blockers > 0:
             add_stop(
                 "round-cap",
                 f"reached the {MAX_ROUNDS}-round limit ({len(numbered_rounds)} numbered rounds); "
@@ -1155,7 +1180,9 @@ def cap_diagnostics(record, prior_blockers=None):
         "prior_recurring": prior_recurring,
         "advisories": advisories,
         "extra_rounds": extra_rounds,
+        "extra_rounds_with_blockers": extra_rounds_with_blockers,
         "fixed_follow_ups": fixed_follow_ups,
+        "round1_fixed": round1_fixed,
         "round1_over": round1_over,
         "breached": breached,
         "stops": stops,
@@ -1185,21 +1212,174 @@ def format_cap_breach(diag):
     return "; ".join(parts)
 
 
+def strip_stop_suffix(reason):
+    suffix = "; stop instead of launching another numbered round"
+    return reason[:-len(suffix)] if reason.endswith(suffix) else reason
+
+
 def format_stopped_cause(record, diag):
     """Human-readable stop cause for table's *Stopped: ...* line when result == 'stopped'."""
     substantive = [s for s in diag["stops"] if s["class"] in STOPPED_LINE_CLASSES]
     if substantive:
         cls = next((c for c in STOP_CLASS_PRIORITY if any(s["class"] == c for s in substantive)),
                    substantive[0]["class"])
-        suffix = "; stop instead of launching another numbered round"
-        details = [s["reason"][:-len(suffix)] if s["reason"].endswith(suffix) else s["reason"]
-                   for s in substantive]
+        details = [strip_stop_suffix(s["reason"]) for s in substantive]
         return f"{cls} — {'; '.join(details)}"
     if text(record.get("note")):
         return one_line(record["note"]).rstrip(".")
     if diag["latest_blockers"] > 0:
         return "stopped with open blockers"
     return "see record"
+
+
+def merge_diagnostics(record, diag):
+    """Classify whether a finalized, schema-valid gate record is eligible for merge.
+
+    Shared single source of truth for check-merge (built on cap_diagnostics):
+      - requires result == "passed" and at least one completed numbered round;
+      - refuses any violated stop rule across the full gate history (non-convergence overall or per
+        area, 3-consecutive-round finding/chain recurrence, prior stopped-gate recurrence, >5
+        numbered rounds even if ending at 0 blockers, round 5 still with blockers, or any
+        rebase-look, ambiguous-look, or non-visual named-look blocker);
+      - for gate >= 8.16.0 (or unparseable gate versions, failing closed), refuses any out-of-cap
+        follow-up fix (on 0 round-1 blockers, in round 2+, in a named look, or >3 distinct
+        round-1 follow-ups from gate >= 8.23.0 / unparseable) and any extra round after 0 blockers
+        that raised a blocker;
+      - allows an earlier extra zero-blocker round that raised 0 blockers (with no other violation)
+        with an advisory note, matching SKILL.md section 5 and references/record.md.
+    """
+    gate_tuple = gate_version(record)
+    enforce_cap = gate_tuple is None or gate_tuple >= CAP_SINCE
+    enforce_r1_limit = gate_tuple is None or gate_tuple >= ROUND1_LIMIT_SINCE
+
+    reasons = []
+    advisories = list(diag["advisories"])
+
+    def add_reason(cls, reason):
+        reasons.append({"class": cls, "reason": reason})
+
+    result = record.get("result")
+    if result != "passed":
+        add_reason("result", f'gate result is "{one_line(result)}", not "passed"')
+
+    for item in diag["stops"]:
+        cls = item["class"]
+        if cls in ("non-convergence", "round-cap", "look", "no-rounds"):
+            add_reason(cls, strip_stop_suffix(item["reason"]))
+
+    effective_round1_over = (
+        diag["round1_fixed"]
+        if enforce_r1_limit and len(diag["round1_fixed"]) > ROUND1_FOLLOW_UP_LIMIT
+        else []
+    )
+    if enforce_cap:
+        for curr, prev, count in diag["extra_rounds_with_blockers"]:
+            word = "blocker" if count == 1 else "blockers"
+            add_reason(
+                "cap-breach",
+                f"extra numbered round {curr} ran after 0 blockers in round {prev} and raised {count} {word}",
+            )
+        with_blk = {(curr, prev) for curr, prev, _ in diag["extra_rounds_with_blockers"]}
+        for curr, prev in diag["extra_rounds"]:
+            if (curr, prev) not in with_blk:
+                advisories.append(
+                    f"extra numbered round {curr} ran after 0 blockers in round {prev} "
+                    "(0 blockers found; cap diagnostic retained in table)"
+                )
+        for item in diag["fixed_follow_ups"]:
+            add_reason(
+                "cap-breach",
+                f"follow-up #{item['id']} fixed in-gate in {one_line(item['where'])} "
+                "(follow-ups may only be fixed in round 1 alongside a round-1 blocker)",
+            )
+        if effective_round1_over:
+            ids = ", ".join(f"#{fid}" for fid in effective_round1_over)
+            add_reason(
+                "cap-breach",
+                f"round 1 fixed {len(effective_round1_over)} follow-ups in-gate ({one_line(ids)}), over the limit of "
+                f"{ROUND1_FOLLOW_UP_LIMIT}; undo all but {ROUND1_FOLLOW_UP_LIMIT} and list the undone ones open",
+            )
+
+    refusal_classes = list(dict.fromkeys(item["class"] for item in reasons))
+    refusal_class = next((cls for cls in MERGE_REFUSAL_PRIORITY if cls in refusal_classes),
+                         refusal_classes[0] if refusal_classes else None)
+    cap_breaches = {
+        "enforced": enforce_cap,
+        "breached": bool(
+            enforce_cap and (diag["extra_rounds"] or diag["fixed_follow_ups"] or effective_round1_over)
+        ),
+        "extra_rounds": [list(t) for t in diag["extra_rounds"]],
+        "extra_rounds_with_blockers": [list(t) for t in diag["extra_rounds_with_blockers"]],
+        "fixed_follow_ups": diag["fixed_follow_ups"],
+        "round1_over": effective_round1_over,
+    }
+    return {
+        "decision": "REFUSE" if reasons else "PASS",
+        "refusal_class": refusal_class,
+        "refusal_classes": refusal_classes,
+        "reasons": reasons,
+        "advisories": advisories,
+        "cap_breaches": cap_breaches,
+    }
+
+
+def check_merge(folder, forbidden_instances=None, as_json=False):
+    record = read_json(os.path.join(folder, "review.json"))
+    problems = [record] if isinstance(record, str) else shape_problems(
+        record, forbidden_instances=forbidden_instances, mid_gate=False
+    )
+    prior_blockers = {}
+    if not problems:
+        problems = file_problems(record, folder)
+    if not problems:
+        prior_blockers, prior_problems = load_prior_blockers(record, folder)
+        problems = prior_problems
+    if problems:
+        print(f"{folder}: the record fails its check:", file=sys.stderr)
+        for problem in problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return 64
+    diag = cap_diagnostics(record, prior_blockers=prior_blockers)
+    verdict = merge_diagnostics(record, diag)
+    rounds = round_count(record)
+    if as_json:
+        payload = {
+            "decision": verdict["decision"],
+            "result": record["result"],
+            "level": record["level"],
+            "rounds": rounds,
+            "refusal_class": verdict["refusal_class"],
+            "refusal_classes": verdict["refusal_classes"],
+            "reasons": verdict["reasons"],
+            "advisories": verdict["advisories"],
+            "cap_breaches": verdict["cap_breaches"],
+            "numbered_rounds": diag["numbered_rounds"],
+            "latest_round": diag["latest_round"],
+            "latest_blockers": diag["latest_blockers"],
+            "non_decreasing_rounds": [list(t) for t in diag["non_decreasing_rounds"]],
+            "recurring_blockers": [
+                {"id": fid, "rounds": run} for fid, run in diag["recurring_blockers"]
+            ],
+            "recurring_chains": diag["recurring_chains"],
+            "area_non_decreasing": diag["area_non_decreasing"],
+            "prior_recurring": diag["prior_recurring"],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 1 if verdict["reasons"] else 0
+    reasons = verdict["reasons"]
+    if reasons:
+        if len(reasons) == 1:
+            print(f"REFUSE [{reasons[0]['class']}]: {reasons[0]['reason']}.")
+        else:
+            print(f"REFUSE [{verdict['refusal_class']}]: do not merge:")
+            for item in reasons:
+                print(f"  - [{item['class']}] {item['reason']}")
+        return 1
+    said = "1 round" if rounds == 1 else f"{rounds} rounds"
+    print(f"PASS: {record['level'].capitalize()} gate ({said}, passed) meets merge admission checks.")
+    for advisory in verdict["advisories"]:
+        print(f"Note: {advisory}.")
+    return 0
 
 
 def check_next(folder, as_json=False):
@@ -1938,60 +2118,55 @@ def hotspots_command(rest):
     return paths, levels, min_count, as_json
 
 
+def parse_record_command(rest, allow_forbid=False, allow_json=False):
+    """Parse single-record subcommand options (--forbid-instance, --json, --, <folder>), or None on mistake."""
+    folder, forbidden, as_json = None, [], False
+    while rest:
+        if allow_forbid and rest[0] == "--forbid-instance":
+            if len(rest) < 2 or not text(rest[1]) or rest[1].startswith("-"):
+                return None
+            forbidden.append(rest[1].strip())
+            rest = rest[2:]
+        elif allow_forbid and rest[0].startswith("--forbid-instance="):
+            val = rest[0].split("=", 1)[1]
+            if not text(val):
+                return None
+            forbidden.append(val.strip())
+            rest = rest[1:]
+        elif allow_json and rest[0] == "--json":
+            as_json, rest = True, rest[1:]
+        elif rest[0] == "--":
+            if len(rest) == 2 and folder is None and rest[1]:
+                folder, rest = rest[1], []
+            else:
+                return None
+        elif rest[0].startswith("--"):
+            return None
+        elif folder is None and rest[0]:
+            folder, rest = rest[0], rest[1:]
+        else:
+            return None
+    if folder is None:
+        return None
+    return folder, forbidden, as_json
+
+
 def main(argv):
     if argv and argv[0] == "table":
-        rest, folder, forbidden, ok = argv[1:], None, [], True
-        while rest:
-            if rest[0] == "--forbid-instance":
-                if len(rest) < 2 or not text(rest[1]) or rest[1].startswith("-"):
-                    ok = False
-                    break
-                forbidden.append(rest[1].strip())
-                rest = rest[2:]
-            elif rest[0].startswith("--forbid-instance="):
-                val = rest[0].split("=", 1)[1]
-                if not text(val):
-                    ok = False
-                    break
-                forbidden.append(val.strip())
-                rest = rest[1:]
-            elif rest[0] == "--":
-                if len(rest) == 2 and folder is None and rest[1]:
-                    folder, rest = rest[1], []
-                else:
-                    ok = False
-                    break
-            elif rest[0].startswith("--"):
-                ok = False
-                break
-            elif folder is None and rest[0]:
-                folder, rest = rest[0], rest[1:]
-            else:
-                ok = False
-                break
-        if ok and folder is not None:
+        parsed = parse_record_command(argv[1:], allow_forbid=True)
+        if parsed is not None:
+            folder, forbidden, _ = parsed
             return table(folder, forbidden_instances=forbidden)
     if argv and argv[0] == "check-next":
-        rest, folder, as_json, ok = argv[1:], None, False, True
-        while rest:
-            if rest[0] == "--json":
-                as_json, rest = True, rest[1:]
-            elif rest[0] == "--":
-                if len(rest) == 2 and folder is None and rest[1]:
-                    folder, rest = rest[1], []
-                else:
-                    ok = False
-                    break
-            elif rest[0].startswith("--"):
-                ok = False
-                break
-            elif folder is None and rest[0]:
-                folder, rest = rest[0], rest[1:]
-            else:
-                ok = False
-                break
-        if ok and folder is not None:
+        parsed = parse_record_command(argv[1:], allow_json=True)
+        if parsed is not None:
+            folder, _, as_json = parsed
             return check_next(folder, as_json=as_json)
+    if argv and argv[0] == "check-merge":
+        parsed = parse_record_command(argv[1:], allow_forbid=True, allow_json=True)
+        if parsed is not None:
+            folder, forbidden, as_json = parsed
+            return check_merge(folder, forbidden_instances=forbidden, as_json=as_json)
     if argv and argv[0] == "totals":
         rest, since, as_json = argv[1:], None, False
         while rest:
