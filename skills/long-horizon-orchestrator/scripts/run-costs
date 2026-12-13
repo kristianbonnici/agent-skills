@@ -244,15 +244,16 @@ def model_at(tid: str, at: float, threads: dict, runs: dict) -> str | None:
     return found[-1] if found else threads.get(tid, {}).get("model")
 
 
-def load_thread_activity(db: Path, thread_ids: set[str], threads: dict) -> dict[str, dict]:
+def load_thread_activity(db: Path, thread_ids: set[str]) -> dict[str, dict]:
     """Per-thread lifecycle facts from statev2.sqlite for verifying whether a zero-usage thread
-    genuinely failed or was aborted before starting a real model turn. Degrades safely on older
-    or minimal SQLite schemas by inspecting sqlite_master and PRAGMA table_info first."""
+    genuinely failed or was aborted before starting a real model turn. Called lazily only for
+    zero-usage fallback candidates, and degrades safely on older or minimal SQLite schemas by
+    inspecting sqlite_master and PRAGMA table_info first."""
     out = {
         tid: {
             "run_statuses": [],
             "has_real_native": False,
-            "has_pending_native": _is_pending_provider_thread_id((threads.get(tid) or {}).get("active_provider_thread")),
+            "has_pending_native": False,
             "has_assistant_message": False,
             "has_model_turn_item": False,
             "has_messages_table": False,
@@ -352,21 +353,17 @@ def load_thread_activity(db: Path, thread_ids: set[str], threads: dict) -> dict[
                 for rec in out.values():
                     rec["has_turn_items_table"] = True
                 has_pturn_col = "provider_turn_id" in ti_cols
-                pturn_expr = "provider_turn_id" if has_pturn_col else "null"
+                lifecycle_list = sorted(LIFECYCLE_TURN_ITEMS)
+                life_marks = ",".join("?" * len(lifecycle_list))
+                preturn_clause = " and not (lower(trim(coalesce(type, ''))) = 'command_execution' and (provider_turn_id is null or provider_turn_id = ''))" if has_pturn_col else ""
                 for batch in chunks(tids):
                     marks = ",".join("?" * len(batch))
-                    q = (f"select thread_id, type, {pturn_expr} "
-                         f"from orchestration_v2_projection_turn_items where thread_id in ({marks})")
-                    for tid, item_type, pturn in con.execute(q, batch):
-                        rec = out.get(tid)
-                        if rec is None or rec["has_model_turn_item"]:
-                            continue
-                        t = item_type.strip().lower() if isinstance(item_type, str) else ""
-                        if t in LIFECYCLE_TURN_ITEMS:
-                            continue
-                        if t == "command_execution" and has_pturn_col and not pturn:
-                            continue   # pre-turn workspace preparation before any provider turn started
-                        rec["has_model_turn_item"] = True
+                    q = (f"select distinct thread_id from orchestration_v2_projection_turn_items "
+                         f"where thread_id in ({marks}) "
+                         f"and lower(trim(coalesce(type, ''))) not in ({life_marks}){preturn_clause}")
+                    for (tid,) in con.execute(q, batch + lifecycle_list):
+                        if tid in out:
+                            out[tid]["has_model_turn_item"] = True
     finally:
         con.close()
     return out
@@ -383,10 +380,11 @@ def failed_before_starting(r: dict, act: dict | None, *, has_provider_usage: boo
         return False
     statuses = act["run_statuses"]
     all_aborted = bool(statuses) and all(st in ABORT_RUN_STATUSES for st in statuses)
-    no_non_abort = all(st in ABORT_RUN_STATUSES for st in statuses)
-    if act["has_pending_native"] and not act["has_real_native"] and no_non_abort:
+    if not all_aborted:
+        return False
+    if act["has_pending_native"] and not act["has_real_native"]:
         return True
-    if all_aborted and act["has_messages_table"]:
+    if act["has_messages_table"] and act["has_turn_items_table"]:
         return True
     return False
 
@@ -557,74 +555,85 @@ def scan_t3_logs(wanted: set[str], codex_natives: dict) -> dict:
     in, and structured malformed-record events (with timestamp, thread, source, and native when available)."""
     folder = userdata() / "logs" / "provider"
     claude, codex, file_first, malformed_events = [], defaultdict(list), {}, []
+    unreadable_logs = False
     seen: set = set()
-    for path in sorted(folder.glob("events.*.log*"), key=log_order):
+    try:
+        log_paths = sorted(folder.glob("events.*.log*"), key=log_order) if folder.exists() else []
+    except OSError:
+        log_paths = []
+        unreadable_logs = True
+    for path in log_paths:
         try:
             handle = path.open("rb")
         except OSError:
+            unreadable_logs = True
             continue
         first_at, apps = None, set()
-        with handle:
-            for n, raw in enumerate(handle):
-                if n == 0:
-                    m = re.match(rb"\[([^\]]+)\]", raw)
-                    first_at = stamp(m.group(1).decode(errors="replace")) if m else None
-                raw_has_claude = b'"total_cost_usd"' in raw
-                raw_has_codex = b'thread/tokenUsage/updated' in raw
-                if not (raw_has_claude or raw_has_codex):
-                    continue
-                text = raw.decode("utf-8", errors="replace")
-                m = re.match(r"\[([^\]]+)\]", text)
-                at = stamp(m.group(1)) if m else None
-                brace = text.find("{")
-                record = None
-                try:
-                    record = json.loads(text[brace:]) if at is not None and brace >= 0 else None
-                    payload = record["event"]["payload"]
-                    if not isinstance(payload, dict):
-                        raise TypeError
-                except (ValueError, KeyError, TypeError):
-                    is_codex_mal = bool(re.search(r'"method"\s*:\s*"thread/tokenUsage/updated"', text)) or (raw_has_codex and not raw_has_claude)
-                    is_claude_mal = raw_has_claude and not is_codex_mal
-                    app, foreign, src_kind, native = _extract_log_thread(text, record, wanted, codex_natives, is_claude_mal, is_codex_mal)
-                    if not foreign:
-                        malformed_events.append({"at": at, "thread": app, "source": src_kind, "native": native})
-                    continue
-                if payload.get("method") == "thread/tokenUsage/updated":
-                    raw_params = payload.get("params")
-                    params = raw_params if isinstance(raw_params, dict) else {}
-                    usage = (params.get("tokenUsage") or {}).get("total") if isinstance(params.get("tokenUsage"), dict) else None
-                    native = params.get("threadId")
-                    ev_at = stamp(payload.get("emittedAtMs")) or at
-                    if isinstance(native, str) and native:
-                        if native in codex_natives:
-                            if not isinstance(usage, dict) or not counts(usage, CODEX_REQUIRED, CODEX_OPTIONAL):
-                                malformed_events.append({"at": ev_at, "thread": codex_natives[native], "source": "codex", "native": native})
-                                continue
-                            codex[native].append((ev_at, usage))
-                            apps.add(codex_natives[native])
+        try:
+            with handle:
+                for n, raw in enumerate(handle):
+                    if n == 0:
+                        m = re.match(rb"\[([^\]]+)\]", raw)
+                        first_at = stamp(m.group(1).decode(errors="replace")) if m else None
+                    raw_has_claude = b'"total_cost_usd"' in raw
+                    raw_has_codex = b'thread/tokenUsage/updated' in raw
+                    if not (raw_has_claude or raw_has_codex):
                         continue
-                    app, foreign, src_kind, fallback_native = _extract_log_thread(text, record, wanted, codex_natives, False, True)
-                    if not foreign:
-                        malformed_events.append({"at": ev_at, "thread": app, "source": src_kind, "native": fallback_native})
-                    continue
-                if "total_cost_usd" not in payload:
-                    continue   # ordinary non-usage event whose text merely quoted a usage string
-                session = str(record.get("providerSessionId") or "")
-                sm = re.search(r":thread:(.+):[^:]+$", session)
-                app = unquote(sm.group(1)) if sm else None
-                if app not in wanted:
-                    continue
-                key = (session, payload.get("uuid"))
-                if payload.get("uuid") and key in seen:
-                    continue   # the same result logged twice
-                seen.add(key)
-                apps.add(app)
-                claude.append((at, app, session, payload))
+                    text = raw.decode("utf-8", errors="replace")
+                    m = re.match(r"\[([^\]]+)\]", text)
+                    at = stamp(m.group(1)) if m else None
+                    brace = text.find("{")
+                    record = None
+                    try:
+                        record = json.loads(text[brace:]) if at is not None and brace >= 0 else None
+                        payload = record["event"]["payload"]
+                        if not isinstance(payload, dict):
+                            raise TypeError
+                    except (ValueError, KeyError, TypeError):
+                        is_codex_mal = bool(re.search(r'"method"\s*:\s*"thread/tokenUsage/updated"', text)) or (raw_has_codex and not raw_has_claude)
+                        is_claude_mal = raw_has_claude and not is_codex_mal
+                        app, foreign, src_kind, native = _extract_log_thread(text, record, wanted, codex_natives, is_claude_mal, is_codex_mal)
+                        if not foreign:
+                            malformed_events.append({"at": at, "thread": app, "source": src_kind, "native": native})
+                        continue
+                    if payload.get("method") == "thread/tokenUsage/updated":
+                        raw_params = payload.get("params")
+                        params = raw_params if isinstance(raw_params, dict) else {}
+                        usage = (params.get("tokenUsage") or {}).get("total") if isinstance(params.get("tokenUsage"), dict) else None
+                        native = params.get("threadId")
+                        ev_at = stamp(payload.get("emittedAtMs")) or at
+                        if isinstance(native, str) and native:
+                            if native in codex_natives:
+                                if not isinstance(usage, dict) or not counts(usage, CODEX_REQUIRED, CODEX_OPTIONAL):
+                                    malformed_events.append({"at": ev_at, "thread": codex_natives[native], "source": "codex", "native": native})
+                                    continue
+                                codex[native].append((ev_at, usage))
+                                apps.add(codex_natives[native])
+                            continue
+                        app, foreign, src_kind, fallback_native = _extract_log_thread(text, record, wanted, codex_natives, False, True)
+                        if not foreign:
+                            malformed_events.append({"at": ev_at, "thread": app, "source": src_kind, "native": fallback_native})
+                        continue
+                    if "total_cost_usd" not in payload:
+                        continue   # ordinary non-usage event whose text merely quoted a usage string
+                    session = str(record.get("providerSessionId") or "")
+                    sm = re.search(r":thread:(.+):[^:]+$", session)
+                    app = unquote(sm.group(1)) if sm else None
+                    if app not in wanted:
+                        continue
+                    key = (session, payload.get("uuid"))
+                    if payload.get("uuid") and key in seen:
+                        continue   # the same result logged twice
+                    seen.add(key)
+                    apps.add(app)
+                    claude.append((at, app, session, payload))
+        except OSError:
+            unreadable_logs = True
         for app in apps:
             if first_at is not None:
                 file_first[app] = min(file_first.get(app, first_at), first_at)
-    return {"claude": claude, "codex": codex, "file_first": file_first, "malformed_events": malformed_events}
+    return {"claude": claude, "codex": codex, "file_first": file_first, "malformed_events": malformed_events,
+            "unreadable_logs": unreadable_logs}
 
 
 CLAUDE_KEYS = (("inputTokens", "input"), ("cacheReadInputTokens", "cache_read"), ("outputTokens", "output"))
@@ -771,89 +780,119 @@ def opencode_usage(sessions: set[str], start: float, end: float,
     whole: set = set()
     outside: set = set()
     unreadable: set = set()
-    if not sessions or not path.exists():
+    if not sessions:
         return out, whole, outside, unreadable
-    con = connect(path)
+    try:
+        exists = path.exists()
+    except OSError:
+        return out, whole, outside, set(sessions)
+    if not exists:
+        return out, whole, outside, unreadable
+    con = None
+    try:
+        con = connect(path)
+        oc_tables = {row[0] for row in con.execute("select name from sqlite_master where type = 'table'")}
+    except sqlite3.Error:
+        if con is not None:
+            con.close()
+        return out, whole, outside, set(sessions)
     marks = ",".join("?" * len(sessions))
     found: set = set()
-    for query in (f"select session_id, data, {{when}} from session_message where type = 'assistant' and session_id in ({marks})",
-                  f"select session_id, data, {{when}} from message where session_id in ({marks})"):
-        rows = None
-        for when in ("time_created", "null"):   # the row's own time, where the table keeps one
+    try:
+        def oc_cols(table: str) -> set[str]:
+            return {row[1] for row in con.execute(f'pragma table_info("{table}")')}
+
+        for table, where in (("session_message", f"type = 'assistant' and session_id in ({marks})"),
+                             ("message", f"session_id in ({marks})")):
+            if table not in oc_tables:
+                continue
             try:
-                rows = con.execute(query.format(when=when), tuple(sessions)).fetchall()
-                break
+                cols = oc_cols(table)
+                if not {"session_id", "data"} <= cols or (table == "session_message" and "type" not in cols):
+                    continue
+                when = "time_created" if "time_created" in cols else "null"
+                rows = con.execute(f"select session_id, data, {when} from {table} where {where}", tuple(sessions)).fetchall()
             except sqlite3.Error:
+                unreadable.update(sessions)
                 continue
-        if rows is None:
-            continue
-        for sid, data, row_at in rows:
-            if sid in found and "from message" in query:
-                continue   # already read from session_message
+            for sid, data, row_at in rows:
+                if sid in found and table == "message":
+                    continue   # already read from session_message
+                try:
+                    d = json.loads(data)
+                    if not isinstance(d, dict):
+                        raise TypeError
+                except (TypeError, ValueError):
+                    row_time = stamp(row_at) if isinstance(row_at, (int, float)) and not isinstance(row_at, bool) else None
+                    if row_time is not None and not _in_span(row_time, start, end, exclusive_end):
+                        continue   # a record it can't read, but from outside the run: it changes nothing here
+                    unreadable.add(sid)   # a record it can't read: the session's figure is partial
+                    continue
+                if table == "session_message":
+                    found.add(sid)   # it has readable per-message records, whatever each one holds
+                if "tokens" not in d:
+                    continue   # a message with no usage, such as a failed request
+                try:
+                    at = stamp((d.get("time") or {}).get("created"))
+                    if at is None:
+                        raise TypeError
+                except (TypeError, ValueError, AttributeError):
+                    row_time = stamp(row_at) if isinstance(row_at, (int, float)) and not isinstance(row_at, bool) else None
+                    if row_time is not None and not _in_span(row_time, start, end, exclusive_end):
+                        continue   # a usage record with unreadable embedded time, but its SQL time lies outside the span
+                    unreadable.add(sid)   # a usage record with no readable time: the session's figure is partial
+                    continue
+                if not _in_span(at, start, end, exclusive_end):
+                    continue   # outside the run, readable or not: it changes nothing here
+                try:
+                    t = d["tokens"]
+                    m = d.get("model") if isinstance(d.get("model"), dict) else {"id": d.get("modelID"), "providerID": d.get("providerID")}
+                    name = f"{m.get('providerID')}/{m.get('id')}" if m.get("id") else "unknown"
+                    cache = t.get("cache", {})
+                    # every count a number: one stored as text, or a cache object without its counts, is no zero
+                    if not counts(t, ("input", "output"), ("reasoning",)) or "cache" in t and not (
+                            isinstance(cache, dict) and counts(cache, ("read", "write"))):
+                        raise TypeError
+                except (TypeError, ValueError, KeyError, AttributeError):
+                    unreadable.add(sid)   # usage it can't read: the session's figure is partial
+                    continue
+                slot = out[sid][name]
+                slot["input"] += num(t.get("input"))
+                slot["cache_read"] += num(cache.get("read"))
+                slot["cache_write"] += num(cache.get("write"))
+                slot["output"] += num(t.get("output")) + num(t.get("reasoning"))
+        for sid in found - set(out):   # per-message records, none with tokens in the span: it used nothing then
+            out[sid] = {}
+        s2_needed = {"id", "model", "tokens_input", "tokens_output", "tokens_reasoning",
+                     "tokens_cache_read", "tokens_cache_write", "time_created", "time_updated"}
+        s2_cols = set()
+        if "session_v2" in oc_tables:
             try:
-                d = json.loads(data)
-                if not isinstance(d, dict):
-                    raise TypeError
-            except (TypeError, ValueError):
-                row_time = stamp(row_at) if isinstance(row_at, (int, float)) and not isinstance(row_at, bool) else None
-                if row_time is not None and not _in_span(row_time, start, end, exclusive_end):
-                    continue   # a record it can't read, but from outside the run: it changes nothing here
-                unreadable.add(sid)   # a record it can't read: the session's figure is partial
-                continue
-            if "session_message" in query:
-                found.add(sid)   # it has readable per-message records, whatever each one holds
-            if "tokens" not in d:
-                continue   # a message with no usage, such as a failed request
-            try:
-                at = stamp((d.get("time") or {}).get("created"))
-                if at is None:
-                    raise TypeError
-            except (TypeError, ValueError, AttributeError):
-                row_time = stamp(row_at) if isinstance(row_at, (int, float)) and not isinstance(row_at, bool) else None
-                if row_time is not None and not _in_span(row_time, start, end, exclusive_end):
-                    continue   # a usage record with unreadable embedded time, but its SQL time lies outside the span
-                unreadable.add(sid)   # a usage record with no readable time: the session's figure is partial
-                continue
-            if not _in_span(at, start, end, exclusive_end):
-                continue   # outside the run, readable or not: it changes nothing here
-            try:
-                t = d["tokens"]
-                m = d.get("model") if isinstance(d.get("model"), dict) else {"id": d.get("modelID"), "providerID": d.get("providerID")}
-                name = f"{m.get('providerID')}/{m.get('id')}" if m.get("id") else "unknown"
-                cache = t.get("cache", {})
-                # every count a number: one stored as text, or a cache object without its counts, is no zero
-                if not counts(t, ("input", "output"), ("reasoning",)) or "cache" in t and not (
-                        isinstance(cache, dict) and counts(cache, ("read", "write"))):
-                    raise TypeError
-            except (TypeError, ValueError, KeyError, AttributeError):
-                unreadable.add(sid)   # usage it can't read: the session's figure is partial
-                continue
-            slot = out[sid][name]
-            slot["input"] += num(t.get("input"))
-            slot["cache_read"] += num(cache.get("read"))
-            slot["cache_write"] += num(cache.get("write"))
-            slot["output"] += num(t.get("output")) + num(t.get("reasoning"))
-    for sid in found - set(out):   # per-message records, none with tokens in the span: it used nothing then
-        out[sid] = {}
-    for sid in sessions - found - set(out):   # no per-message records: the session's totals, if it lies inside the run
-        try:
-            row = con.execute("select model, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, "
-                              "time_created, time_updated from session_v2 where id = ?", (sid,)).fetchone()
-        except sqlite3.Error:
-            row = None
-        if row and not (start <= (stamp(row[6]) or 0) and ((stamp(row[7]) or float("inf")) < end if exclusive_end else (stamp(row[7]) or float("inf")) <= end)):
-            outside.add(sid)   # its totals can't be bounded to the run: not counted
-            continue
-        if row:
-            try:
-                m = json.loads(row[0]) if row[0] else {}
-                name = f"{m.get('providerID')}/{m.get('id')}"
-            except (TypeError, ValueError, AttributeError):
-                name = "unknown"
-            out[sid][name] = {"input": num(row[1]), "cache_read": num(row[4]), "cache_write": num(row[5]), "cache_write_1h": 0,
-                              "output": num(row[2]) + num(row[3])}
-            whole.add(sid)
-    con.close()
+                s2_cols = oc_cols("session_v2")
+            except sqlite3.Error:
+                unreadable.update(sessions - found - set(out))
+        if s2_needed <= s2_cols:
+            for sid in sessions - found - set(out):   # no per-message records: the session's totals, if it lies inside the run
+                try:
+                    row = con.execute("select model, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, "
+                                      "time_created, time_updated from session_v2 where id = ?", (sid,)).fetchone()
+                except sqlite3.Error:
+                    unreadable.add(sid)
+                    continue
+                if row and not (start <= (stamp(row[6]) or 0) and ((stamp(row[7]) or float("inf")) < end if exclusive_end else (stamp(row[7]) or float("inf")) <= end)):
+                    outside.add(sid)   # its totals can't be bounded to the run: not counted
+                    continue
+                if row:
+                    try:
+                        m = json.loads(row[0]) if row[0] else {}
+                        name = f"{m.get('providerID')}/{m.get('id')}"
+                    except (TypeError, ValueError, AttributeError):
+                        name = "unknown"
+                    out[sid][name] = {"input": num(row[1]), "cache_read": num(row[4]), "cache_write": num(row[5]), "cache_write_1h": 0,
+                                      "output": num(row[2]) + num(row[3])}
+                    whole.add(sid)
+    finally:
+        con.close()
     return out, whole, outside, unreadable
 
 
@@ -1846,7 +1885,6 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
         add(tid, task_id, "task")
 
     wanted = {r["thread"] for r in rows}
-    activity = load_thread_activity(db, wanted, threads)
     codex_natives = {n: r["thread"] for r in rows for d, n in natives.get(r["thread"], []) if d == "codex" and not _is_pending_native_id(n)}
     scan = scan_t3_logs(wanted, codex_natives)
     claude_logged = {app for _, app, _, _ in scan["claude"]}
@@ -1921,6 +1959,7 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
         return out
 
     lines = []   # one per (thread, model)
+    fallback_slots: list[tuple[int, dict, bool, bool]] = []
     for r in rows:
         mine = []
         for (app, model), slot in claude.items():
@@ -2011,12 +2050,20 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
                 r["thread"] in claude_malformed_threads
                 or r["thread"] in codex_malformed_threads
                 or r["thread"] in ag_malformed_threads
+                or (bool(scan.get("unreadable_logs")) and r["harness"] in ("claude", "claude-api", "codex"))
                 or any(app == r["thread"] and sid in unreadable for sid, app in oc_sessions.items())
                 or any(err != "Antigravity conversation database not found" for err in ag["errors"].get(r["thread"], []))
             )
-            if failed_before_starting(r, activity.get(r["thread"]), has_provider_usage=has_provider_usage, has_provider_error=has_provider_error):
-                lines.append(dict(r, model=r["model"] or "unknown", tokens=zero(), usd=0.0,
-                                  basis="no tokens used (failed before starting)", billed=False))
+            fallback_slots.append((len(lines), r, has_provider_usage, has_provider_error))
+            lines.append(None)
+    if fallback_slots:
+        cand_tids = {r["thread"] for _, r, has_u, has_e in fallback_slots
+                     if r["harness"] in COUNTABLE_HARNESSES and not has_u and not has_e}
+        activity = load_thread_activity(db, cand_tids) if cand_tids else {}
+        for idx, r, has_u, has_e in fallback_slots:
+            if failed_before_starting(r, activity.get(r["thread"]), has_provider_usage=has_u, has_provider_error=has_e):
+                lines[idx] = dict(r, model=r["model"] or "unknown", tokens=zero(), usd=0.0,
+                                  basis="no tokens used (failed before starting)", billed=False)
                 continue
             why = ("its harness keeps no token counts that can be read" if r["harness"] == "copilot"
                    else "; ".join(ag["errors"][r["thread"]]) if ag["errors"].get(r["thread"])
@@ -2027,8 +2074,9 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
                    else "OpenCode's records for it couldn't be read" if any(app == r["thread"] and sid in unreadable for sid, app in oc_sessions.items())
                    else "Claude's records for it couldn't be read" if r["thread"] in claude_malformed_threads
                    else "Codex's records for it couldn't be read" if r["thread"] in codex_malformed_threads
+                   else "T3's provider logs couldn't be read" if (bool(scan.get("unreadable_logs")) and r["harness"] in ("claude", "claude-api", "codex"))
                    else "no usage logged in the span")
-            lines.append(dict(r, tokens=None, usd=None, basis="not counted: " + why, missing=why, billed=False))
+            lines[idx] = dict(r, tokens=None, usd=None, basis="not counted: " + why, missing=why, billed=False)
     return {"run": run_dir.name, "from": datetime.fromtimestamp(start).astimezone().isoformat(timespec="minutes"),
             "to": datetime.fromtimestamp(end).astimezone().isoformat(timespec="minutes"), "price_source": price_source,
             "lines": lines, "malformed": malformed, "_malformed_events": malformed_events}
