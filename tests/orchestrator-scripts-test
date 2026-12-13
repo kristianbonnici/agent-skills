@@ -8081,6 +8081,258 @@ assert task_u("to-before.json") == 100 + 10 + 20 + 40, task_u("to-before.json")
 assert task_u("whole.json") == 100 + 10 + 20 + 40, task_u("whole.json")
 EOF
 
+# L-EMFW: zero-token threads that failed or were aborted before starting a real model turn count as $0
+# ("no tokens used (failed before starting)") so totals.incomplete stays empty and run-charts computes
+# review cost share; counter-cases (completed, post-output failure, model turn items, malformed logs,
+# corrupt DB, Copilot, minimal schema without messages table) MUST remain missing / incomplete.
+rcz="$work/rc-emfw"
+mkdir -p "$rcz/clean/t3/logs/provider" "$rcz/clean/run" "$rcz/clean/ag-convs"
+mkdir -p "$rcz/counter/t3/logs/provider" "$rcz/counter/run" "$rcz/counter/ag-convs"
+mkdir -p "$rcz/minimal/t3/logs/provider" "$rcz/minimal/run"
+python3 -I - "$rcz" <<'EOF'
+import json, os, sqlite3, sys
+root = sys.argv[1]
+prices = {"document": {
+    "claude-opus-5-5": {"input_cost_per_token": 1e-03, "output_cost_per_token": 1e-02},
+    "claude-sonnet-5-5": {"input_cost_per_token": 1e-03, "output_cost_per_token": 1e-02},
+    "gpt-6.2-sol": {"input_cost_per_token": 1e-03, "output_cost_per_token": 1e-02},
+    "gemini-4-neon": {"input_cost_per_token": 1e-03, "output_cost_per_token": 1e-02},
+    "azure_ai/deepseek-v4.1-flash": {"input_cost_per_token": 1e-04, "output_cost_per_token": 1e-03},
+}}
+def claude_line(at, tid, uid, n):
+    return f"[{at}] NTIVE: " + json.dumps({
+        "provider": "claudeAgent",
+        "providerSessionId": f"provider-session:provider-instance:claudeAgent:thread:{tid.replace(':', '%3A')}:s1",
+        "event": {"payload": {"uuid": uid, "total_cost_usd": 0.1, "model_usage_since_last_result": {
+            "claude-opus-5-5": {"inputTokens": n, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}}}}})
+
+# --- 1. Clean run: real work + every failed-before-starting shape across Codex, Claude, OpenCode, Antigravity
+t3 = os.path.join(root, "clean", "t3")
+json.dump(prices, open(os.path.join(t3, "usage-model-rates.json"), "w"))
+db = sqlite3.connect(os.path.join(t3, "statev2.sqlite"))
+db.execute("create table orchestration_v2_projection_threads (thread_id text, payload_json text)")
+db.execute("create table orchestration_v2_projection_provider_threads (provider_thread_id text, thread_id text, status text, payload_json text)")
+db.execute("create table orchestration_v2_projection_runs (thread_id text, status text, requested_at text, payload_json text)")
+db.execute("create table orchestration_v2_projection_messages (thread_id text, role text)")
+db.execute("create table orchestration_v2_projection_turn_items (thread_id text, type text, provider_turn_id text)")
+def add_t(conn, tid, title, inst, model, parent=None, pt_id=None, pt_status="idle", native=None, driver=None):
+    conn.execute("insert into orchestration_v2_projection_threads values (?, ?)", (tid, json.dumps({
+        "title": title, "providerInstanceId": inst, "modelSelection": {"model": model},
+        "lineage": {"parentThreadId": parent}, "createdAt": "2026-11-22T01:00:00Z",
+        "activeProviderThreadId": pt_id})))
+    if pt_id is not None or native is not None:
+        ref = {"driver": driver, "nativeId": native} if native is not None else None
+        conn.execute("insert into orchestration_v2_projection_provider_threads values (?, ?, ?, ?)",
+                     (pt_id or f"pt:{tid}", tid, pt_status, json.dumps({"id": pt_id, "status": pt_status, "nativeThreadRef": ref})))
+add_t(db, "orch", "Orchestrator", "claudeAgent", "claude-opus-5-5")
+add_t(db, "task-a", "A", "claudeAgent", "claude-opus-5-5")
+add_t(db, "rev-ok", "A review (Opus)", "claudeAgent", "claude-opus-5-5", parent="task-a")
+# Codex pending nativeId + failed (capacity rejection)
+add_t(db, "rev-cx-pend", "A review (Sol cap)", "codex", "gpt-6.2-sol", parent="task-a",
+      native="native-thread:pending:run:1", driver="codex")
+db.execute("insert into orchestration_v2_projection_runs values (?, ?, ?, ?)",
+           ("rev-cx-pend", "failed", "2026-11-22T01:05:00Z", json.dumps({"status": "failed"})))
+db.execute("insert into orchestration_v2_projection_turn_items values ('rev-cx-pend', 'user_message', null)")
+db.execute("insert into orchestration_v2_projection_turn_items values ('rev-cx-pend', 'error', null)")
+# Codex pending: prefix + interrupted
+add_t(db, "rev-cx-int", "A review (Sol int)", "codex", "gpt-6.2-sol", parent="task-a",
+      native="pending:run:2", driver="codex")
+db.execute("insert into orchestration_v2_projection_runs values (?, ?, ?, ?)",
+           ("rev-cx-int", "interrupted", "2026-11-22T01:06:00Z", json.dumps({"status": "interrupted"})))
+for it in ("user_message", "checkpoint", "run_interrupt_request", "run_interrupt_result"):
+    db.execute("insert into orchestration_v2_projection_turn_items values ('rev-cx-int', ?, null)", (it,))
+# Claude not_loaded + failed during pre-turn workspace prep (command_execution with provider_turn_id NULL)
+add_t(db, "rev-cl-fail", "A review (Claude fail)", "claudeAgent_claude_api", "claude-sonnet-5-5", parent="task-a",
+      pt_id="provider-thread:provider:claudeAgent:native-thread:pending%3Arun%3A3", pt_status="not_loaded",
+      native=None, driver="claudeAgent")
+db.execute("insert into orchestration_v2_projection_runs values (?, ?, ?, ?)",
+           ("rev-cl-fail", "failed", "2026-11-22T01:07:00Z", json.dumps({"status": "failed"})))
+db.execute("insert into orchestration_v2_projection_turn_items values ('rev-cl-fail', 'user_message', null)")
+db.execute("insert into orchestration_v2_projection_turn_items values ('rev-cl-fail', 'command_execution', null)")
+db.execute("insert into orchestration_v2_projection_turn_items values ('rev-cl-fail', 'error', null)")
+# OpenCode real nativeId + failed before any assistant message (no opencode.db entry)
+add_t(db, "rev-oc-fail", "A review (OpenCode fail)", "opencode", "opencode/deepseek-v4.1-flash-free", parent="task-a",
+      native="ses_failed_zero", driver="opencode")
+db.execute("insert into orchestration_v2_projection_runs values (?, ?, ?, ?)",
+           ("rev-oc-fail", "failed", "2026-11-22T01:08:00Z", json.dumps({"status": "failed"})))
+db.execute("insert into orchestration_v2_projection_turn_items values ('rev-oc-fail', 'user_message', null)")
+db.execute("insert into orchestration_v2_projection_turn_items values ('rev-oc-fail', 'error', null)")
+# Antigravity pending nativeId + cancelled (must not misflag as corrupt DB)
+add_t(db, "rev-ag-pend", "A review (AG pend)", "antigravity", "gemini-4-neon", parent="task-a",
+      native="native-thread:pending:ag:1", driver="antigravity")
+db.execute("insert into orchestration_v2_projection_runs values (?, ?, ?, ?)",
+           ("rev-ag-pend", "cancelled", "2026-11-22T01:09:00Z", json.dumps({"status": "cancelled"})))
+# Antigravity real nativeId with no DB file created + failed before assistant output
+add_t(db, "rev-ag-nodb", "A review (AG nodb)", "antigravity", "gemini-4-neon", parent="task-a",
+      native="ag-never-started-1", driver="antigravity")
+db.execute("insert into orchestration_v2_projection_runs values (?, ?, ?, ?)",
+           ("rev-ag-nodb", "failed", "2026-11-22T01:10:00Z", json.dumps({"status": "failed"})))
+db.commit()
+open(os.path.join(t3, "logs/provider/events.clean.log"), "w").write("\n".join([
+    claude_line("2026-11-22T01:01:00.000Z", "orch", "u1", 100),
+    claude_line("2026-11-22T01:02:00.000Z", "task-a", "u2", 700),
+    claude_line("2026-11-22T01:03:00.000Z", "rev-ok", "u3", 200),
+]) + "\n")
+json.dump({"started": "2026-11-22T00:30:00Z", "finished": "2026-11-22T02:00:00Z",
+           "orchestrator_thread": "orch", "tasks": {"A": {"thread": "task-a", "status": "merged"}}},
+          open(os.path.join(root, "clean", "run", "watch.json"), "w"))
+json.dump({"title": "EMFW Clean", "orchestrator": "Claude Code (T3) · Opus 5.5 (High)",
+           "integration": {"branch": "main", "head": "abc1234"},
+           "run": {"start": "02:30", "end": "04:00", "level": "high", "worked_minutes": 10, "wakes": 2},
+           "costs": {"file": "costs.json"},
+           "tasks": [{"id": "A", "name": "A", "level": "high", "status": "merged", "needs": [], "first_wave": True,
+                      "launched": "02:35", "ended": "03:45", "worked_minutes": 70}]},
+          open(os.path.join(root, "clean", "run", "facts.json"), "w"))
+
+# --- 2. Counter-tests: every shape that MUST remain missing / incomplete
+t3c = os.path.join(root, "counter", "t3")
+json.dump(prices, open(os.path.join(t3c, "usage-model-rates.json"), "w"))
+dbc = sqlite3.connect(os.path.join(t3c, "statev2.sqlite"))
+dbc.execute("create table orchestration_v2_projection_threads (thread_id text, payload_json text)")
+dbc.execute("create table orchestration_v2_projection_provider_threads (provider_thread_id text, thread_id text, status text, payload_json text)")
+dbc.execute("create table orchestration_v2_projection_runs (thread_id text, status text, requested_at text, payload_json text)")
+dbc.execute("create table orchestration_v2_projection_messages (thread_id text, role text)")
+dbc.execute("create table orchestration_v2_projection_turn_items (thread_id text, type text, provider_turn_id text)")
+add_t(dbc, "orch", "Orchestrator", "claudeAgent", "claude-opus-5-5")
+add_t(dbc, "task-a", "A", "claudeAgent", "claude-opus-5-5")
+# Failed AFTER producing an assistant message
+add_t(dbc, "c-asst", "A review (had asst)", "codex", "gpt-6.2-sol", parent="task-a", native="cx-asst", driver="codex")
+dbc.execute("insert into orchestration_v2_projection_runs values ('c-asst', 'failed', '2026-11-22T01:05:00Z', '{\"status\":\"failed\"}')")
+dbc.execute("insert into orchestration_v2_projection_messages values ('c-asst', 'assistant')")
+# Interrupted with 0 assistant messages BUT ran model reasoning
+add_t(dbc, "c-reason", "A review (had reasoning)", "codex", "gpt-6.2-sol", parent="task-a", native="cx-reason", driver="codex")
+dbc.execute("insert into orchestration_v2_projection_runs values ('c-reason', 'interrupted', '2026-11-22T01:06:00Z', '{\"status\":\"interrupted\"}')")
+dbc.execute("insert into orchestration_v2_projection_turn_items values ('c-reason', 'reasoning', 'turn-1')")
+# Interrupted with 0 assistant messages BUT ran model command_execution (non-NULL provider_turn_id)
+add_t(dbc, "c-cmd", "A review (had tool cmd)", "claudeAgent", "claude-sonnet-5-5", parent="task-a",
+      pt_id="provider-thread:provider:claudeAgent:native-thread:cl-cmd-1", native="cl-cmd-1", driver="claudeAgent")
+dbc.execute("insert into orchestration_v2_projection_runs values ('c-cmd', 'interrupted', '2026-11-22T01:07:00Z', '{\"status\":\"interrupted\",\"modelSelection\":{\"model\":\"claude-sonnet-5-5\"}}')")
+dbc.execute("insert into orchestration_v2_projection_turn_items values ('c-cmd', 'command_execution', 'turn-1')")
+# Completed thread with missing logs
+add_t(dbc, "c-done", "A review (completed lost log)", "codex", "gpt-6.2-sol", parent="task-a", native="cx-done", driver="codex")
+dbc.execute("insert into orchestration_v2_projection_runs values ('c-done', 'completed', '2026-11-22T01:08:00Z', '{\"status\":\"completed\"}')")
+# Mixed runs: completed then failed
+add_t(dbc, "c-mixed", "A review (done then fail)", "codex", "gpt-6.2-sol", parent="task-a", native="cx-mixed", driver="codex")
+dbc.execute("insert into orchestration_v2_projection_runs values ('c-mixed', 'completed', '2026-11-22T01:09:00Z', '{\"status\":\"completed\"}')")
+dbc.execute("insert into orchestration_v2_projection_runs values ('c-mixed', 'failed', '2026-11-22T01:10:00Z', '{\"status\":\"failed\"}')")
+# Still running
+add_t(dbc, "c-run", "A review (running)", "codex", "gpt-6.2-sol", parent="task-a", native="native-thread:pending:run:9", driver="codex")
+dbc.execute("insert into orchestration_v2_projection_runs values ('c-run', 'running', '2026-11-22T01:11:00Z', '{\"status\":\"running\"}')")
+# Failed with malformed Claude log
+add_t(dbc, "c-cl-mal", "A review (Claude mal)", "claudeAgent", "claude-sonnet-5-5", parent="task-a")
+dbc.execute("insert into orchestration_v2_projection_runs values ('c-cl-mal', 'failed', '2026-11-22T01:12:00Z', '{\"status\":\"failed\"}')")
+# Failed with malformed Codex log
+add_t(dbc, "c-cx-mal", "A review (Codex mal)", "codex", "gpt-6.2-sol", parent="task-a", native="cx-mal", driver="codex")
+dbc.execute("insert into orchestration_v2_projection_runs values ('c-cx-mal', 'failed', '2026-11-22T01:13:00Z', '{\"status\":\"failed\"}')")
+# Failed Antigravity thread whose DB file exists on disk but is corrupt
+add_t(dbc, "c-ag-bad", "A review (AG corrupt)", "antigravity", "gemini-4-neon", parent="task-a", native="ag-corrupt-1", driver="antigravity")
+dbc.execute("insert into orchestration_v2_projection_runs values ('c-ag-bad', 'failed', '2026-11-22T01:14:00Z', '{\"status\":\"failed\"}')")
+open(os.path.join(root, "counter", "ag-convs", "ag-corrupt-1.db"), "wb").write(b"not a sqlite database")
+# Failed Copilot thread (uncountable harness stays uncountable)
+add_t(dbc, "c-cop", "A helper (Copilot fail)", "acpRegistry_copilot", "default", parent="task-a")
+dbc.execute("insert into orchestration_v2_projection_runs values ('c-cop', 'failed', '2026-11-22T01:15:00Z', '{\"status\":\"failed\"}')")
+dbc.commit()
+open(os.path.join(t3c, "logs/provider/events.counter.log"), "w").write("\n".join([
+    claude_line("2026-11-22T01:01:00.000Z", "orch", "u1", 100),
+    claude_line("2026-11-22T01:02:00.000Z", "task-a", "u2", 500),
+    "[2026-11-22T01:12:30.000Z] NTIVE: " + json.dumps({
+        "provider": "claudeAgent",
+        "providerSessionId": "provider-session:provider-instance:claudeAgent:thread:c-cl-mal:s1",
+        "event": {"payload": {"uuid": "m1", "total_cost_usd": 0.1, "model_usage_since_last_result": "bad"}}}),
+    "[2026-11-22T01:13:30.000Z] NTIVE: " + json.dumps({
+        "provider": "codex",
+        "event": {"payload": {"method": "thread/tokenUsage/updated", "params": {"threadId": "cx-mal", "tokenUsage": "bad"}}}}),
+]) + "\n")
+json.dump({"started": "2026-11-22T00:30:00Z", "finished": "2026-11-22T02:00:00Z",
+           "orchestrator_thread": "orch", "tasks": {"A": {"thread": "task-a", "status": "merged"}}},
+          open(os.path.join(root, "counter", "run", "watch.json"), "w"))
+
+# --- 3. Minimal/older SQLite schema (no messages table, no turn_items table, no runs.status column)
+t3m = os.path.join(root, "minimal", "t3")
+json.dump(prices, open(os.path.join(t3m, "usage-model-rates.json"), "w"))
+dbm = sqlite3.connect(os.path.join(t3m, "statev2.sqlite"))
+dbm.execute("create table orchestration_v2_projection_threads (thread_id text, payload_json text)")
+dbm.execute("create table orchestration_v2_projection_provider_threads (thread_id text, payload_json text)")
+dbm.execute("create table orchestration_v2_projection_runs (thread_id text, requested_at text, payload_json text)")
+def add_min(tid, title, inst, model, parent=None, native=None, driver=None):
+    dbm.execute("insert into orchestration_v2_projection_threads values (?, ?)", (tid, json.dumps({
+        "title": title, "providerInstanceId": inst, "modelSelection": {"model": model},
+        "lineage": {"parentThreadId": parent}, "createdAt": "2026-11-22T01:00:00Z"})))
+    if native:
+        dbm.execute("insert into orchestration_v2_projection_provider_threads values (?, ?)",
+                    (tid, json.dumps({"nativeThreadRef": {"driver": driver, "nativeId": native}})))
+add_min("orch", "Orchestrator", "claudeAgent", "claude-opus-5-5")
+add_min("task-a", "A", "claudeAgent", "claude-opus-5-5")
+# Pending nativeId + failed in payload_json -> $0 even without messages table
+add_min("m-pend-fail", "A review (min pend)", "codex", "gpt-6.2-sol", parent="task-a",
+        native="native-thread:pending:m1", driver="codex")
+dbm.execute("insert into orchestration_v2_projection_runs values ('m-pend-fail', '2026-11-22T01:05:00Z', '{\"status\":\"failed\"}')")
+# Real nativeId + failed without messages table -> fails closed (incomplete)
+add_min("m-real-fail", "A review (min real)", "codex", "gpt-6.2-sol", parent="task-a",
+        native="cx-min-real", driver="codex")
+dbm.execute("insert into orchestration_v2_projection_runs values ('m-real-fail', '2026-11-22T01:06:00Z', '{\"status\":\"failed\"}')")
+# Pending nativeId + completed -> fails closed (incomplete)
+add_min("m-pend-done", "A review (min done)", "codex", "gpt-6.2-sol", parent="task-a",
+        native="native-thread:pending:m2", driver="codex")
+dbm.execute("insert into orchestration_v2_projection_runs values ('m-pend-done', '2026-11-22T01:07:00Z', '{\"status\":\"completed\"}')")
+dbm.commit()
+open(os.path.join(t3m, "logs/provider/events.min.log"), "w").write("\n".join([
+    claude_line("2026-11-22T01:01:00.000Z", "orch", "u1", 100),
+    claude_line("2026-11-22T01:02:00.000Z", "task-a", "u2", 500),
+]) + "\n")
+json.dump({"started": "2026-11-22T00:30:00Z", "finished": "2026-11-22T02:00:00Z",
+           "orchestrator_thread": "orch", "tasks": {"A": {"thread": "task-a", "status": "merged"}}},
+          open(os.path.join(root, "minimal", "run", "watch.json"), "w"))
+EOF
+T3_USERDATA="$rcz/clean/t3" OPENCODE_DB="$rcz/none.db" ANTIGRAVITY_CONVERSATIONS_DIR="$rcz/clean/ag-convs" \
+  "$scripts/run-costs" "$rcz/clean/run" --json "$rcz/clean/run/costs.json" > "$rcz/clean/costs.md"
+"$scripts/run-charts" "$rcz/clean/run/facts.json" "$rcz/clean/charts" >/dev/null 2>&1
+T3_USERDATA="$rcz/counter/t3" OPENCODE_DB="$rcz/none.db" ANTIGRAVITY_CONVERSATIONS_DIR="$rcz/counter/ag-convs" \
+  "$scripts/run-costs" "$rcz/counter/run" --json "$rcz/counter/costs.json" > /dev/null
+T3_USERDATA="$rcz/minimal/t3" OPENCODE_DB="$rcz/none.db" env -u ANTIGRAVITY_CONVERSATIONS_DIR \
+  "$scripts/run-costs" "$rcz/minimal/run" --json "$rcz/minimal/costs.json" > /dev/null
+if [ -x /usr/bin/python3 ] && /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info[:2] != (3, 9))' 2>/dev/null; then
+  T3_USERDATA="$rcz/clean/t3" OPENCODE_DB="$rcz/none.db" ANTIGRAVITY_CONVERSATIONS_DIR="$rcz/clean/ag-convs" \
+    /usr/bin/python3 "$scripts/run-costs" "$rcz/clean/run" --json "$rcz/clean/costs-py39.json" > /dev/null
+fi
+python3 -I - "$rcz" <<'EOF'
+import json, os, sys
+root = sys.argv[1]
+clean = json.load(open(os.path.join(root, "clean", "run", "costs.json")))
+by_tid = {l["thread"]: l for l in clean["lines"]}
+assert clean["totals"]["incomplete"] == {}, clean["totals"]["incomplete"]
+assert clean["totals"]["threads_not_counted"] == {}, clean["totals"]["threads_not_counted"]
+assert "Every thread was counted." in clean["paragraph"], clean["paragraph"]
+for tid in ("rev-cx-pend", "rev-cx-int", "rev-cl-fail", "rev-oc-fail", "rev-ag-pend", "rev-ag-nodb"):
+    row = by_tid[tid]
+    assert row["usd"] == 0.0 and row["billed"] is False and "missing" not in row, (tid, row)
+    assert row["basis"] == "no tokens used (failed before starting)", (tid, row)
+    assert all(v == 0 for v in row["tokens"].values()), (tid, row)
+summary = open(os.path.join(root, "clean", "charts", "summary.txt")).read()
+assert "reviews 20% of cost" in summary and "incomplete costs" not in summary, summary
+if os.path.exists(os.path.join(root, "clean", "costs-py39.json")):
+    py39 = json.load(open(os.path.join(root, "clean", "costs-py39.json")))
+    assert py39["totals"]["incomplete"] == {}, py39["totals"]["incomplete"]
+
+counter = json.load(open(os.path.join(root, "counter", "costs.json")))
+c_by_tid = {l["thread"]: l for l in counter["lines"]}
+for tid in ("c-asst", "c-reason", "c-cmd", "c-done", "c-mixed", "c-run", "c-cl-mal", "c-cx-mal", "c-ag-bad", "c-cop"):
+    row = c_by_tid[tid]
+    assert row["usd"] is None and row.get("missing"), (tid, row)
+assert "Claude's records for it couldn't be read" in c_by_tid["c-cl-mal"]["missing"], c_by_tid["c-cl-mal"]
+assert "Codex's records for it couldn't be read" in c_by_tid["c-cx-mal"]["missing"], c_by_tid["c-cx-mal"]
+assert "Antigravity conversation database couldn't be read" in c_by_tid["c-ag-bad"]["missing"], c_by_tid["c-ag-bad"]
+assert "no token counts" in c_by_tid["c-cop"]["missing"], c_by_tid["c-cop"]
+assert counter["totals"]["incomplete"], counter["totals"]
+
+minimal = json.load(open(os.path.join(root, "minimal", "costs.json")))
+m_by_tid = {l["thread"]: l for l in minimal["lines"]}
+assert m_by_tid["m-pend-fail"]["usd"] == 0.0 and "missing" not in m_by_tid["m-pend-fail"], m_by_tid["m-pend-fail"]
+assert m_by_tid["m-pend-fail"]["basis"] == "no tokens used (failed before starting)", m_by_tid["m-pend-fail"]
+assert m_by_tid["m-real-fail"]["usd"] is None and m_by_tid["m-real-fail"].get("missing"), m_by_tid["m-real-fail"]
+assert m_by_tid["m-pend-done"]["usd"] is None and m_by_tid["m-pend-done"].get("missing"), m_by_tid["m-pend-done"]
+EOF
+
 }
 
 section_share_usage() {

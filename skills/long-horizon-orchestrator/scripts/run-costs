@@ -70,8 +70,12 @@ Where the numbers come from (T3 Code's records; T3_USERDATA moves its folder, ~/
     "not counted" (as is any Antigravity thread whose conversation database is missing or
     unreadable, whose records are already counted under another thread, or whose untimestamped
     records fall outside the run by fallback time; counted lines placed by fallback time or
-    inferred from the thread's selected model are flagged). A Claude Code subagent that T3
-    mirrors as a thread of its own is in its parent's figures already, and is listed as such.
+    inferred from the thread's selected model are flagged). A thread on a countable harness whose
+    native session stayed pending or whose runs all failed/interrupted/cancelled before producing
+    any assistant output or model activity (and with no log/DB read errors) counts as $0
+    ("no tokens used (failed before starting)") rather than marking the run incomplete. A Claude
+    Code subagent that T3 mirrors as a thread of its own is in its parent's figures already, and
+    is listed as such.
 The price table is LiteLLM's model price list, as T3 Code caches it (usage-model-rates.json, with the
 time it fetched it), or a copy given as RUN_COSTS_PRICES. A model is priced by its own entry, else its
 maker's (deepseek/, zai/, gemini/), else Azure AI's listing, and the source is named. T3's provider logs
@@ -148,6 +152,29 @@ ANTIGRAVITY_MODEL_IDS = {
 }
 ANTIGRAVITY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 CONCRETE_MODEL = re.compile(r"^(?:gemini-\d|claude-(?:sonnet|opus|haiku|fable)-\d|gpt-)")
+COUNTABLE_HARNESSES = frozenset({"claude", "claude-api", "codex", "opencode", "antigravity"})
+ABORT_RUN_STATUSES = frozenset({"failed", "interrupted", "cancelled", "error"})
+LIFECYCLE_TURN_ITEMS = frozenset({
+    "user_message",
+    "error",
+    "checkpoint",
+    "run_interrupt_request",
+    "run_interrupt_result",
+    "system_notice",
+    "notification",
+    "handoff",
+})
+
+
+def _is_pending_native_id(native_id) -> bool:
+    if not isinstance(native_id, str):
+        return False
+    s = unquote(native_id.strip())
+    return s.startswith("pending:") or s.startswith("native-thread:pending:")
+
+
+def _is_pending_provider_thread_id(pt_id) -> bool:
+    return isinstance(pt_id, str) and ":native-thread:pending" in unquote(pt_id)
 
 
 def userdata() -> Path:
@@ -215,6 +242,153 @@ def load_threads(db: Path) -> tuple[dict, dict, dict]:
 def model_at(tid: str, at: float, threads: dict, runs: dict) -> str | None:
     found = [m for t, m in runs.get(tid, []) if t <= at + 1]
     return found[-1] if found else threads.get(tid, {}).get("model")
+
+
+def load_thread_activity(db: Path, thread_ids: set[str], threads: dict) -> dict[str, dict]:
+    """Per-thread lifecycle facts from statev2.sqlite for verifying whether a zero-usage thread
+    genuinely failed or was aborted before starting a real model turn. Degrades safely on older
+    or minimal SQLite schemas by inspecting sqlite_master and PRAGMA table_info first."""
+    out = {
+        tid: {
+            "run_statuses": [],
+            "has_real_native": False,
+            "has_pending_native": _is_pending_provider_thread_id((threads.get(tid) or {}).get("active_provider_thread")),
+            "has_assistant_message": False,
+            "has_model_turn_item": False,
+            "has_messages_table": False,
+            "has_turn_items_table": False,
+        }
+        for tid in thread_ids
+    }
+    if not thread_ids:
+        return out
+    tids = sorted(thread_ids)
+
+    def chunks(seq: list[str], size: int = 400):
+        for i in range(0, len(seq), size):
+            yield seq[i:i + size]
+
+    con = connect(db)
+    try:
+        tables = {row[0] for row in con.execute("select name from sqlite_master where type = 'table'")}
+
+        def cols_of(table: str) -> set[str]:
+            return {row[1] for row in con.execute(f'pragma table_info("{table}")')}
+
+        if "orchestration_v2_projection_provider_threads" in tables:
+            pt_cols = cols_of("orchestration_v2_projection_provider_threads")
+            if "thread_id" in pt_cols and "payload_json" in pt_cols:
+                pt_id_expr = "provider_thread_id" if "provider_thread_id" in pt_cols else "null"
+                pt_st_expr = "status" if "status" in pt_cols else "null"
+                for batch in chunks(tids):
+                    marks = ",".join("?" * len(batch))
+                    q = (f"select thread_id, {pt_id_expr}, {pt_st_expr}, payload_json "
+                         f"from orchestration_v2_projection_provider_threads where thread_id in ({marks})")
+                    for tid, col_pt_id, col_st, payload in con.execute(q, batch):
+                        rec = out.get(tid)
+                        if rec is None:
+                            continue
+                        try:
+                            p = json.loads(payload)
+                        except (TypeError, ValueError, RecursionError):
+                            rec["has_real_native"] = True   # fail closed on corrupt metadata
+                            continue
+                        if not isinstance(p, dict):
+                            rec["has_real_native"] = True
+                            continue
+                        ref = p.get("nativeThreadRef")
+                        nid = ref.get("nativeId") if isinstance(ref, dict) else None
+                        pt_id = col_pt_id if isinstance(col_pt_id, str) and col_pt_id else p.get("id")
+                        raw_st = col_st if isinstance(col_st, str) and col_st.strip() else p.get("status")
+                        pt_st = raw_st.strip().lower() if isinstance(raw_st, str) else ""
+                        if nid is not None and (not isinstance(nid, str) or nid.strip()):
+                            if _is_pending_native_id(nid):
+                                rec["has_pending_native"] = True
+                            else:
+                                rec["has_real_native"] = True
+                        elif _is_pending_provider_thread_id(pt_id) or pt_st == "not_loaded":
+                            rec["has_pending_native"] = True
+
+        if "orchestration_v2_projection_runs" in tables:
+            r_cols = cols_of("orchestration_v2_projection_runs")
+            if "thread_id" in r_cols and "payload_json" in r_cols:
+                r_st_expr = "status" if "status" in r_cols else "null"
+                for batch in chunks(tids):
+                    marks = ",".join("?" * len(batch))
+                    q = (f"select thread_id, {r_st_expr}, payload_json "
+                         f"from orchestration_v2_projection_runs where thread_id in ({marks})")
+                    for tid, col_st, payload in con.execute(q, batch):
+                        rec = out.get(tid)
+                        if rec is None:
+                            continue
+                        try:
+                            p = json.loads(payload)
+                        except (TypeError, ValueError, RecursionError):
+                            p = None
+                        raw_st = col_st if isinstance(col_st, str) and col_st.strip() else (p.get("status") if isinstance(p, dict) else None)
+                        st = raw_st.strip().lower() if isinstance(raw_st, str) and raw_st.strip() else "unknown"
+                        rec["run_statuses"].append(st)
+                        if isinstance(p, dict) and p.get("assistantMessageId"):
+                            rec["has_assistant_message"] = True
+
+        for msg_table in ("orchestration_v2_projection_messages", "projection_thread_messages"):
+            if msg_table not in tables:
+                continue
+            m_cols = cols_of(msg_table)
+            if "thread_id" not in m_cols or "role" not in m_cols:
+                continue
+            for rec in out.values():
+                rec["has_messages_table"] = True
+            for batch in chunks(tids):
+                marks = ",".join("?" * len(batch))
+                q = f"select distinct thread_id from {msg_table} where lower(role) = 'assistant' and thread_id in ({marks})"
+                for (tid,) in con.execute(q, batch):
+                    if tid in out:
+                        out[tid]["has_assistant_message"] = True
+
+        if "orchestration_v2_projection_turn_items" in tables:
+            ti_cols = cols_of("orchestration_v2_projection_turn_items")
+            if "thread_id" in ti_cols and "type" in ti_cols:
+                for rec in out.values():
+                    rec["has_turn_items_table"] = True
+                has_pturn_col = "provider_turn_id" in ti_cols
+                pturn_expr = "provider_turn_id" if has_pturn_col else "null"
+                for batch in chunks(tids):
+                    marks = ",".join("?" * len(batch))
+                    q = (f"select thread_id, type, {pturn_expr} "
+                         f"from orchestration_v2_projection_turn_items where thread_id in ({marks})")
+                    for tid, item_type, pturn in con.execute(q, batch):
+                        rec = out.get(tid)
+                        if rec is None or rec["has_model_turn_item"]:
+                            continue
+                        t = item_type.strip().lower() if isinstance(item_type, str) else ""
+                        if t in LIFECYCLE_TURN_ITEMS:
+                            continue
+                        if t == "command_execution" and has_pturn_col and not pturn:
+                            continue   # pre-turn workspace preparation before any provider turn started
+                        rec["has_model_turn_item"] = True
+    finally:
+        con.close()
+    return out
+
+
+def failed_before_starting(r: dict, act: dict | None, *, has_provider_usage: bool, has_provider_error: bool) -> bool:
+    """Whether a zero-usage thread on a countable harness is verified from T3's DB to have failed
+    or been aborted before starting a real model turn (so it counts as $0 instead of incomplete)."""
+    if not act or r["harness"] not in COUNTABLE_HARNESSES:
+        return False
+    if has_provider_usage or has_provider_error:
+        return False
+    if act["has_assistant_message"] or act["has_model_turn_item"]:
+        return False
+    statuses = act["run_statuses"]
+    all_aborted = bool(statuses) and all(st in ABORT_RUN_STATUSES for st in statuses)
+    no_non_abort = all(st in ABORT_RUN_STATUSES for st in statuses)
+    if act["has_pending_native"] and not act["has_real_native"] and no_non_abort:
+        return True
+    if all_aborted and act["has_messages_table"]:
+        return True
+    return False
 
 
 # ------------------------------------------------------------------------------------------ prices
@@ -1219,6 +1393,8 @@ def antigravity_usage(rows: list[dict], natives: dict, start: float, end: float,
         for driver, nid in natives.get(tid, []):
             if driver != "antigravity":
                 continue
+            if _is_pending_native_id(nid):
+                continue
             if not isinstance(nid, str):
                 msg = "Antigravity conversation database couldn't be read"
                 if msg not in errors[tid]:
@@ -1634,7 +1810,8 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
             round_tasks: set[str] | None = None, round_lo: float | None = None) -> dict:
     """Every thread's tokens between start and end. Reviewers and helpers are found among the threads created
     from since (the run's start, for a round) on, so one started in an earlier round still counts its tokens."""
-    threads, natives, runs = load_threads(userdata() / "statev2.sqlite")
+    db = userdata() / "statev2.sqlite"
+    threads, natives, runs = load_threads(db)
     gate_threads, gated = load_gate_reviewer_threads(run_dir)
     since = start if since is None else since
     children = defaultdict(list)
@@ -1669,12 +1846,13 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
         add(tid, task_id, "task")
 
     wanted = {r["thread"] for r in rows}
-    codex_natives = {n: r["thread"] for r in rows for d, n in natives.get(r["thread"], []) if d == "codex"}
+    activity = load_thread_activity(db, wanted, threads)
+    codex_natives = {n: r["thread"] for r in rows for d, n in natives.get(r["thread"], []) if d == "codex" and not _is_pending_native_id(n)}
     scan = scan_t3_logs(wanted, codex_natives)
     claude_logged = {app for _, app, _, _ in scan["claude"]}
     claude, claude_mal = claude_usage(scan["claude"], start, end, exclusive_end=exclusive_end)
     claude_in_span = {app for app, _ in claude}
-    oc_sessions = {n: r["thread"] for r in rows for d, n in natives.get(r["thread"], []) if d == "opencode"}
+    oc_sessions = {n: r["thread"] for r in rows for d, n in natives.get(r["thread"], []) if d == "opencode" and not _is_pending_native_id(n)}
     opencode, whole, outside, unreadable = opencode_usage(set(oc_sessions), start, end, exclusive_end=exclusive_end)
     ag = antigravity_usage(rows, natives, start, end, exclusive_end=exclusive_end)
 
@@ -1821,6 +1999,25 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
             # already in its parent's result figures
             lines.append(dict(r, tokens=None, usd=None, included=True, basis="in its parent's Claude figures (a Claude Code subagent)", billed=False))
         else:
+            has_provider_usage = (
+                r["thread"] in claude_logged
+                or any(app == r["thread"] and bool(scan["codex"].get(n)) for n, app in codex_natives.items())
+                or any(app == r["thread"] and (sid in opencode or sid in outside) for sid, app in oc_sessions.items())
+                or r["thread"] in ag["ok"]
+                or r["thread"] in ag["shared"]
+                or r["thread"] in ag["approx_out"]
+            )
+            has_provider_error = (
+                r["thread"] in claude_malformed_threads
+                or r["thread"] in codex_malformed_threads
+                or r["thread"] in ag_malformed_threads
+                or any(app == r["thread"] and sid in unreadable for sid, app in oc_sessions.items())
+                or any(err != "Antigravity conversation database not found" for err in ag["errors"].get(r["thread"], []))
+            )
+            if failed_before_starting(r, activity.get(r["thread"]), has_provider_usage=has_provider_usage, has_provider_error=has_provider_error):
+                lines.append(dict(r, model=r["model"] or "unknown", tokens=zero(), usd=0.0,
+                                  basis="no tokens used (failed before starting)", billed=False))
+                continue
             why = ("its harness keeps no token counts that can be read" if r["harness"] == "copilot"
                    else "; ".join(ag["errors"][r["thread"]]) if ag["errors"].get(r["thread"])
                    else "Antigravity's records for it couldn't be read" if r["thread"] in ag_malformed_threads
