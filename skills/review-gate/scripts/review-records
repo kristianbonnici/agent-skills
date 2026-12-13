@@ -54,17 +54,19 @@ that includes more than 3 distinct follow-ups fixed in round 1); prints "STOP [<
 codes. Exits 64 on a missing, unreadable, or invalid record.
 
 check-merge: strict merge-admission check on a finalized <record folder>/review.json (with optional
-repeatable --forbid-instance <id> and --json). Runs full finalized schema, report-file, forbidden-
-instance, and prior-chain validation (exit 64 on any failure), then enforces merge eligibility over
-the entire gate history (exit 1 with "REFUSE [<class>]: ..." on failure; exit 0 with "PASS: ..." on
-success): requires "result" == "passed", at least one completed numbered round, no violated stop
-rule anywhere in the gate (non-convergence overall or per area, 3-consecutive-round finding/chain
-recurrence, prior stopped-gate recurrence, > 5 numbered rounds even if ending at 0 blockers, round 5
-still finding a blocker, or any rebase-look, ambiguous-look, or non-visual named-look blocker), no
-out-of-cap follow-up fix (on 0 round-1 blockers, in round 2+, in a named look, or > 3 distinct
-follow-ups in round 1), and no extra round after 0 blockers that raised a blocker. An earlier extra
-zero-blocker round that raised 0 blockers (with no other violation) passes with a "Note:" advisory,
-matching SKILL.md section 5 and retaining table's cap diagnostic.
+repeatable --forbid-instance <id> and --json). Refuses a symlinked record folder (shared with table
+and check-next), requires a parseable "gate" version, and enforces all current finalized schema,
+report-file, forbidden-instance, and full multi-hop prior-chain checks (exit 64 on any failure),
+then enforces merge eligibility over the entire gate history (exit 1 with "REFUSE [<class>]: ..."
+on failure; exit 0 with "PASS: ..." on success): requires "result" == "passed", at least one
+completed numbered round, no violated stop rule anywhere in the gate (non-convergence overall or
+per area, 3-consecutive-round finding/chain recurrence, prior stopped-gate recurrence, > 5 numbered
+rounds even if ending at 0 blockers, round 5 still finding a blocker — including a post-round
+visual-look blocker after 5 numbered rounds — or any rebase-look, ambiguous-look, or non-visual
+named-look blocker), no out-of-cap follow-up fix (on 0 round-1 blockers, in round 2+, in a named
+look, or > 3 distinct follow-ups in round 1), and no extra round after 0 blockers that raised a
+blocker. An earlier extra zero-blocker round that raised 0 blockers (with no other violation)
+passes with a "Note:" advisory, matching SKILL.md section 5 and retaining table's cap diagnostic.
 
 totals: reads every record under ${XDG_STATE_HOME:-~/.local/state}/agent-skills:
   - long-horizon-orchestrator/<run>/<task>/review/review.json (and review-2/, review-3/ ...);
@@ -241,13 +243,45 @@ def gate_version(record):
     return tuple(int(part or 0) for part in version.groups()) if version else None
 
 
-def shape_problems(record, forbidden_instances=None, mid_gate=False):
+def version_policy(record, strict=False):
+    """Resolve version-gated schema and cap rules in one place.
+
+    With strict=False (table, check-next, totals, hotspots): historical records keep their own
+    version's requirements, and unreadable gate strings count as legacy.
+    With strict=True (check-merge): requires a parseable gate version and enforces all current
+    schema and cap requirements together so editing "gate" cannot bypass them.
+    """
+    gate_tuple = gate_version(record)
+    if strict:
+        return {
+            "version": gate_tuple,
+            "valid_version": gate_tuple is not None,
+            "asks_reply": True,
+            "checks_instance": True,
+            "checks_completeness": True,
+            "cap_enforced": True,
+            "round1_limit": True,
+        }
+    return {
+        "version": gate_tuple,
+        "valid_version": True,
+        "asks_reply": bool(gate_tuple) and gate_tuple >= REPLY_SINCE,
+        "checks_instance": bool(gate_tuple) and gate_tuple >= INSTANCE_SINCE,
+        "checks_completeness": bool(gate_tuple) and gate_tuple >= COMPLETENESS_SINCE,
+        "cap_enforced": bool(gate_tuple) and gate_tuple >= CAP_SINCE,
+        "round1_limit": bool(gate_tuple) and gate_tuple >= ROUND1_LIMIT_SINCE,
+    }
+
+
+def shape_problems(record, forbidden_instances=None, mid_gate=False, strict=False):
     """What is wrong with the record itself, apart from its report files.
 
     With mid_gate=True (used by check-next before round 2+), allows "result": "in progress";
     only when "result" == "in progress" are omitted "date", pending round-2 "reply" values on
     lowered reviewer blockers, and uncommitted blockers relaxed. Omitting "result" is always
     rejected, and finalized result values always undergo full finalized validation.
+    With strict=True (used by check-merge), requires a parseable "gate" version and applies all
+    current schema requirements regardless of "gate" version.
     """
     if not isinstance(record, dict):
         return ["review.json isn't an object"]
@@ -255,12 +289,13 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False):
     for key in ("gate", "repository", "base", "head", "author"):
         if not text(record.get(key)):
             problems.append(f'"{key}" is missing or empty')
-    # The gate's version, however it is written ("5.0", "v5.0.0", "5.0.0 (round 2)"). One this can't read is
-    # taken for an earlier one, as every record of 4.1.0 must still be read.
-    gate_tuple = gate_version(record)
-    asks = bool(gate_tuple) and gate_tuple >= REPLY_SINCE
-    checks_instance = bool(gate_tuple) and gate_tuple >= INSTANCE_SINCE
-    checks_827 = bool(gate_tuple) and gate_tuple >= COMPLETENESS_SINCE
+    # One shared version policy for schema and cap checks.
+    policy = version_policy(record, strict=strict)
+    if strict and text(record.get("gate")) and not policy["valid_version"]:
+        problems.append('"gate" isn\'t a review-gate version (e.g. "8.28.0")')
+    asks = policy["asks_reply"]
+    checks_instance = policy["checks_instance"]
+    checks_827 = policy["checks_completeness"]
     allowed_results = RESULTS + ((MID_GATE_RESULT,) if mid_gate else ())
     if record.get("result") not in allowed_results:
         problems.append(f'"result" isn\'t one of {", ".join(allowed_results)}')
@@ -553,10 +588,11 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False):
 
 def file_problems(record, folder):
     """Report files the record names that aren't in the folder."""
+    base = strip_trailing_slash(folder)
     problems = []
     for reviewer in record["reviewers"]:
         for name in reviewer["reports"]:
-            path = os.path.join(folder, name)
+            path = os.path.join(base, name)
             if os.path.basename(name) != name or name in (".", "..") or "\0" in name:
                 problems.append(f'report "{name}" isn\'t a plain file name in the record\'s folder')
             elif os.path.islink(path) or not os.path.isfile(path):
@@ -579,6 +615,22 @@ def read_json(path):
         return f"review.json can't be read ({error.__class__.__name__})"
     except (ValueError, RecursionError) as error:
         return f"review.json isn't valid JSON ({str(error)[:80]})"
+
+
+def load_record_folder(folder):
+    """Validate that `folder` itself isn't a symlink (even with trailing / or /.) and read its review.json."""
+    cleaned = strip_trailing_slash(folder)
+    try:
+        mode = os.lstat(cleaned).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return "no review.json"
+    except (OSError, ValueError) as error:
+        return f"record folder can't be read ({error.__class__.__name__})"
+    if stat.S_ISLNK(mode):
+        return "record folder is a link"
+    if not stat.S_ISDIR(mode):
+        return "record folder isn't a folder"
+    return read_json(os.path.join(cleaned, "review.json"))
 
 
 def round_count(record):
@@ -613,9 +665,6 @@ def finding_look_labels(finding, rev_rounds, rev_numbered, numbered_set):
         if matched is None and round_num > prev_int:
             matched = list(interval)
     candidates = matched if matched else looks
-    non_second = [label for label in candidates if label != "second opinion"]
-    if non_second:
-        candidates = non_second
     return tuple(dict.fromkeys(candidates))
 
 
@@ -705,13 +754,19 @@ def resolve_prior_dir(prior, folder):
     return cur, None
 
 
-def load_prior_blockers(record, folder):
-    """Load blocker IDs from chained prior stopped gates, returning (prior_blockers_map, problems)."""
+def load_prior_blockers(record, folder, check_files=False):
+    """Load blocker IDs from chained prior stopped gates, validating every link and ancestor.
+
+    Returns (prior_blockers_map, problems). Checks ancestor schema (and report files when
+    check_files=True) plus disjoint finding IDs and recurrence_of targets at every link in the
+    chain, not only the leaf record.
+    """
     if "prior" not in record:
         return {}, []
-    prior_blockers, all_prior_ids, problems = {}, set(), []
-    visited = {os.path.realpath(folder)}
-    cur_rec, cur_folder, depth = record, folder, 0
+    prior_blockers, problems = {}, []
+    chain = [(record, strip_trailing_slash(folder), None)]
+    visited = {os.path.realpath(strip_trailing_slash(folder))}
+    cur_rec, cur_folder, depth = record, strip_trailing_slash(folder), 0
     while "prior" in cur_rec:
         depth += 1
         if depth > MAX_PRIOR_DEPTH:
@@ -730,7 +785,7 @@ def load_prior_blockers(record, folder):
                 problems.append(f'"prior" folder "{one_line(prior_str)}" forms a cycle')
             break
         visited.add(real)
-        prior_rec = read_json(os.path.join(prior_dir, "review.json"))
+        prior_rec = load_record_folder(prior_dir)
         if isinstance(prior_rec, str):
             problems.append(f'"prior" folder "{one_line(prior_str)}": {prior_rec}')
             break
@@ -738,60 +793,71 @@ def load_prior_blockers(record, folder):
         if prior_probs:
             problems.append(f'"prior" folder "{one_line(prior_str)}" fails its check: {prior_probs[0]}')
             break
+        if check_files:
+            prior_file_probs = file_problems(prior_rec, prior_dir)
+            if prior_file_probs:
+                problems.append(f'"prior" folder "{one_line(prior_str)}" fails its check: {prior_file_probs[0]}')
+                break
         label = one_line(prior_str)
         for finding in prior_rec["findings"]:
-            all_prior_ids.add(finding["id"])
             if prior_rec.get("result") == "stopped" and finding["tag"] == "blocker":
                 prior_blockers.setdefault(finding["id"], label)
+        chain.append((prior_rec, prior_dir, label))
         cur_rec, cur_folder = prior_rec, prior_dir
-    if not problems:
-        cur_ids = {f["id"] for f in record["findings"]}
-        if all_prior_ids:
-            max_prior_id = max(all_prior_ids)
-            for fid in sorted(cur_ids):
-                if fid <= max_prior_id:
-                    problems.append(
-                        f'finding {fid}: "id" overlaps prior gate IDs (max #{max_prior_id}); '
-                        f'number findings in a "prior"-linked gate from #{max_prior_id + 1} up and link recurrences via "recurrence_of"'
-                    )
-        known = cur_ids | all_prior_ids
-        checked = set()
-        for finding in record["findings"]:
-            fid = finding["id"]
-            if "recurrence_of" in finding and fid not in checked:
-                checked.add(fid)
-                target = finding["recurrence_of"]
-                if target not in known:
-                    problems.append(
-                        f'finding {fid}: "recurrence_of" #{target} isn\'t a finding ID in this record or its prior gate'
-                    )
+    if not problems and len(chain) > 1:
+        ancestor_ids = {f["id"] for f in chain[-1][0]["findings"]}
+        for idx in range(len(chain) - 2, -1, -1):
+            link_rec, _, link_label = chain[idx]
+            link_ids = {f["id"] for f in link_rec["findings"]}
+            prefix = "" if idx == 0 else f'"prior" folder "{link_label}": '
+            if ancestor_ids:
+                max_prior_id = max(ancestor_ids)
+                for fid in sorted(link_ids):
+                    if fid <= max_prior_id:
+                        problems.append(
+                            f'{prefix}finding {fid}: "id" overlaps prior gate IDs (max #{max_prior_id}); '
+                            f'number findings in a "prior"-linked gate from #{max_prior_id + 1} up and link recurrences via "recurrence_of"'
+                        )
+            known = link_ids | ancestor_ids
+            checked = set()
+            for finding in link_rec["findings"]:
+                fid = finding["id"]
+                if "recurrence_of" in finding and fid not in checked:
+                    checked.add(fid)
+                    target = finding["recurrence_of"]
+                    if target not in known:
+                        problems.append(
+                            f'{prefix}finding {fid}: "recurrence_of" #{target} isn\'t a finding ID in this record or its prior gate'
+                        )
+            ancestor_ids |= link_ids
     return prior_blockers, problems
 
 
-def cap_diagnostics(record, prior_blockers=None):
+def cap_diagnostics(record, prior_blockers=None, strict=False):
     """Classify non-blocker cap breaches and whether another numbered round may start.
 
-    Shared by check-next, table, and totals so every view applies the exact same rules:
+    Shared by check-next, check-merge, table, and totals so every view applies the exact same rules:
       - follow-ups may be fixed in-gate (carry "commit") only in numbered round 1 alongside at least
         one numbered round-1 blocker — never when round 1 has 0 blockers, never in round 2+, and
-        never in a named look — and, from review-gate 8.23.0, at most ROUND1_FOLLOW_UP_LIMIT distinct
-        follow-ups there;
+        never in a named look — and, under the active version policy (from review-gate 8.23.0, or
+        always with strict=True), at most ROUND1_FOLLOW_UP_LIMIT distinct follow-ups there;
       - a numbered round after a prior numbered round with 0 blockers (and no intervening
         unambiguous visual-look blocker) is an extra zero-blocker round;
-      - check-next stops with a stable stop class (non-convergence, round-cap, look, cap-breach,
+      - stops carry a stable stop class (non-convergence, round-cap, look, cap-breach,
         zero-blockers, no-rounds) when there are no completed rounds yet, when the latest pass has 0
-        blockers, when any rebase-look or ambiguous-look blocker is recorded (regardless of round
-        ordering), when a post-round non-visual named look (such as "second opinion") raised a
-        blocker, when two numbered rounds after round 1 fail to reduce the blocker count overall or
-        per area (consecutive or sawtooth, with >= 1 blocker each), when any finding ID or
-        recurrence_of chain appears as a blocker in 3 consecutive numbered rounds, when a blocker
-        recurs from a prior stopped gate, when the 5-round limit is reached, or when any cap breach
-        is present;
-      - table and totals surface cap breaches only for gates from review-gate 8.16.0 onward
-        (cap_enforced), keeping compliant older records unflagged.
+        blockers, when any rebase-look, ambiguous-look, or non-visual named-look blocker (such as
+        "second opinion") is recorded in any round (regardless of ordering), when two numbered
+        rounds after round 1 fail to reduce the blocker count overall or per area (consecutive or
+        sawtooth, with >= 1 blocker each), when any finding ID or recurrence_of chain appears as a
+        blocker in 3 consecutive numbered rounds, when a blocker recurs from a prior stopped gate,
+        when more than 5 numbered rounds ran (regardless of final blocker count) or 5 numbered
+        rounds ran with blockers still present (including a post-round visual-look blocker), or when
+        any cap breach is present;
+      - cap_enforced and round1_over come from version_policy(record, strict=strict), so table and
+        totals keep compliant older records unflagged while check-merge enforces current cap rules.
     """
-    gate_tuple = gate_version(record)
-    cap_enforced = bool(gate_tuple) and gate_tuple >= CAP_SINCE
+    policy = version_policy(record, strict=strict)
+    cap_enforced = policy["cap_enforced"]
 
     rev_rounds = {r["name"]: r["rounds"] for r in record["reviewers"]}
     rev_numbered = {name: {x for x in rounds if is_int(x)} for name, rounds in rev_rounds.items()}
@@ -888,7 +954,7 @@ def cap_diagnostics(record, prior_blockers=None):
         fid for (r, fid), info in fixed_fu_entries.items()
         if r == 1 and info["numbered"] and round1_has_blocker
     })
-    limit_applies = bool(gate_tuple) and gate_tuple >= ROUND1_LIMIT_SINCE
+    limit_applies = policy["round1_limit"]
     round1_over = round1_fixed if limit_applies and len(round1_fixed) > ROUND1_FOLLOW_UP_LIMIT else []
 
     extra_rounds = []
@@ -1235,22 +1301,21 @@ def format_stopped_cause(record, diag):
 def merge_diagnostics(record, diag):
     """Classify whether a finalized, schema-valid gate record is eligible for merge.
 
-    Shared single source of truth for check-merge (built on cap_diagnostics):
+    Built directly on cap_diagnostics (which owns all version-policy and cap calculations):
       - requires result == "passed" and at least one completed numbered round;
       - refuses any violated stop rule across the full gate history (non-convergence overall or per
         area, 3-consecutive-round finding/chain recurrence, prior stopped-gate recurrence, >5
-        numbered rounds even if ending at 0 blockers, round 5 still with blockers, or any
-        rebase-look, ambiguous-look, or non-visual named-look blocker);
-      - for gate >= 8.16.0 (or unparseable gate versions, failing closed), refuses any out-of-cap
-        follow-up fix (on 0 round-1 blockers, in round 2+, in a named look, or >3 distinct
-        round-1 follow-ups from gate >= 8.23.0 / unparseable) and any extra round after 0 blockers
-        that raised a blocker;
+        numbered rounds even if ending at 0 blockers, round 5 still with blockers including a
+        post-round visual-look blocker, or any rebase-look, ambiguous-look, or non-visual
+        named-look blocker);
+      - when diag["cap_enforced"] is True (always True under check-merge's strict=True), refuses
+        any out-of-cap follow-up fix (on 0 round-1 blockers, in round 2+, in a named look, or
+        diag["round1_over"]) and any extra round after 0 blockers that raised a blocker;
       - allows an earlier extra zero-blocker round that raised 0 blockers (with no other violation)
         with an advisory note, matching SKILL.md section 5 and references/record.md.
     """
-    gate_tuple = gate_version(record)
-    enforce_cap = gate_tuple is None or gate_tuple >= CAP_SINCE
-    enforce_r1_limit = gate_tuple is None or gate_tuple >= ROUND1_LIMIT_SINCE
+    enforce_cap = diag["cap_enforced"]
+    round1_over = diag["round1_over"]
 
     reasons = []
     advisories = list(diag["advisories"])
@@ -1267,11 +1332,6 @@ def merge_diagnostics(record, diag):
         if cls in ("non-convergence", "round-cap", "look", "no-rounds"):
             add_reason(cls, strip_stop_suffix(item["reason"]))
 
-    effective_round1_over = (
-        diag["round1_fixed"]
-        if enforce_r1_limit and len(diag["round1_fixed"]) > ROUND1_FOLLOW_UP_LIMIT
-        else []
-    )
     if enforce_cap:
         for curr, prev, count in diag["extra_rounds_with_blockers"]:
             word = "blocker" if count == 1 else "blockers"
@@ -1292,11 +1352,11 @@ def merge_diagnostics(record, diag):
                 f"follow-up #{item['id']} fixed in-gate in {one_line(item['where'])} "
                 "(follow-ups may only be fixed in round 1 alongside a round-1 blocker)",
             )
-        if effective_round1_over:
-            ids = ", ".join(f"#{fid}" for fid in effective_round1_over)
+        if round1_over:
+            ids = ", ".join(f"#{fid}" for fid in round1_over)
             add_reason(
                 "cap-breach",
-                f"round 1 fixed {len(effective_round1_over)} follow-ups in-gate ({one_line(ids)}), over the limit of "
+                f"round 1 fixed {len(round1_over)} follow-ups in-gate ({one_line(ids)}), over the limit of "
                 f"{ROUND1_FOLLOW_UP_LIMIT}; undo all but {ROUND1_FOLLOW_UP_LIMIT} and list the undone ones open",
             )
 
@@ -1306,12 +1366,12 @@ def merge_diagnostics(record, diag):
     cap_breaches = {
         "enforced": enforce_cap,
         "breached": bool(
-            enforce_cap and (diag["extra_rounds"] or diag["fixed_follow_ups"] or effective_round1_over)
+            enforce_cap and (diag["extra_rounds"] or diag["fixed_follow_ups"] or round1_over)
         ),
         "extra_rounds": [list(t) for t in diag["extra_rounds"]],
         "extra_rounds_with_blockers": [list(t) for t in diag["extra_rounds_with_blockers"]],
         "fixed_follow_ups": diag["fixed_follow_ups"],
-        "round1_over": effective_round1_over,
+        "round1_over": round1_over,
     }
     return {
         "decision": "REFUSE" if reasons else "PASS",
@@ -1324,22 +1384,22 @@ def merge_diagnostics(record, diag):
 
 
 def check_merge(folder, forbidden_instances=None, as_json=False):
-    record = read_json(os.path.join(folder, "review.json"))
+    record = load_record_folder(folder)
     problems = [record] if isinstance(record, str) else shape_problems(
-        record, forbidden_instances=forbidden_instances, mid_gate=False
+        record, forbidden_instances=forbidden_instances, mid_gate=False, strict=True
     )
     prior_blockers = {}
     if not problems:
         problems = file_problems(record, folder)
     if not problems:
-        prior_blockers, prior_problems = load_prior_blockers(record, folder)
+        prior_blockers, prior_problems = load_prior_blockers(record, folder, check_files=True)
         problems = prior_problems
     if problems:
         print(f"{folder}: the record fails its check:", file=sys.stderr)
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         return 64
-    diag = cap_diagnostics(record, prior_blockers=prior_blockers)
+    diag = cap_diagnostics(record, prior_blockers=prior_blockers, strict=True)
     verdict = merge_diagnostics(record, diag)
     rounds = round_count(record)
     if as_json:
@@ -1383,7 +1443,7 @@ def check_merge(folder, forbidden_instances=None, as_json=False):
 
 
 def check_next(folder, as_json=False):
-    record = read_json(os.path.join(folder, "review.json"))
+    record = load_record_folder(folder)
     problems = [record] if isinstance(record, str) else shape_problems(record, mid_gate=True)
     prior_blockers = {}
     if not problems:
@@ -1503,13 +1563,13 @@ def one_line(value):
 
 
 def table(folder, forbidden_instances=None):
-    record = read_json(os.path.join(folder, "review.json"))
+    record = load_record_folder(folder)
     problems = [record] if isinstance(record, str) else shape_problems(record, forbidden_instances=forbidden_instances)
     prior_blockers = {}
     if not problems:
         problems = file_problems(record, folder)
     if not problems:
-        prior_blockers, prior_problems = load_prior_blockers(record, folder)
+        prior_blockers, prior_problems = load_prior_blockers(record, folder, check_files=True)
         problems = prior_problems
     if problems:
         print(f"{folder}: the record fails its check:", file=sys.stderr)
@@ -1623,7 +1683,7 @@ def sources(root):
 
 def gate_from_record(folder):
     """A gate's totals from its review.json, None if still in progress, or a string saying why it can't be read."""
-    record = read_json(os.path.join(folder, "review.json"))
+    record = load_record_folder(folder)
     if isinstance(record, str):
         return record
     if isinstance(record, dict) and record.get("result") == MID_GATE_RESULT:
