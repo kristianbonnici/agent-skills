@@ -527,12 +527,21 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False, strict=Fals
                 bad = True
             else:
                 rev = finding.get("reviewer")
-                if isinstance(rev, str) and rev in rev_rounds_map and look not in rev_rounds_map[rev]:
-                    problems.append(f'{where}: "look" "{look}" isn\'t in its reviewer\'s "rounds"')
-                    bad = True
-                if is_int(finding.get("round")) and finding["round"] >= 1 and finding["round"] in gate_numbered:
+                rnum = finding.get("round")
+                if is_int(rnum) and rnum >= 1 and rnum in gate_numbered:
                     problems.append(f'{where}: "look" "{look}" can\'t be set on a numbered round of the gate')
                     bad = True
+                if isinstance(rev, str) and rev in rev_rounds_map:
+                    rev_rs = rev_rounds_map[rev]
+                    if look not in rev_rs:
+                        problems.append(f'{where}: "look" "{look}" isn\'t in its reviewer\'s "rounds"')
+                        bad = True
+                    elif is_int(rnum) and rnum >= 1 and rnum not in gate_numbered:
+                        if look not in interval_look_candidates(rnum, rev_rs):
+                            problems.append(
+                                f'{where}: "look" "{look}" doesn\'t match its reviewer\'s "rounds" interval for round {rnum}'
+                            )
+                            bad = True
         if bad:
             continue
         seen_ids.add(finding["id"])
@@ -617,20 +626,55 @@ def read_json(path):
         return f"review.json isn't valid JSON ({str(error)[:80]})"
 
 
-def load_record_folder(folder):
-    """Validate that `folder` itself isn't a symlink (even with trailing / or /.) and read its review.json."""
+def resolve_record_folder(folder):
+    """Resolve `folder` without following a leaf link or crossing a link before `..`.
+
+    Returns (resolved_dir, None) or (None, error_message). Parent links with no subsequent `..`
+    (such as /var -> /private/var on macOS) stay allowed as the caller's own path.
+    """
     cleaned = strip_trailing_slash(folder)
+    if not cleaned or "\0" in cleaned:
+        return None, "no review.json"
+    cur = "/" if cleaned.startswith("/") else os.getcwd()
+    for part in cleaned.split("/"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            try:
+                mode = os.lstat(cur).st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                return None, "no review.json"
+            except (OSError, ValueError) as error:
+                return None, f"record folder can't be read ({error.__class__.__name__})"
+            if stat.S_ISLNK(mode):
+                return None, "record folder crosses a link before .."
+            if not stat.S_ISDIR(mode):
+                return None, "no review.json"
+            cur = os.path.dirname(cur)
+        else:
+            cur = os.path.join(cur, part)
     try:
-        mode = os.lstat(cleaned).st_mode
+        mode = os.lstat(cur).st_mode
     except (FileNotFoundError, NotADirectoryError):
-        return "no review.json"
+        return None, "no review.json"
     except (OSError, ValueError) as error:
-        return f"record folder can't be read ({error.__class__.__name__})"
+        return None, f"record folder can't be read ({error.__class__.__name__})"
     if stat.S_ISLNK(mode):
-        return "record folder is a link"
+        return None, "record folder is a link"
     if not stat.S_ISDIR(mode):
-        return "record folder isn't a folder"
-    return read_json(os.path.join(cleaned, "review.json"))
+        return None, "record folder isn't a folder"
+    return cur, None
+
+
+def load_record_folder(folder):
+    """Validate `folder` via resolve_record_folder and read its review.json.
+
+    Returns (record_or_error, resolved_dir).
+    """
+    resolved, err = resolve_record_folder(folder)
+    if err:
+        return err, None
+    return read_json(os.path.join(resolved, "review.json")), resolved
 
 
 def round_count(record):
@@ -638,34 +682,48 @@ def round_count(record):
     return len(numbers)
 
 
-def finding_look_labels(finding, rev_rounds, rev_numbered, numbered_set):
-    """Named-look label(s) if `finding` came from a named look, or () if from a numbered round."""
-    explicit = finding.get("look")
-    if explicit in FINDING_LOOKS:
-        return (explicit,)
-    round_num = finding["round"]
-    if round_num in rev_numbered:
-        return ()
+def interval_look_candidates(round_num, rev_rounds):
+    """Plausible non-'reply' named-look labels in `rev_rounds` for a finding at non-numbered `round_num`.
+
+    Shared by shape_problems (validating explicit "look") and finding_look_labels (inferring/narrowing
+    look labels). When integer rounds in `rev_rounds` are strictly increasing, returns only the named
+    looks in the interval surrounding `round_num` (empty if none sit in that interval); otherwise
+    falls back to all non-'reply' named looks in `rev_rounds`.
+    """
     looks = [r for r in rev_rounds if isinstance(r, str) and r != "reply"]
     if not looks:
-        return ("named look",) if round_num not in numbered_set else ()
+        return ()
     int_rounds = [r for r in rev_rounds if is_int(r)]
-    matched = None
     if all(a < b for a, b in zip(int_rounds, int_rounds[1:])):
         interval, prev_int = [], 0
         for item in rev_rounds:
             if is_int(item):
                 if prev_int < round_num < item:
-                    matched = list(interval)
-                    break
+                    return tuple(dict.fromkeys(interval))
                 prev_int = item
                 interval = []
             elif isinstance(item, str) and item != "reply":
                 interval.append(item)
-        if matched is None and round_num > prev_int:
-            matched = list(interval)
-    candidates = matched if matched else looks
-    return tuple(dict.fromkeys(candidates))
+        if round_num > prev_int:
+            return tuple(dict.fromkeys(interval))
+        return ()
+    return tuple(dict.fromkeys(looks))
+
+
+def finding_look_labels(finding, rev_rounds, rev_numbered, numbered_set):
+    """Named-look label(s) if `finding` came from a named look, or () if from a numbered round."""
+    round_num = finding["round"]
+    explicit = finding.get("look")
+    if round_num in rev_numbered:
+        return (explicit,) if explicit in FINDING_LOOKS else ()
+    candidates = interval_look_candidates(round_num, rev_rounds)
+    if explicit in FINDING_LOOKS:
+        if explicit in candidates:
+            return (explicit,)
+        return candidates if candidates else ("named look",)
+    if candidates:
+        return candidates
+    return ("named look",) if round_num not in numbered_set else ()
 
 
 def resolve_recurrence_graph(edges):
@@ -722,6 +780,14 @@ def resolve_prior_dir(prior, folder):
         raw_parts = [p for p in cleaned.split("/") if p and p != "."]
         cur, idx = base_abs, 0
         while idx < len(raw_parts) and raw_parts[idx] == "..":
+            try:
+                mode = os.lstat(cur).st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                return None, f'"prior" folder "{one_line(prior)}" doesn\'t exist'
+            except (OSError, ValueError) as error:
+                return None, f'"prior" folder "{one_line(prior)}" can\'t be read ({error.__class__.__name__})'
+            if stat.S_ISLNK(mode):
+                return None, f'"prior" folder "{one_line(prior)}" is a link'
             cur = os.path.dirname(cur)
             idx += 1
         parts = raw_parts[idx:]
@@ -730,6 +796,14 @@ def resolve_prior_dir(prior, folder):
         if part == ".":
             continue
         if part == "..":
+            try:
+                mode = os.lstat(cur).st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                return None, f'"prior" folder "{one_line(prior)}" doesn\'t exist'
+            except (OSError, ValueError) as error:
+                return None, f'"prior" folder "{one_line(prior)}" can\'t be read ({error.__class__.__name__})'
+            if stat.S_ISLNK(mode):
+                return None, f'"prior" folder "{one_line(prior)}" is a link'
             cur = os.path.dirname(cur)
             continue
         cur = os.path.join(cur, part)
@@ -754,16 +828,17 @@ def resolve_prior_dir(prior, folder):
     return cur, None
 
 
-def load_prior_blockers(record, folder, check_files=False):
-    """Load blocker IDs from chained prior stopped gates, validating every link and ancestor.
+def load_prior_blockers(record, folder, check_files=False, strict=False):
+    """Load blocker IDs and transitive recurrence edges from chained prior gates, validating every link.
 
-    Returns (prior_blockers_map, problems). Checks ancestor schema (and report files when
-    check_files=True) plus disjoint finding IDs and recurrence_of targets at every link in the
-    chain, not only the leaf record.
+    Returns (prior_blockers_map, prior_recurrence_map, problems). Checks ancestor schema (under
+    `strict`, so check-merge applies strict admission to ancestors while table/check-next retain
+    historical compatibility) and report files (when check_files=True), plus disjoint finding IDs
+    and recurrence_of targets at every link in the chain.
     """
     if "prior" not in record:
-        return {}, []
-    prior_blockers, problems = {}, []
+        return {}, {}, []
+    prior_blockers, prior_recurrence, problems = {}, {}, []
     chain = [(record, strip_trailing_slash(folder), None)]
     visited = {os.path.realpath(strip_trailing_slash(folder))}
     cur_rec, cur_folder, depth = record, strip_trailing_slash(folder), 0
@@ -785,16 +860,16 @@ def load_prior_blockers(record, folder, check_files=False):
                 problems.append(f'"prior" folder "{one_line(prior_str)}" forms a cycle')
             break
         visited.add(real)
-        prior_rec = load_record_folder(prior_dir)
+        prior_rec, prior_resolved = load_record_folder(prior_dir)
         if isinstance(prior_rec, str):
             problems.append(f'"prior" folder "{one_line(prior_str)}": {prior_rec}')
             break
-        prior_probs = shape_problems(prior_rec)
+        prior_probs = shape_problems(prior_rec, strict=strict)
         if prior_probs:
             problems.append(f'"prior" folder "{one_line(prior_str)}" fails its check: {prior_probs[0]}')
             break
         if check_files:
-            prior_file_probs = file_problems(prior_rec, prior_dir)
+            prior_file_probs = file_problems(prior_rec, prior_resolved)
             if prior_file_probs:
                 problems.append(f'"prior" folder "{one_line(prior_str)}" fails its check: {prior_file_probs[0]}')
                 break
@@ -802,10 +877,13 @@ def load_prior_blockers(record, folder, check_files=False):
         for finding in prior_rec["findings"]:
             if prior_rec.get("result") == "stopped" and finding["tag"] == "blocker":
                 prior_blockers.setdefault(finding["id"], label)
-        chain.append((prior_rec, prior_dir, label))
-        cur_rec, cur_folder = prior_rec, prior_dir
+        chain.append((prior_rec, prior_resolved, label))
+        cur_rec, cur_folder = prior_rec, prior_resolved
     if not problems and len(chain) > 1:
         ancestor_ids = {f["id"] for f in chain[-1][0]["findings"]}
+        for finding in chain[-1][0]["findings"]:
+            if "recurrence_of" in finding:
+                prior_recurrence.setdefault(finding["id"], finding["recurrence_of"])
         for idx in range(len(chain) - 2, -1, -1):
             link_rec, _, link_label = chain[idx]
             link_ids = {f["id"] for f in link_rec["findings"]}
@@ -829,11 +907,13 @@ def load_prior_blockers(record, folder, check_files=False):
                         problems.append(
                             f'{prefix}finding {fid}: "recurrence_of" #{target} isn\'t a finding ID in this record or its prior gate'
                         )
+                    elif idx > 0:
+                        prior_recurrence.setdefault(fid, target)
             ancestor_ids |= link_ids
-    return prior_blockers, problems
+    return prior_blockers, prior_recurrence, problems
 
 
-def cap_diagnostics(record, prior_blockers=None, strict=False):
+def cap_diagnostics(record, prior_blockers=None, strict=False, prior_recurrence=None):
     """Classify non-blocker cap breaches and whether another numbered round may start.
 
     Shared by check-next, check-merge, table, and totals so every view applies the exact same rules:
@@ -1069,10 +1149,12 @@ def cap_diagnostics(record, prior_blockers=None, strict=False):
                 "verify they aren't variants of one root cause"
             )
 
-    # Guard 3: blocker recurring from a prior stopped gate (explicit recurrence_of link only; O(N) memoized).
+    # Guard 3: blocker recurring from a prior stopped gate (explicit recurrence_of link, including
+    # transitive chains through intermediate prior gates; O(N) memoized).
     prior_recurring = []
     if prior_blockers:
         prior_map = prior_blockers if isinstance(prior_blockers, dict) else {fid: "prior gate" for fid in prior_blockers}
+        prior_edges = prior_recurrence or {}
         prior_hit = {}
         for fid in sorted(all_blocker_ids):
             parent = recurrence_parent.get(fid)
@@ -1091,6 +1173,8 @@ def cap_diagnostics(record, prior_blockers=None, strict=False):
                 seen_p.add(cur)
                 path.append(cur)
                 cur = recurrence_parent.get(cur)
+                if cur is None:
+                    cur = prior_edges.get(path[-1])
             for node in path:
                 prior_hit[node] = matched
             if matched is not None:
@@ -1384,22 +1468,24 @@ def merge_diagnostics(record, diag):
 
 
 def check_merge(folder, forbidden_instances=None, as_json=False):
-    record = load_record_folder(folder)
+    record, resolved = load_record_folder(folder)
     problems = [record] if isinstance(record, str) else shape_problems(
         record, forbidden_instances=forbidden_instances, mid_gate=False, strict=True
     )
-    prior_blockers = {}
+    prior_blockers, prior_recurrence = {}, {}
     if not problems:
-        problems = file_problems(record, folder)
+        problems = file_problems(record, resolved)
     if not problems:
-        prior_blockers, prior_problems = load_prior_blockers(record, folder, check_files=True)
+        prior_blockers, prior_recurrence, prior_problems = load_prior_blockers(
+            record, resolved, check_files=True, strict=True
+        )
         problems = prior_problems
     if problems:
         print(f"{folder}: the record fails its check:", file=sys.stderr)
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         return 64
-    diag = cap_diagnostics(record, prior_blockers=prior_blockers, strict=True)
+    diag = cap_diagnostics(record, prior_blockers=prior_blockers, strict=True, prior_recurrence=prior_recurrence)
     verdict = merge_diagnostics(record, diag)
     rounds = round_count(record)
     if as_json:
@@ -1443,18 +1529,18 @@ def check_merge(folder, forbidden_instances=None, as_json=False):
 
 
 def check_next(folder, as_json=False):
-    record = load_record_folder(folder)
+    record, resolved = load_record_folder(folder)
     problems = [record] if isinstance(record, str) else shape_problems(record, mid_gate=True)
-    prior_blockers = {}
+    prior_blockers, prior_recurrence = {}, {}
     if not problems:
-        prior_blockers, prior_problems = load_prior_blockers(record, folder)
+        prior_blockers, prior_recurrence, prior_problems = load_prior_blockers(record, resolved)
         problems = prior_problems
     if problems:
         print(f"{folder}: the record fails its check:", file=sys.stderr)
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         return 64
-    diag = cap_diagnostics(record, prior_blockers=prior_blockers)
+    diag = cap_diagnostics(record, prior_blockers=prior_blockers, prior_recurrence=prior_recurrence)
     stops = diag["stops"]
     if as_json:
         payload = {
@@ -1563,13 +1649,13 @@ def one_line(value):
 
 
 def table(folder, forbidden_instances=None):
-    record = load_record_folder(folder)
+    record, resolved = load_record_folder(folder)
     problems = [record] if isinstance(record, str) else shape_problems(record, forbidden_instances=forbidden_instances)
-    prior_blockers = {}
+    prior_blockers, prior_recurrence = {}, {}
     if not problems:
-        problems = file_problems(record, folder)
+        problems = file_problems(record, resolved)
     if not problems:
-        prior_blockers, prior_problems = load_prior_blockers(record, folder, check_files=True)
+        prior_blockers, prior_recurrence, prior_problems = load_prior_blockers(record, resolved, check_files=True)
         problems = prior_problems
     if problems:
         print(f"{folder}: the record fails its check:", file=sys.stderr)
@@ -1614,7 +1700,7 @@ def table(folder, forbidden_instances=None):
         suffix = f" ({fmt_minutes(sum(round_minutes.values()))} total)" if len(parts) > 1 else ""
         print()
         print(f"*Duration: {', '.join(parts)}{suffix}.*")
-    diag = cap_diagnostics(record, prior_blockers=prior_blockers)
+    diag = cap_diagnostics(record, prior_blockers=prior_blockers, prior_recurrence=prior_recurrence)
     if record.get("result") == "stopped":
         print()
         print(f"*Stopped: {format_stopped_cause(record, diag)}.*")
@@ -1624,7 +1710,7 @@ def table(folder, forbidden_instances=None):
         print(f"*Non-blocker cap exceeded: {summary}.*")
         print(f"warning: non-blocker cap exceeded: {summary}.", file=sys.stderr)
     print()
-    print(f"*Record: {one_line(os.path.abspath(folder))}.*")
+    print(f"*Record: {one_line(os.path.abspath(resolved))}.*")
     return 0
 
 
@@ -1683,7 +1769,7 @@ def sources(root):
 
 def gate_from_record(folder):
     """A gate's totals from its review.json, None if still in progress, or a string saying why it can't be read."""
-    record = load_record_folder(folder)
+    record, _ = load_record_folder(folder)
     if isinstance(record, str):
         return record
     if isinstance(record, dict) and record.get("result") == MID_GATE_RESULT:
