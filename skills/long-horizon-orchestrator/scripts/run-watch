@@ -107,7 +107,11 @@ Each line starts with a word saying what it is:
   lease cpu:       shared lease saturation: cpu waiters exceed slots for 10+ minutes (persisted in state),
                    telling concurrent orchestrators to hold new build-heavy launches until the queue drains
   review:          emitted alongside a newly observed `merged <task>` when any `<run>/<task>/review*` folder
-                   holds markdown round reports without a finalized `review.json` (or `"result": "in progress"`)
+                   holds markdown round reports without a finalized `review.json` (or `"result": "in progress"`),
+                   and emitted once per newly observed `<run>/<task>/review*/review.json` whose `"result"` is
+                   `"stopped"` across every task in `watch.json` (regardless of status, persisted in
+                   `stopped_reviews_seen`), so a running task that hits a stop rule and tries to self-chain
+                   rework wakes the orchestrator within one heartbeat
   slept <from> <to> (<reason>)   (once each) where the Mac slept since the run began, from pmset's log: a
                    sleep something asked for passes caffeinate -i, and tasks then run only in dark wakes;
                    also added to times.log. "slept <from> -" says this wake is itself a dark wake
@@ -1519,6 +1523,29 @@ def load_json(path: str):
         return None
 
 
+def load_json_nofollow(path: str):
+    """Read and parse a regular JSON file without following a symlink on the final path component."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = None
+            return json.load(fh)
+    except (OSError, ValueError, RecursionError):
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def task_watched_paths(task: dict, tid: str, run_dir: str, log: str | None, kind: str | None, calls: dict | None = None):
     session_dir = os.path.splitext(log)[0] if log and kind != "antigravity" else None
     gdir = git_dir(task["worktree"])
@@ -2179,6 +2206,51 @@ def missing_review_lines(run_dir: str, timed_lines: list) -> list:
             parts = ", ".join(f"{name} ({why})" for name, why in problems)
             out.append(f"review: {tid} merged with unfinalized review folder(s): {parts} — "
                        "write/finalize review.json and validate with review-records check-merge before settling reviewer threads")
+    return out
+
+
+def stopped_review_lines(run_dir: str, local_tasks: dict, seen: set) -> list:
+    """L-GP4K: scan every local task in watch.json (regardless of status) for non-symlink review*/ folders
+    matching REVIEW_DIR containing a non-symlink regular review.json whose 'result' is 'stopped'. Emit one
+    concise 'review:' wake cue per newly observed '<task>/<folder>' and record it in `seen`."""
+    out = []
+    for tid in sorted(local_tasks):
+        if (not isinstance(tid, str) or not tid or tid in (".", "..")
+                or os.sep in tid or (os.altsep and os.altsep in tid) or "\n" in tid or "\r" in tid):
+            continue
+        task = local_tasks[tid]
+        if not isinstance(task, dict):
+            continue
+        task_dir = os.path.join(run_dir, tid)
+        try:
+            if not stat.S_ISDIR(os.lstat(task_dir).st_mode):
+                continue
+            entries = sorted(os.scandir(task_dir), key=lambda e: e.name)
+        except OSError:
+            continue
+        raw_status = task.get("status")
+        status = " ".join(raw_status.split())[:40] if isinstance(raw_status, str) and raw_status.strip() else "running"
+        for entry in entries:
+            try:
+                if not entry.is_dir(follow_symlinks=False) or not REVIEW_DIR.fullmatch(entry.name):
+                    continue
+            except OSError:
+                continue
+            seen_key = f"{tid}/{entry.name}"
+            if seen_key in seen:
+                continue
+            data = load_json_nofollow(os.path.join(entry.path, "review.json"))
+            if not isinstance(data, dict):
+                continue
+            res = data.get("result")
+            if not isinstance(res, str) or res.strip().casefold() != "stopped":
+                continue
+            seen.add(seen_key)
+            raw_level = data.get("level")
+            level_s = " ".join(raw_level.split())[:24] if isinstance(raw_level, str) and raw_level.strip() else ""
+            meta = f"status={status}, level={level_s}" if level_s else f"status={status}"
+            out.append(f"review: {tid} {entry.name} stopped ({meta}) — "
+                       "check whether the task reported ready or is self-chaining rework")
     return out
 
 
@@ -3725,6 +3797,11 @@ def main(argv: list[str]) -> int:
     timed_lines, times_notes, merged_times, _ = add_times(run_dir, watch, tasks, started, told, reports_by_task)
     lines.extend(timed_lines)
     lines.extend(missing_review_lines(run_dir, timed_lines))
+    raw_stopped_seen = state.get("stopped_reviews_seen")
+    stopped_reviews_seen = ({x for x in raw_stopped_seen if isinstance(x, str) and x}
+                            if isinstance(raw_stopped_seen, list) else set())
+    if watch_readable and isinstance(watch.get("tasks"), dict) and not watch.get("finished"):
+        lines.extend(stopped_review_lines(run_dir, local_tasks, stopped_reviews_seen))
     lines.extend(times_notes)
 
     # Uncleaned merged worktrees: remind once >= 30m after last turn/activity, then at most hourly until cleaned.
@@ -3966,6 +4043,10 @@ def main(argv: list[str]) -> int:
         state["cleanup_seen"] = cleanup_seen
     else:
         state.pop("cleanup_seen", None)
+    if stopped_reviews_seen:
+        state["stopped_reviews_seen"] = sorted(stopped_reviews_seen)
+    else:
+        state.pop("stopped_reviews_seen", None)
     if as_computer is not None:   # one line for the orchestrator's run-watch, which reads it over SSH
         times = []
         try:   # the end of times.log here: the orchestrator adds what it lacks

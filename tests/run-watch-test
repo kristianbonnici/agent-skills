@@ -4011,6 +4011,155 @@ def sc_lease_backpressure_and_review_cue():
     assert not any(l.startswith("review:") for l in run_watch(run_dir, env))
 
 
+def sc_stopped_review_cues():
+    """L-GP4K: run-watch surfaces newly observed stopped review*/review.json across every local task
+    regardless of status (especially while running), deduplicates per <task>/<folder> via
+    stopped_reviews_seen, alerts again on a new stopped rework folder, wakes heartbeat/watch-wait,
+    ignores non-stopped/malformed/symlinked files and folders, and preserves state on unreadable watch.json."""
+    sub = os.path.join(work, "stopped-review-cues")
+    run_dir = os.path.join(sub, "run")
+    wt_a = os.path.join(sub, "wt-a")
+    wt_b = os.path.join(sub, "wt-b")
+    os.makedirs(run_dir, exist_ok=True)
+    os.makedirs(wt_a, exist_ok=True)
+    os.makedirs(wt_b, exist_ok=True)
+    t_now = time.time()
+    claude_dir = os.path.join(sub, "claude")
+    os.makedirs(claude_dir, exist_ok=True)
+    log_a = os.path.join(claude_dir, "a.jsonl")
+    log_b = os.path.join(claude_dir, "b.jsonl")
+    for lp in (log_a, log_b):
+        with open(lp, "w") as fh:
+            fh.write(json.dumps({"type": "assistant", "timestamp": stamp(t_now - 30), "message": {"content": []}}) + "\n")
+
+    env = base_env(sub, CLAUDE_CONFIG_DIR=claude_dir, RUN_WATCH_COMPUTER="studio-mac",
+                   RUN_WATCH_QUIET_MINUTES="60", RUN_WATCH_DISK_FREE_GB="150")
+    watch_data = {
+        "started": stamp(t_now - 1800),
+        "computer": "studio-mac",
+        "tasks": {
+            "A": {"worktree": wt_a, "harness": "claude-code", "session_log": log_a, "status": "running", "launched": stamp(t_now - 1200)},
+            "B": {"worktree": wt_b, "harness": "claude-code", "session_log": log_b, "status": "running", "launched": stamp(t_now - 1200)},
+            "R": {"harness": "claude-code", "status": "ready", "ready_reason": "review didn't converge", "launched": stamp(t_now - 1200)},
+            "M": {"harness": "claude-code", "status": "merged", "launched": stamp(t_now - 1200)},
+            "REM": {"harness": "claude-code", "computer": "den-mac", "status": "running", "launched": stamp(t_now - 1200)},
+        },
+    }
+    watch_path = os.path.join(run_dir, "watch.json")
+    with open(watch_path, "w") as fh:
+        json.dump(watch_data, fh)
+
+    # Non-stopped, malformed, non-matching, symlinked dir, symlinked file, and remote task folder -> all ignored cleanly
+    outside_dir = os.path.join(sub, "outside-review")
+    os.makedirs(outside_dir, exist_ok=True)
+    with open(os.path.join(outside_dir, "review.json"), "w") as fh:
+        json.dump({"result": "stopped"}, fh)
+
+    for rel, content in (
+        ("A/review-passed", json.dumps({"result": "passed"})),           # non-matching REVIEW_DIR
+        ("A/review-2", json.dumps({"result": "passed"})),                # passed
+        ("A/review-3", json.dumps({"result": "in progress"})),           # in progress
+        ("A/review-4", "{bad json"),                                     # malformed
+        ("A/review-5", json.dumps(["stopped"])),                         # non-dict
+        ("A/review-captures", json.dumps({"result": "stopped"})),        # capture folder, doesn't match REVIEW_DIR
+        ("REM/review", json.dumps({"result": "stopped"})),               # remote task -> skipped locally
+    ):
+        d = os.path.join(run_dir, rel)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "review.json"), "w") as fh:
+            fh.write(content)
+    # Symlinked review directory and symlinked review.json -> skipped safely
+    os.symlink(outside_dir, os.path.join(run_dir, "A", "review-6"))
+    os.makedirs(os.path.join(run_dir, "A", "review-7"), exist_ok=True)
+    os.symlink(os.path.join(outside_dir, "review.json"), os.path.join(run_dir, "A", "review-7", "review.json"))
+    # Symlinked task directory -> skipped safely
+    os.symlink(outside_dir, os.path.join(run_dir, "M"))
+
+    out0 = run_watch(run_dir, env)
+    assert not any(l.startswith("review:") for l in out0), out0
+    st0 = json.load(open(os.path.join(run_dir, "run-watch.state.json")))
+    assert "stopped_reviews_seen" not in st0, st0
+
+    # 1) Running task A writes review/review.json with result="stopped" -> emitted once + preserved in defer-ack queue
+    os.makedirs(os.path.join(run_dir, "A", "review"), exist_ok=True)
+    with open(os.path.join(run_dir, "A", "review", "review.json"), "w") as fh:
+        json.dump({"result": "stopped", "level": "standard"}, fh)
+    defer_path = os.path.join(sub, "defer.json")
+    out1 = run_watch(run_dir, dict(env, RUN_WATCH_DEFER_ACK=defer_path))
+    rev1 = [l for l in out1 if l.startswith("review:")]
+    assert len(rev1) == 1, out1
+    assert "review: A review stopped (status=running, level=standard)" in rev1[0], rev1[0]
+    pending = json.load(open(defer_path))
+    assert any("review: A review stopped" in line for _, line in pending), pending
+    ids = ",".join(oid for oid, _ in pending)
+    assert run_cmd([sys.executable, "-I", script, run_dir, "--ack-once", ids], env=env).returncode == 0
+    st1 = json.load(open(os.path.join(run_dir, "run-watch.state.json")))
+    assert st1.get("stopped_reviews_seen") == ["A/review"], st1
+
+    # 2) Second wake with no new stopped folder -> deduplicated (no review: line)
+    out2 = run_watch(run_dir, env)
+    assert not any(l.startswith("review:") for l in out2), out2
+
+    # 3) Same running task writes review-fixup-1/review.json with result="STOPPED" -> emits immediately
+    os.makedirs(os.path.join(run_dir, "A", "review-fixup-1"), exist_ok=True)
+    with open(os.path.join(run_dir, "A", "review-fixup-1", "review.json"), "w") as fh:
+        json.dump({"result": "  STOPPED "}, fh)
+    out3 = run_watch(run_dir, env)
+    rev3 = [l for l in out3 if l.startswith("review:")]
+    assert len(rev3) == 1 and "review: A review-fixup-1 stopped (status=running)" in rev3[0], out3
+    assert not any(l.startswith("review:") for l in run_watch(run_dir, env))
+
+    # 4) Ready task R (even without worktree) emits once with status=ready
+    os.makedirs(os.path.join(run_dir, "R", "review"), exist_ok=True)
+    with open(os.path.join(run_dir, "R", "review", "review.json"), "w") as fh:
+        json.dump({"result": "stopped"}, fh)
+    out4 = run_watch(run_dir, env)
+    rev4 = [l for l in out4 if l.startswith("review:")]
+    assert len(rev4) == 1 and "review: R review stopped (status=ready)" in rev4[0], out4
+
+    # 5) Unreadable watch.json preserves stopped_reviews_seen (no replay once watch.json returns)
+    with open(watch_path, "w") as fh:
+        fh.write("{not json")
+    run_watch(run_dir, env)
+    with open(watch_path, "w") as fh:
+        json.dump(watch_data, fh)
+    assert not any(l.startswith("review:") for l in run_watch(run_dir, env))
+
+    # 6) Heartbeat treats review: ... stopped as actionable (not "nothing to act on")
+    scripts_dir = os.path.dirname(script)
+    hb_script = os.path.join(scripts_dir, "heartbeat")
+    hb_run = os.path.join(sub, "hb-run")
+    os.makedirs(hb_run, exist_ok=True)
+    with open(os.path.join(hb_run, "watch.json"), "w") as fh:
+        json.dump({
+            "started": stamp(t_now - 1800),
+            "tasks": {
+                "B": {"worktree": wt_b, "harness": "claude-code", "session_log": log_b, "status": "running", "launched": stamp(t_now - 1200)},
+            },
+        }, fh)
+    hb_env = dict(env, HEARTBEAT_RUN_WATCH=script)
+    hb0 = run_cmd([sys.executable, "-I", hb_script, hb_run, "--no-ledger", "--no-live"], env=hb_env, timeout=60)
+    assert hb0.returncode == 0 and "nothing to act on" in hb0.stdout.splitlines()[0], (hb0.returncode, hb0.stdout, hb0.stderr)
+    os.makedirs(os.path.join(hb_run, "B", "review"), exist_ok=True)
+    with open(os.path.join(hb_run, "B", "review", "review.json"), "w") as fh:
+        json.dump({"result": "stopped", "level": "deep"}, fh)
+    hb1 = run_cmd([sys.executable, "-I", hb_script, hb_run, "--no-ledger", "--no-live"], env=hb_env, timeout=60)
+    assert hb1.returncode == 0 and "act on the lines below" in hb1.stdout.splitlines()[0], (hb1.returncode, hb1.stdout, hb1.stderr)
+    assert "review: B review stopped (status=running, level=deep)" in hb1.stdout, hb1.stdout
+    # Next heartbeat returns to idle (deduplicated)
+    hb2 = run_cmd([sys.executable, "-I", hb_script, hb_run, "--no-ledger", "--no-live"], env=hb_env, timeout=60)
+    assert hb2.returncode == 0 and "nothing to act on" in hb2.stdout.splitlines()[0], (hb2.returncode, hb2.stdout, hb2.stderr)
+
+    # 7) Finished run does not emit new stopped-review cues
+    watch_finished = dict(watch_data, finished=stamp(t_now))
+    with open(watch_path, "w") as fh:
+        json.dump(watch_finished, fh)
+    os.makedirs(os.path.join(run_dir, "A", "review-fixup-2"), exist_ok=True)
+    with open(os.path.join(run_dir, "A", "review-fixup-2", "review.json"), "w") as fh:
+        json.dump({"result": "stopped"}, fh)
+    assert not any(l.startswith("review:") for l in run_watch(run_dir, env))
+
+
 def main():
     term_sig = [0]
 
@@ -4052,6 +4201,7 @@ def main():
         sc_no_watch_and_often,
         sc_sibling_vm_and_hog,
         sc_lease_backpressure_and_review_cue,
+        sc_stopped_review_cues,
     ]
     pool = None
     futures = {}

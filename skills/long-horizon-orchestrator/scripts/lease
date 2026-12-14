@@ -80,8 +80,9 @@ when a resource needs it. For resource "vm", state.json keeps a bounded "vm_hist
 
 Exit status: 0 done; 75 the wait timed out; 76 the turn is over and others wait (the lease is
 released); 124 "run" stopped the command at the end of its lease; 127 "run" couldn't start the
-command; 128 plus the signal's number when "run" was stopped by a signal; 2 usage error (an option or a leases.json value that isn't a
-sensible number, too).
+command; 128 plus the signal's number when "run" was stopped by a signal; 2 usage error (including a
+malformed leases.json, a nested wrapper object, an unknown resource key, or a value of the wrong type or
+range).
 check: 0 you hold the lease (and the owner is away, where the resource needs that); 1 the owner is
 at the computer; 2 the screen is locked, or its state can't be read; 3 you don't hold the lease;
 64 usage error. Any nonzero status means stop.
@@ -97,6 +98,7 @@ if sys.version_info < (3, 9):    # the oldest Python its checks run on: macOS's 
     sys.exit(69)
 
 import argparse
+import difflib
 import fcntl
 import json
 import math
@@ -133,6 +135,19 @@ VM_HISTORY_MAX_AGE_SECONDS = 24 * 3600
 PS = os.environ.get("LEASE_PS") or "ps"
 CPU_NICE = 10
 DEFAULT_OWNER_HERE_SECONDS = 300
+# L-RWJH: canonical per-resource keys allowed in leases.json and their value kinds (one source of truth).
+RESOURCE_KEYS = {
+    "slots": "pos_int",
+    "max_minutes": "pos_minutes",
+    "turn_minutes": "pos_minutes",
+    "wait_minutes": "nonneg_minutes",
+    "jobs": "pos_int",
+    "slots_while_owner_here": "pos_int",
+    "owner_here_seconds": "nonneg_seconds",
+    "needs_owner_away_seconds": "nonneg_seconds",
+    "owner_back_seconds": "nonneg_seconds",
+    "all_ok": "bool",
+}
 SWIFT_WRAPPER = """#!/bin/sh
 # Written by lease: "lease run cpu" puts it first on the command's PATH, so swift build, test and run
 # use at most $LEASE_JOBS parallel jobs, unless the command names its own.
@@ -293,8 +308,53 @@ class Leases:
                 self.config = json.load(f)
         except (OSError, ValueError) as error:
             raise SystemExit(f"lease: can't read {config_path}: {error}")
-        if not isinstance(self.config, dict) or not all(isinstance(v, dict) for v in self.config.values()):
-            raise SystemExit(f"lease: {config_path} must hold an object with one object for each resource")
+        self._validate_config(config_path)
+
+    @staticmethod
+    def _validate_value(resource: str, key: str, value) -> None:
+        kind = RESOURCE_KEYS[key]
+        wrap_hint = (f" (got nested object — did you wrap resources under an outer key like {resource!r}?)"
+                     if isinstance(value, dict) else "")
+        if kind == "pos_int":
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise SystemExit(f"lease: {key} of {resource} in leases.json must be a whole number, 1 or more{wrap_hint}")
+        elif kind == "pos_minutes":
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+                raise SystemExit(f"lease: {key} of {resource} in leases.json must be a number of minutes above zero{wrap_hint}")
+        elif kind == "nonneg_minutes":
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise SystemExit(f"lease: {key} of {resource} in leases.json must be a number of minutes{wrap_hint}")
+        elif kind == "nonneg_seconds":
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise SystemExit(f"lease: {key} of {resource} in leases.json must be a number of seconds{wrap_hint}")
+        elif kind == "bool":
+            if not isinstance(value, bool):
+                raise SystemExit(f"lease: {key} of {resource} in leases.json must be true or false{wrap_hint}")
+
+    def _validate_config(self, config_path: str) -> None:
+        if not isinstance(self.config, dict):
+            raise SystemExit(f"lease: {config_path} must hold a JSON object mapping each resource name to an object")
+        valid_keys = ", ".join(sorted(RESOURCE_KEYS))
+        for resource, entry in self.config.items():
+            if not isinstance(resource, str) or not resource.strip():
+                raise SystemExit(f"lease: {config_path} has an empty resource name")
+            if not isinstance(entry, dict):
+                raise SystemExit(f"lease: resource {resource!r} in {config_path} must be an object, not {type(entry).__name__}")
+            for key, value in entry.items():
+                if key not in RESOURCE_KEYS:
+                    if isinstance(value, dict):
+                        raise SystemExit(
+                            f"lease: unknown key {key!r} (nested object) under {resource!r} in {config_path} — "
+                            f"did you wrap resources under an outer key like {resource!r}? "
+                            f"Valid keys per resource: {valid_keys}"
+                        )
+                    near = difflib.get_close_matches(str(key), sorted(RESOURCE_KEYS), 2, 0.7)
+                    hint = f" (did you mean {' or '.join(repr(k) for k in near)}?)" if near else ""
+                    raise SystemExit(
+                        f"lease: unknown key {key!r} under {resource!r} in {config_path}{hint}; "
+                        f"valid keys per resource: {valid_keys}"
+                    )
+                self._validate_value(resource, key, value)
 
     def log(self, line: str) -> None:
         os.makedirs(self.locks, exist_ok=True)
@@ -379,7 +439,9 @@ class Leases:
     def number(self, resource: str, key: str, default: float, positive: bool = True) -> float:
         """A number from leases.json: finite, above zero (or zero or more), else a usage error."""
         value = self.config[resource].get(key, default)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
+        if key in RESOURCE_KEYS:
+            self._validate_value(resource, key, value)
+        elif isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) \
                 or value < 0 or (positive and value == 0):
             raise SystemExit(f"lease: {key} of {resource} in leases.json must be a number of minutes"
                              f"{' above zero' if positive else ''}")
@@ -387,8 +449,7 @@ class Leases:
 
     def slots(self, resource: str) -> int:
         value = self.config[resource].get("slots", 1)
-        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-            raise SystemExit(f"lease: slots of {resource} in leases.json must be a whole number, 1 or more")
+        self._validate_value(resource, "slots", value)
         return value
 
     def max_minutes(self, resource: str) -> float:
@@ -402,7 +463,9 @@ class Leases:
 
     def seconds(self, resource: str, key: str, default: float) -> float:
         value = self.config[resource].get(key, default)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        if key in RESOURCE_KEYS:
+            self._validate_value(resource, key, value)
+        elif isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
             raise SystemExit(f"lease: {key} of {resource} in leases.json must be a number of seconds")
         return float(value)
 
@@ -418,21 +481,19 @@ class Leases:
 
     def fewer_slots(self, resource: str) -> int | None:
         """The resource's slots_while_owner_here, at most its slots, or None."""
-        value = self.config[resource].get("slots_while_owner_here")
-        if value is None:
+        if "slots_while_owner_here" not in self.config[resource]:
             return None
-        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-            raise SystemExit(f"lease: slots_while_owner_here of {resource} in leases.json must be a whole number, 1 or more")
+        value = self.config[resource]["slots_while_owner_here"]
+        self._validate_value(resource, "slots_while_owner_here", value)
         return min(value, self.slots(resource))
 
     def all_allowed(self, resource: str) -> bool:
         """Whether --all may take every slot: never on the cpu, which the run's tasks share by slots,
         unless leases.json sets its "all_ok" to true; always on any other resource."""
-        value = self.config[resource].get("all_ok")
-        if value is None:
+        if "all_ok" not in self.config[resource]:
             return resource != CPU
-        if not isinstance(value, bool):
-            raise SystemExit(f"lease: all_ok of {resource} in leases.json must be true or false")
+        value = self.config[resource]["all_ok"]
+        self._validate_value(resource, "all_ok", value)
         return value
 
     def capacity(self, resource: str) -> tuple[int, str | None]:
@@ -454,10 +515,9 @@ class Leases:
 
     def build_jobs(self, resource: str) -> int:
         """The parallel jobs a "run cpu" command may use: the resource's jobs, else cores ÷ slots."""
-        value = self.config[resource].get("jobs")
-        if value is not None:
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                raise SystemExit(f"lease: jobs of {resource} in leases.json must be a whole number, 1 or more")
+        if "jobs" in self.config[resource]:
+            value = self.config[resource]["jobs"]
+            self._validate_value(resource, "jobs", value)
             return value
         try:
             cores = int(os.environ.get("LEASE_CORES") or os.cpu_count() or 1)

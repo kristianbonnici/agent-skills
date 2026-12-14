@@ -1041,6 +1041,74 @@ assert len(hist) == 50, len(hist)
 assert all(e["owner"] != "old/X" for e in hist), "24h-old entry not pruned"
 assert hist[-1]["owner"] == "gamma/G", hist[-1]
 EOF
+
+# lease (L-RWJH): strict leases.json schema validation in Leases.__init__
+run8="$work/run8"
+mkdir -p "$run8/bin"
+cp "$scripts/lease" "$run8/bin/lease"
+lease8="$run8/bin/lease"
+# 1) Valid config with every supported per-resource key exits 0 (and compiles/runs under /usr/bin/python3 if present)
+printf '%s\n' '{"cpu": {"slots": 4, "max_minutes": 30, "turn_minutes": 20, "wait_minutes": 60, "jobs": 2, "slots_while_owner_here": 3, "owner_here_seconds": 300, "needs_owner_away_seconds": 0, "owner_back_seconds": 30, "all_ok": false}, "vm": {"slots": 1, "max_minutes": 25}}' > "$run8/leases.json"
+"$lease8" status | python3 -I -c 'import json, sys; s = json.load(sys.stdin); assert s["config"]["cpu"]["slots"] == 4 and s["config"]["cpu"]["jobs"] == 2 and s["config"]["vm"]["slots"] == 1'
+if [ -x /usr/bin/python3 ]; then
+  /usr/bin/python3 -I "$lease8" status --run "$run8" >/dev/null
+fi
+# 2) Wrapper bug {"resources": {"cpu": {"slots": 4}}} fails fast on status and acquire with exit 2 naming both keys + wrapper hint
+printf '%s\n' '{"resources": {"cpu": {"slots": 4}}}' > "$run8/leases.json"
+status=0; "$lease8" status > "$run8/wrap.out" 2>&1 || status=$?
+test "$status" -eq 2
+grep -q "'resources'" "$run8/wrap.out" && grep -q "'cpu'" "$run8/wrap.out" && grep -q "did you wrap resources" "$run8/wrap.out"
+status=0; "$lease8" acquire cpu --owner A > "$run8/wrap-acq.out" 2>&1 || status=$?
+test "$status" -eq 2
+grep -q "did you wrap resources" "$run8/wrap-acq.out"
+# 3) Unknown typo key {"cpu": {"slot": 4}} fails fast with exit 2 naming resource, key, and suggestion
+printf '%s\n' '{"cpu": {"slot": 4}}' > "$run8/leases.json"
+status=0; "$lease8" status > "$run8/typo.out" 2>&1 || status=$?
+test "$status" -eq 2
+grep -q "'cpu'" "$run8/typo.out" && grep -q "'slot'" "$run8/typo.out" && grep -q "did you mean 'slots'" "$run8/typo.out"
+# 4) Nested object under a known key, non-scalars, wrong types (bool vs int/float, string/int for all_ok, null, NaN/Inf, empty name, non-dict)
+for badcfg in \
+    '{"cpu": {"slots": {"n": 4}}}' \
+    '{"cpu": {"slots": [4]}}' \
+    '{"cpu": {"slots": true}}' \
+    '{"cpu": {"max_minutes": true}}' \
+    '{"cpu": {"wait_minutes": false}}' \
+    '{"cpu": {"all_ok": "yes"}}' \
+    '{"cpu": {"all_ok": 1}}' \
+    '{"cpu": {"jobs": null}}' \
+    '{"cpu": {"owner_here_seconds": NaN}}' \
+    '{"cpu": {"needs_owner_away_seconds": Infinity}}' \
+    '{"cpu": {"owner_back_seconds": -5}}' \
+    '{"": {"slots": 1}}' \
+    '{"   ": {"slots": 1}}' \
+    '{"cpu": 4}' \
+    '["cpu"]' \
+    '"cpu"'; do
+  printf '%s\n' "$badcfg" > "$run8/leases.json"
+  status=0; "$lease8" status > "$run8/bad.out" 2>&1 || status=$?
+  test "$status" -eq 2 || { echo "expected exit 2 for $badcfg, got $status: $(cat "$run8/bad.out")" >&2; exit 1; }
+  ! grep -q Traceback "$run8/bad.out"
+done
+# check uses exit 64 for config errors
+status=0; "$lease8" check cpu --owner A > "$run8/bad-check.out" 2>&1 || status=$?
+test "$status" -eq 64
+# 5) Drift guard: RESOURCE_KEYS in scripts/lease matches every self.config[resource] key read in scripts/lease
+python3 -I - "$scripts/lease" <<'EOF'
+import ast, re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+tree = ast.parse(src)
+resource_keys = None
+for node in tree.body:
+    if isinstance(node, ast.Assign):
+        for t in node.targets:
+            if isinstance(t, ast.Name) and t.id == "RESOURCE_KEYS":
+                resource_keys = set(ast.literal_eval(node.value).keys())
+assert resource_keys, "RESOURCE_KEYS not found in scripts/lease"
+referenced = set(re.findall(r'self\.config\[[^\]]+\](?:\.get\(\s*|\[\s*)"([a-z_]+)"', src))
+referenced |= set(re.findall(r'self\.(?:number|seconds)\([^,]+,\s*"([a-z_]+)"', src))
+referenced |= set(re.findall(r'"([a-z_]+)"\s+(?:in|not in)\s+self\.config\[', src))
+assert referenced == resource_keys, f"RESOURCE_KEYS drift: referenced={sorted(referenced)} vs RESOURCE_KEYS={sorted(resource_keys)}"
+EOF
 wait_subjobs
 }
 
