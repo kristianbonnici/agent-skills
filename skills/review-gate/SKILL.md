@@ -2,7 +2,7 @@
 name: review-gate
 description: Review a finished code change with independent reviewer agents before it merges. Pick a level (light, standard or deep) from what the diff touches, choose reviewers from other model families with fallbacks when a subscription is short, brief them neutrally, verify and tag every finding, fix what is real, and re-review only logic fixes while the review converges (five rounds at most). Use before an agent merges its own change, whenever a brief says to run the review gate, and when the user asks for an independent review of a change by other models.
 metadata:
-  version: 8.28.0
+  version: 8.29.0
 ---
 
 # Review Gate
@@ -77,7 +77,7 @@ A conflict resolution after the review that changed logic (layout or placement i
 Re-review for up to five distinct numbered rounds (ignoring integers skipped for named looks). A blocker returning "not fixed", narrowed, or as a mutated recurrence of the same root cause keeps its finding `id` within the same gate (in a `prior`-linked gate, use a new `id` with `recurrence_of`) and counts in its round; one returning narrower is progress while the count falls, up to the three-round limit below. Stop without merging only when:
 
 - two numbered rounds after round 1 fail to reduce the blocker count (consecutive or not, each ≥ 1 blocker: `4→4→2→0` goes on; `4→4→4` stops at round 3; `4→4→2→2` or `4→2→3→3` at round 4; `4→2→3→2→2` at round 5; a 0-blocker round never counts);
-- three consecutive numbered rounds raise recurring blockers on one finding, root cause, or subsystem — even when total blockers fall across other areas (`check-next` enforces finding `id`, `recurrence_of` chains, per-`area` non-decreasing counts, and `prior` stopped-gate recurrences; unrelated defects converging in one area use the count rule) — or a finding disputes the approach and no fix inside it settles it;
+- three consecutive numbered rounds raise recurring blockers on one finding, root cause, or subsystem — even when total blockers fall across other areas (`check-next` enforces finding `id`, `recurrence_of` chains, per-`area` non-decreasing counts, and `prior` stopped-gate recurrences by `recurrence_of` or open-blocker `area`; unrelated defects converging in one area use the count rule) — or a finding disputes the approach and no fix inside it settles it;
 - the fifth numbered round still finds a blocker.
 
 Then report non-convergence, list open blockers and follow-ups with needed fixes, and say whether the approach looks wrong (in an orchestrated run, status `ready`; the orchestrator decides).

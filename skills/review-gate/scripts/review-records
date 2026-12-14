@@ -47,7 +47,7 @@ consecutive decreasing rounds) when the latest numbered round (or an unambiguous
 look) has at least one blocker, blocker counts are still converging under the 5-round limit (fewer
 than two non-decreasing numbered rounds after round 1 overall and per area, no finding ID or
 recurrence_of chain appearing as a blocker in 3 consecutive numbered rounds, and no blocker recurring
-from a prior stopped gate), no rebase-look, ambiguous-look, or non-visual named-look blocker (such
+from a prior stopped gate by recurrence_of or open-blocker area), no rebase-look, ambiguous-look, or non-visual named-look blocker (such
 as "second opinion") is present, and no non-blocker cap breach is present (from review-gate 8.23.0
 that includes more than 3 distinct follow-ups fixed in round 1); prints "STOP [<class>]: ..."
 (exit 1) otherwise. With --json, prints the structured verdict and diagnostics with the same exit
@@ -60,8 +60,8 @@ report-file, forbidden-instance, and full multi-hop prior-chain checks (exit 64 
 then enforces merge eligibility over the entire gate history (exit 1 with "REFUSE [<class>]: ..."
 on failure; exit 0 with "PASS: ..." on success): requires "result" == "passed", at least one
 completed numbered round, no violated stop rule anywhere in the gate (non-convergence overall or
-per area, 3-consecutive-round finding/chain recurrence, prior stopped-gate recurrence, > 5 numbered
-rounds even if ending at 0 blockers, round 5 still finding a blocker — including a post-round
+per area, 3-consecutive-round finding/chain recurrence, prior stopped-gate recurrence by
+recurrence_of or open-blocker area, > 5 numbered rounds even if ending at 0 blockers, round 5 still finding a blocker — including a post-round
 visual-look blocker after 5 numbered rounds — or any rebase-look, ambiguous-look, or non-visual
 named-look blocker), no out-of-cap follow-up fix (on 0 round-1 blockers, in round 2+, in a named
 look, or > 3 distinct follow-ups in round 1), and no extra round after 0 blockers that raised a
@@ -828,17 +828,50 @@ def resolve_prior_dir(prior, folder):
     return cur, None
 
 
-def load_prior_blockers(record, folder, check_files=False, strict=False):
-    """Load blocker IDs and transitive recurrence edges from chained prior gates, validating every link.
+def open_blocker_areas(record):
+    """Normalized areas of blockers left open or unverified when a stopped gate ended.
 
-    Returns (prior_blockers_map, prior_recurrence_map, problems). Checks ancestor schema (under
-    `strict`, so check-merge applies strict admission to ancestors while table/check-next retain
-    historical compatibility) and report files (when check_files=True), plus disjoint finding IDs
-    and recurrence_of targets at every link in the chain.
+    A blocker finding is resolved only when its latest round in `record` carries a fix "commit"
+    and a later numbered review round ran in `record` without re-raising it. Any blocker without a
+    commit in its latest round, or whose latest round is at or after the gate's last numbered round
+    (final round or post-final named look), stays open.
+    """
+    numbered = [r for rev in record["reviewers"] for r in rev["rounds"] if is_int(r)]
+    max_numbered = max(numbered) if numbered else 0
+    latest, area_of = {}, {}
+    for finding in record["findings"]:
+        if finding["tag"] != "blocker":
+            continue
+        fid = finding["id"]
+        rnd = finding["round"]
+        has_commit = finding.get("commit") is not None
+        prev_r, prev_fixed = latest.get(fid, (0, False))
+        if rnd > prev_r:
+            latest[fid] = (rnd, has_commit)
+        elif rnd == prev_r:
+            latest[fid] = (prev_r, prev_fixed or has_commit)
+        if "area" in finding:
+            norm, _ = normalize_area(finding["area"])
+            if norm is not None:
+                area_of[fid] = norm
+    return {
+        area_of[fid]
+        for fid, (latest_r, has_commit) in latest.items()
+        if (not has_commit or latest_r >= max_numbered) and fid in area_of
+    }
+
+
+def load_prior_blockers(record, folder, check_files=False, strict=False):
+    """Load blocker IDs, open-blocker areas, and transitive recurrence edges from chained prior gates.
+
+    Returns (prior_blockers_map, prior_recurrence_map, prior_areas_map, problems). Checks ancestor
+    schema (under `strict`, so check-merge applies strict admission to ancestors while
+    table/check-next retain historical compatibility) and report files (when check_files=True), plus
+    disjoint finding IDs and recurrence_of targets at every link in the chain.
     """
     if "prior" not in record:
-        return {}, {}, []
-    prior_blockers, prior_recurrence, problems = {}, {}, []
+        return {}, {}, {}, []
+    prior_blockers, prior_recurrence, prior_areas, problems = {}, {}, {}, []
     chain = [(record, strip_trailing_slash(folder), None)]
     visited = {os.path.realpath(strip_trailing_slash(folder))}
     cur_rec, cur_folder, depth = record, strip_trailing_slash(folder), 0
@@ -874,9 +907,12 @@ def load_prior_blockers(record, folder, check_files=False, strict=False):
                 problems.append(f'"prior" folder "{one_line(prior_str)}" fails its check: {prior_file_probs[0]}')
                 break
         label = one_line(prior_str)
-        for finding in prior_rec["findings"]:
-            if prior_rec.get("result") == "stopped" and finding["tag"] == "blocker":
-                prior_blockers.setdefault(finding["id"], label)
+        if prior_rec.get("result") == "stopped":
+            for finding in prior_rec["findings"]:
+                if finding["tag"] == "blocker":
+                    prior_blockers.setdefault(finding["id"], label)
+            for norm_area in sorted(open_blocker_areas(prior_rec)):
+                prior_areas.setdefault(norm_area, label)
         chain.append((prior_rec, prior_resolved, label))
         cur_rec, cur_folder = prior_rec, prior_resolved
     if not problems and len(chain) > 1:
@@ -910,10 +946,10 @@ def load_prior_blockers(record, folder, check_files=False, strict=False):
                     elif idx > 0:
                         prior_recurrence.setdefault(fid, target)
             ancestor_ids |= link_ids
-    return prior_blockers, prior_recurrence, problems
+    return prior_blockers, prior_recurrence, prior_areas, problems
 
 
-def cap_diagnostics(record, prior_blockers=None, strict=False, prior_recurrence=None):
+def cap_diagnostics(record, prior_blockers=None, strict=False, prior_recurrence=None, prior_areas=None):
     """Classify non-blocker cap breaches and whether another numbered round may start.
 
     Shared by check-next, check-merge, table, and totals so every view applies the exact same rules:
@@ -929,10 +965,10 @@ def cap_diagnostics(record, prior_blockers=None, strict=False, prior_recurrence=
         "second opinion") is recorded in any round (regardless of ordering), when two numbered
         rounds after round 1 fail to reduce the blocker count overall or per area (consecutive or
         sawtooth, with >= 1 blocker each), when any finding ID or recurrence_of chain appears as a
-        blocker in 3 consecutive numbered rounds, when a blocker recurs from a prior stopped gate,
-        when more than 5 numbered rounds ran (regardless of final blocker count) or 5 numbered
-        rounds ran with blockers still present (including a post-round visual-look blocker), or when
-        any cap breach is present;
+        blocker in 3 consecutive numbered rounds, when a blocker recurs from a prior stopped gate
+        (by recurrence_of or open-blocker area), when more than 5 numbered rounds ran (regardless of
+        final blocker count) or 5 numbered rounds ran with blockers still present (including a
+        post-round visual-look blocker), or when any cap breach is present;
       - cap_enforced and round1_over come from version_policy(record, strict=strict), so table and
         totals keep compliant older records unflagged while check-merge enforces current cap rules.
     """
@@ -1149,36 +1185,73 @@ def cap_diagnostics(record, prior_blockers=None, strict=False, prior_recurrence=
                 "verify they aren't variants of one root cause"
             )
 
-    # Guard 3: blocker recurring from a prior stopped gate (explicit recurrence_of link, including
-    # transitive chains through intermediate prior gates; O(N) memoized).
+    # Guard 3: blocker recurring from a prior stopped gate — via explicit recurrence_of link
+    # (including transitive chains through intermediate prior gates; O(N) memoized) or by
+    # matching the normalized area of an open blocker in a stopped ancestor.
     prior_recurring = []
-    if prior_blockers:
-        prior_map = prior_blockers if isinstance(prior_blockers, dict) else {fid: "prior gate" for fid in prior_blockers}
+    if prior_blockers or prior_areas:
+        prior_map = (
+            prior_blockers if isinstance(prior_blockers, dict)
+            else {fid: "prior gate" for fid in (prior_blockers or ())}
+        )
         prior_edges = prior_recurrence or {}
+        prior_area_map = {}
+        if prior_areas:
+            raw_areas = prior_areas.items() if isinstance(prior_areas, dict) else ((a, "prior gate") for a in prior_areas)
+            for raw_area, plabel in raw_areas:
+                norm, _ = normalize_area(raw_area)
+                if norm is not None:
+                    prior_area_map.setdefault(norm, plabel)
         prior_hit = {}
         for fid in sorted(all_blocker_ids):
+            matched_id = None
             parent = recurrence_parent.get(fid)
-            if parent is None:
-                continue
-            path, seen_p, cur, matched = [], set(), parent, None
-            while cur is not None:
-                if cur in prior_hit:
-                    matched = prior_hit[cur]
-                    break
-                if cur in prior_map:
-                    matched = cur
-                    break
-                if cur in seen_p:
-                    break
-                seen_p.add(cur)
-                path.append(cur)
-                cur = recurrence_parent.get(cur)
-                if cur is None:
-                    cur = prior_edges.get(path[-1])
-            for node in path:
-                prior_hit[node] = matched
-            if matched is not None:
-                prior_recurring.append({"id": fid, "prior_id": matched, "prior": prior_map[matched]})
+            if parent is not None and prior_map:
+                path, seen_p, cur = [], set(), parent
+                while cur is not None:
+                    if cur in prior_hit:
+                        matched_id = prior_hit[cur]
+                        break
+                    if cur in prior_map:
+                        matched_id = cur
+                        break
+                    if cur in seen_p:
+                        break
+                    seen_p.add(cur)
+                    path.append(cur)
+                    cur = recurrence_parent.get(cur)
+                    if cur is None:
+                        cur = prior_edges.get(path[-1])
+                for node in path:
+                    prior_hit[node] = matched_id
+            norm_area = area_of_id.get(fid)
+            area_prior = prior_area_map.get(norm_area) if norm_area is not None else None
+            if matched_id is not None and area_prior is not None:
+                entry = {
+                    "id": fid,
+                    "prior_id": matched_id,
+                    "prior": prior_map[matched_id],
+                    "area": norm_area,
+                    "matched_by": ["recurrence_of", "area"],
+                }
+                if area_prior != prior_map[matched_id]:
+                    entry["area_prior"] = area_prior
+                prior_recurring.append(entry)
+            elif matched_id is not None:
+                prior_recurring.append({
+                    "id": fid,
+                    "prior_id": matched_id,
+                    "prior": prior_map[matched_id],
+                    "matched_by": ["recurrence_of"],
+                })
+            elif area_prior is not None:
+                prior_recurring.append({
+                    "id": fid,
+                    "prior_id": None,
+                    "prior": area_prior,
+                    "area": norm_area,
+                    "matched_by": ["area"],
+                })
 
     stops = []
 
@@ -1287,12 +1360,20 @@ def cap_diagnostics(record, prior_blockers=None, strict=False, prior_recurrence=
 
     for item in prior_recurring:
         fid, pid, plabel = item["id"], item["prior_id"], item["prior"]
-        who = f"finding #{fid}" if fid == pid else f"finding #{fid} (recurrence of #{pid})"
-        add_stop(
-            "non-convergence",
-            f"{who} was already a blocker in the prior stopped gate ({one_line(plabel)}); "
-            "stop instead of launching another numbered round",
-        )
+        if pid is not None:
+            who = f"finding #{fid}" if fid == pid else f"finding #{fid} (recurrence of #{pid})"
+            add_stop(
+                "non-convergence",
+                f"{who} was already a blocker in the prior stopped gate ({one_line(plabel)}); "
+                "stop instead of launching another numbered round",
+            )
+        else:
+            add_stop(
+                "non-convergence",
+                f'finding #{fid} in area "{one_line(item["area"])}" matches an open blocker area of '
+                f'the prior stopped gate ({one_line(plabel)}); '
+                "stop instead of launching another numbered round",
+            )
 
     for curr, prev in extra_rounds:
         add_stop("cap-breach", f"extra numbered round {curr} ran after 0 blockers in round {prev}")
@@ -1472,11 +1553,11 @@ def check_merge(folder, forbidden_instances=None, as_json=False):
     problems = [record] if isinstance(record, str) else shape_problems(
         record, forbidden_instances=forbidden_instances, mid_gate=False, strict=True
     )
-    prior_blockers, prior_recurrence = {}, {}
+    prior_blockers, prior_recurrence, prior_areas = {}, {}, {}
     if not problems:
         problems = file_problems(record, resolved)
     if not problems:
-        prior_blockers, prior_recurrence, prior_problems = load_prior_blockers(
+        prior_blockers, prior_recurrence, prior_areas, prior_problems = load_prior_blockers(
             record, resolved, check_files=True, strict=True
         )
         problems = prior_problems
@@ -1485,7 +1566,13 @@ def check_merge(folder, forbidden_instances=None, as_json=False):
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         return 64
-    diag = cap_diagnostics(record, prior_blockers=prior_blockers, strict=True, prior_recurrence=prior_recurrence)
+    diag = cap_diagnostics(
+        record,
+        prior_blockers=prior_blockers,
+        strict=True,
+        prior_recurrence=prior_recurrence,
+        prior_areas=prior_areas,
+    )
     verdict = merge_diagnostics(record, diag)
     rounds = round_count(record)
     if as_json:
@@ -1531,16 +1618,21 @@ def check_merge(folder, forbidden_instances=None, as_json=False):
 def check_next(folder, as_json=False):
     record, resolved = load_record_folder(folder)
     problems = [record] if isinstance(record, str) else shape_problems(record, mid_gate=True)
-    prior_blockers, prior_recurrence = {}, {}
+    prior_blockers, prior_recurrence, prior_areas = {}, {}, {}
     if not problems:
-        prior_blockers, prior_recurrence, prior_problems = load_prior_blockers(record, resolved)
+        prior_blockers, prior_recurrence, prior_areas, prior_problems = load_prior_blockers(record, resolved)
         problems = prior_problems
     if problems:
         print(f"{folder}: the record fails its check:", file=sys.stderr)
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         return 64
-    diag = cap_diagnostics(record, prior_blockers=prior_blockers, prior_recurrence=prior_recurrence)
+    diag = cap_diagnostics(
+        record,
+        prior_blockers=prior_blockers,
+        prior_recurrence=prior_recurrence,
+        prior_areas=prior_areas,
+    )
     stops = diag["stops"]
     if as_json:
         payload = {
@@ -1651,11 +1743,13 @@ def one_line(value):
 def table(folder, forbidden_instances=None):
     record, resolved = load_record_folder(folder)
     problems = [record] if isinstance(record, str) else shape_problems(record, forbidden_instances=forbidden_instances)
-    prior_blockers, prior_recurrence = {}, {}
+    prior_blockers, prior_recurrence, prior_areas = {}, {}, {}
     if not problems:
         problems = file_problems(record, resolved)
     if not problems:
-        prior_blockers, prior_recurrence, prior_problems = load_prior_blockers(record, resolved, check_files=True)
+        prior_blockers, prior_recurrence, prior_areas, prior_problems = load_prior_blockers(
+            record, resolved, check_files=True
+        )
         problems = prior_problems
     if problems:
         print(f"{folder}: the record fails its check:", file=sys.stderr)
@@ -1700,7 +1794,12 @@ def table(folder, forbidden_instances=None):
         suffix = f" ({fmt_minutes(sum(round_minutes.values()))} total)" if len(parts) > 1 else ""
         print()
         print(f"*Duration: {', '.join(parts)}{suffix}.*")
-    diag = cap_diagnostics(record, prior_blockers=prior_blockers, prior_recurrence=prior_recurrence)
+    diag = cap_diagnostics(
+        record,
+        prior_blockers=prior_blockers,
+        prior_recurrence=prior_recurrence,
+        prior_areas=prior_areas,
+    )
     if record.get("result") == "stopped":
         print()
         print(f"*Stopped: {format_stopped_cause(record, diag)}.*")

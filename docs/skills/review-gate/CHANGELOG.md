@@ -1,5 +1,12 @@
 # review-gate changelog
 
+## 8.29.0 (2026-12-15)
+
+- **Area-keyed prior stopped-gate recurrences (`scripts/review-records`, `SKILL.md` §5, `references/record.md`; `L-3ECY`):**
+  - Extended `load_prior_blockers` with one shared `open_blocker_areas` helper that collects the normalized `area` (`normalize_area`) of every **open blocker** in every `"stopped"` ancestor along a `prior` chain, where a blocker is resolved only when its latest round in that ancestor carries a fix `commit` and a later numbered review round ran without re-raising it (so blockers already resolved and cleared in earlier rounds of a stopped ancestor never false-positive, while uncommitted earlier-round blockers, final-round blockers, and post-final named-look blockers remain open).
+  - Extended `cap_diagnostics` Guard 3 (shared by `check-next`, `check-merge`, and `table`) to treat any blocker in a `prior`-linked gate whose normalized `area` matches an open blocker area of a stopped ancestor as a `non-convergence` recurrence — even with a fresh finding `id` and no `recurrence_of` — while deduplicating findings that match both `recurrence_of` and `area` into a single `prior_recurring` entry and stop reason (`matched_by` records `["recurrence_of"]`, `["area"]`, or `["recurrence_of", "area"]`, with `area` and optional `area_prior` in `--json`). Clean fix-ups (0 blockers), non-blockers in the same area, and blockers in unrelated or already-resolved areas continue to pass normal convergence and merge admission.
+  - Updated `SKILL.md` §5 (staying within the 20 KB / 3,000-word budget) and `references/record.md` (including bumping the example `"gate"` to `"8.29.0"`). Why: a task hit non-convergence twice in a row on the same source files yet bypassed `prior` stopped-gate recurrence checks across two rework gates by assigning fresh finding IDs without `recurrence_of` (`L-3ECY`).
+
 ## 8.28.0 (2026-12-13)
 
 - **Strict merge-admission check `review-records check-merge` (`scripts/review-records`, `SKILL.md` §6, `references/record.md`; `L-LM3T`, `L-XHT2`):**
