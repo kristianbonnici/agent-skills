@@ -828,17 +828,11 @@ def resolve_prior_dir(prior, folder):
     return cur, None
 
 
-def open_blocker_areas(record):
-    """Normalized areas of blockers left open or unverified when a stopped gate ended.
-
-    A blocker finding is resolved only when its latest round in `record` carries a fix "commit"
-    and a later numbered review round ran in `record` without re-raising it. Any blocker without a
-    commit in its latest round, or whose latest round is at or after the gate's last numbered round
-    (final round or post-final named look), stays open.
-    """
+def directly_open_blocker_ids(record):
+    """Blocker finding IDs in `record` lacking a fix commit in their latest round or unverified by a later numbered round."""
     numbered = [r for rev in record["reviewers"] for r in rev["rounds"] if is_int(r)]
     max_numbered = max(numbered) if numbered else 0
-    latest, area_of = {}, {}
+    latest = {}
     for finding in record["findings"]:
         if finding["tag"] != "blocker":
             continue
@@ -850,14 +844,42 @@ def open_blocker_areas(record):
             latest[fid] = (rnd, has_commit)
         elif rnd == prev_r:
             latest[fid] = (prev_r, prev_fixed or has_commit)
-        if "area" in finding:
-            norm, _ = normalize_area(finding["area"])
-            if norm is not None:
-                area_of[fid] = norm
+    return {
+        fid for fid, (latest_r, has_commit) in latest.items()
+        if not has_commit or latest_r >= max_numbered
+    }
+
+
+def open_blocker_areas(record):
+    """Normalized areas of blockers left open or unverified when a stopped gate ended.
+
+    A blocker finding is directly open when its latest round in `record` lacks a fix "commit" or
+    is at or after the gate's last numbered round (final round or post-final named look, never
+    verified by a subsequent numbered round). When a directly open blocker belongs to a
+    `recurrence_of` chain inside `record`, every blocker in that open chain retains its area until
+    the whole chain clears.
+    """
+    direct_open = directly_open_blocker_ids(record)
+    if not direct_open:
+        return set()
+    rec_edges, area_of = {}, {}
+    blocker_ids = set()
+    for finding in record["findings"]:
+        fid = finding["id"]
+        if "recurrence_of" in finding and is_int(finding["recurrence_of"]) and finding["recurrence_of"] >= 1 and finding["recurrence_of"] != fid:
+            rec_edges.setdefault(fid, finding["recurrence_of"])
+        if finding["tag"] == "blocker":
+            blocker_ids.add(fid)
+            if "area" in finding:
+                norm, _ = normalize_area(finding["area"])
+                if norm is not None:
+                    area_of[fid] = norm
+    roots, _ = resolve_recurrence_graph(rec_edges)
+    open_roots = {roots.get(fid, fid) for fid in direct_open}
     return {
         area_of[fid]
-        for fid, (latest_r, has_commit) in latest.items()
-        if (not has_commit or latest_r >= max_numbered) and fid in area_of
+        for fid in blocker_ids
+        if roots.get(fid, fid) in open_roots and fid in area_of
     }
 
 
@@ -867,7 +889,9 @@ def load_prior_blockers(record, folder, check_files=False, strict=False):
     Returns (prior_blockers_map, prior_recurrence_map, prior_areas_map, problems). Checks ancestor
     schema (under `strict`, so check-merge applies strict admission to ancestors while
     table/check-next retain historical compatibility) and report files (when check_files=True), plus
-    disjoint finding IDs and recurrence_of targets at every link in the chain.
+    disjoint finding IDs and recurrence_of targets at every link in the chain. For each stopped
+    ancestor, retains normalized areas of directly open blockers and of every earlier blocker in
+    their open `recurrence_of` chain (intra-gate or across earlier ancestors in the chain).
     """
     if "prior" not in record:
         return {}, {}, {}, []
@@ -911,8 +935,6 @@ def load_prior_blockers(record, folder, check_files=False, strict=False):
             for finding in prior_rec["findings"]:
                 if finding["tag"] == "blocker":
                     prior_blockers.setdefault(finding["id"], label)
-            for norm_area in sorted(open_blocker_areas(prior_rec)):
-                prior_areas.setdefault(norm_area, label)
         chain.append((prior_rec, prior_resolved, label))
         cur_rec, cur_folder = prior_rec, prior_resolved
     if not problems and len(chain) > 1:
@@ -946,6 +968,32 @@ def load_prior_blockers(record, folder, check_files=False, strict=False):
                     elif idx > 0:
                         prior_recurrence.setdefault(fid, target)
             ancestor_ids |= link_ids
+        if not problems:
+            anc_roots, _ = resolve_recurrence_graph(prior_recurrence)
+            gate_blocker_areas = []
+            for anc_rec, _, _ in chain[1:]:
+                areas_by_id = {}
+                for finding in anc_rec["findings"]:
+                    if finding["tag"] == "blocker" and "area" in finding:
+                        norm, _ = normalize_area(finding["area"])
+                        if norm is not None:
+                            areas_by_id[finding["id"]] = norm
+                gate_blocker_areas.append(areas_by_id)
+            for idx in range(1, len(chain)):
+                anc_rec, _, anc_label = chain[idx]
+                if anc_rec.get("result") != "stopped":
+                    continue
+                direct_open = directly_open_blocker_ids(anc_rec)
+                if not direct_open:
+                    continue
+                open_roots = {anc_roots.get(fid, fid) for fid in direct_open}
+                areas = set()
+                for older_areas in gate_blocker_areas[idx - 1:]:
+                    for fid, norm_area in older_areas.items():
+                        if anc_roots.get(fid, fid) in open_roots:
+                            areas.add(norm_area)
+                for norm_area in sorted(areas):
+                    prior_areas.setdefault(norm_area, anc_label)
     return prior_blockers, prior_recurrence, prior_areas, problems
 
 
@@ -1186,9 +1234,11 @@ def cap_diagnostics(record, prior_blockers=None, strict=False, prior_recurrence=
             )
 
     # Guard 3: blocker recurring from a prior stopped gate — via explicit recurrence_of link
-    # (including transitive chains through intermediate prior gates; O(N) memoized) or by
-    # matching the normalized area of an open blocker in a stopped ancestor.
+    # (including transitive chains through intermediate prior gates; O(N) memoized, preserving the
+    # 8.28.0 prior_recurring shape with integer prior_id) and/or by matching the normalized area of
+    # an open blocker (or open recurrence chain) in a stopped ancestor (prior_area_recurring).
     prior_recurring = []
+    prior_area_recurring = []
     if prior_blockers or prior_areas:
         prior_map = (
             prior_blockers if isinstance(prior_blockers, dict)
@@ -1224,34 +1274,12 @@ def cap_diagnostics(record, prior_blockers=None, strict=False, prior_recurrence=
                         cur = prior_edges.get(path[-1])
                 for node in path:
                     prior_hit[node] = matched_id
+            if matched_id is not None:
+                prior_recurring.append({"id": fid, "prior_id": matched_id, "prior": prior_map[matched_id]})
             norm_area = area_of_id.get(fid)
             area_prior = prior_area_map.get(norm_area) if norm_area is not None else None
-            if matched_id is not None and area_prior is not None:
-                entry = {
-                    "id": fid,
-                    "prior_id": matched_id,
-                    "prior": prior_map[matched_id],
-                    "area": norm_area,
-                    "matched_by": ["recurrence_of", "area"],
-                }
-                if area_prior != prior_map[matched_id]:
-                    entry["area_prior"] = area_prior
-                prior_recurring.append(entry)
-            elif matched_id is not None:
-                prior_recurring.append({
-                    "id": fid,
-                    "prior_id": matched_id,
-                    "prior": prior_map[matched_id],
-                    "matched_by": ["recurrence_of"],
-                })
-            elif area_prior is not None:
-                prior_recurring.append({
-                    "id": fid,
-                    "prior_id": None,
-                    "prior": area_prior,
-                    "area": norm_area,
-                    "matched_by": ["area"],
-                })
+            if area_prior is not None:
+                prior_area_recurring.append({"id": fid, "area": norm_area, "prior": area_prior})
 
     stops = []
 
@@ -1358,22 +1386,25 @@ def cap_diagnostics(record, prior_blockers=None, strict=False, prior_recurrence=
                 "stop instead of launching another numbered round",
             )
 
+    prior_id_matched = set()
     for item in prior_recurring:
         fid, pid, plabel = item["id"], item["prior_id"], item["prior"]
-        if pid is not None:
-            who = f"finding #{fid}" if fid == pid else f"finding #{fid} (recurrence of #{pid})"
-            add_stop(
-                "non-convergence",
-                f"{who} was already a blocker in the prior stopped gate ({one_line(plabel)}); "
-                "stop instead of launching another numbered round",
-            )
-        else:
-            add_stop(
-                "non-convergence",
-                f'finding #{fid} in area "{one_line(item["area"])}" matches an open blocker area of '
-                f'the prior stopped gate ({one_line(plabel)}); '
-                "stop instead of launching another numbered round",
-            )
+        prior_id_matched.add(fid)
+        who = f"finding #{fid}" if fid == pid else f"finding #{fid} (recurrence of #{pid})"
+        add_stop(
+            "non-convergence",
+            f"{who} was already a blocker in the prior stopped gate ({one_line(plabel)}); "
+            "stop instead of launching another numbered round",
+        )
+    for item in prior_area_recurring:
+        if item["id"] in prior_id_matched:
+            continue
+        add_stop(
+            "non-convergence",
+            f'finding #{item["id"]} in area "{one_line(item["area"])}" matches an open blocker area of '
+            f'the prior stopped gate ({one_line(item["prior"])}); '
+            "stop instead of launching another numbered round",
+        )
 
     for curr, prev in extra_rounds:
         add_stop("cap-breach", f"extra numbered round {curr} ran after 0 blockers in round {prev}")
@@ -1409,6 +1440,7 @@ def cap_diagnostics(record, prior_blockers=None, strict=False, prior_recurrence=
         "area_non_decreasing": area_non_decreasing,
         "area_decreasing_streaks": area_decreasing_streaks,
         "prior_recurring": prior_recurring,
+        "prior_area_recurring": prior_area_recurring,
         "advisories": advisories,
         "extra_rounds": extra_rounds,
         "extra_rounds_with_blockers": extra_rounds_with_blockers,
@@ -1596,6 +1628,7 @@ def check_merge(folder, forbidden_instances=None, as_json=False):
             "recurring_chains": diag["recurring_chains"],
             "area_non_decreasing": diag["area_non_decreasing"],
             "prior_recurring": diag["prior_recurring"],
+            "prior_area_recurring": diag["prior_area_recurring"],
         }
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 1 if verdict["reasons"] else 0
@@ -1654,6 +1687,7 @@ def check_next(folder, as_json=False):
             "area_non_decreasing": diag["area_non_decreasing"],
             "area_decreasing_streaks": diag["area_decreasing_streaks"],
             "prior_recurring": diag["prior_recurring"],
+            "prior_area_recurring": diag["prior_area_recurring"],
             "extra_rounds": [list(t) for t in diag["extra_rounds"]],
             "fixed_follow_ups": diag["fixed_follow_ups"],
             "round1_over": diag["round1_over"],
