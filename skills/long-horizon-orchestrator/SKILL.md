@@ -44,7 +44,7 @@ Read [routing.md](references/routing.md) before routing, [quota-recovery.md](ref
 
 - Use supplied tasks or a planner portfolio; else run `long-horizon-task-planner` (or apply its intent inline: grounded, ready now, coherent objective, verifiable checks).
 - Split > ~800-line tasks (or large Deep tasks when > ~8 merge into one branch) into independently reviewed/merged milestones, starting with a thin working slice; send later milestones as follow-ups on the same thread (under "leave on branch", once `ready`, stacked `<task branch>-m<n>`). Reports name `milestone=k/n`; task stays `running` until last merges.
-- Draw the dependency graph and waves (dependents wait for prerequisite merge or needed milestone).
+- Draw the dependency graph and waves (dependents wait for prerequisite merge, `done`, or milestone).
 - Add a ranked reserve list if the user wants to spend an allowance (launched while running as slots open, never after the report).
 - Assign each task an ID (A, B, C…) and branch name.
 
@@ -62,7 +62,7 @@ Follow [prepare.md](references/prepare.md) in order: verify checkout, create led
 
 ### 4. Launch the ready tasks
 
-Run `scripts/provider-usage` before each wave ([routing.md](references/routing.md), [before launching](references/quota-recovery.md#before-launching)). Up to concurrency cap, for each unblocked task (prerequisites `merged` — or `ready` with `ready_reason: "leave on branch"`, never `"review didn't converge"` or `"no reviewer available"`; or contract-authorized `"live UI check pending"` stacking; or needed milestone), then reserve tasks:
+Run `scripts/provider-usage` before each wave ([routing.md](references/routing.md), [before launching](references/quota-recovery.md#before-launching)). Up to concurrency cap, for each unblocked task (prerequisites `merged`/`done` — or `ready` with `ready_reason: "leave on branch"`, never `"review didn't converge"` or `"no reviewer available"`; or contract-authorized `"live UI check pending"` stacking; or needed milestone), then reserve tasks:
 
 1. Write and save its brief ([task-brief.md](references/task-brief.md)).
 2. Verify session unlocked on its computer before real-screen launches/relaunches ([keep-awake](references/machine.md#4-keeping-the-computer-awake)), then launch per host ref.
@@ -82,7 +82,8 @@ End your turn after launching (Codex keeps its turn open via `wait_agent`, [host
    - **Other wakes:** run `<skill folder>/scripts/run-watch <run directory>` first and act on its lines.
    - **Verify:** check git (`git log`, `git merge-base --is-ancestor`), not just reports. Read a task's thread only if flagged, reported, or `blind`; a running task with a pending request and no child process is stuck on approval — interrupt and steer without that command.
 3. **Act** per [integration.md](references/integration.md):
-   - **Merged:** verify latest report head and effective `Live UI check: required` clearance ([verify merge](references/integration.md#verifying-a-merged-report)). Mark `merged` (non-final milestone stays `running`, next milestone follow-up, no cleanup yet). With no open visual hold, launch unblocked dependents (skipping split-off needs) and advance stacked `ready` (`"waiting on pending prerequisite"`) dependents. Log open follow-ups and held blockers. Clean up once task/jobs stop ([cleanup](references/integration.md#cleanup-after-a-merge): stop lingering turn, clear jobs/leases, remove worktree/branch, settle task + verified idle helpers, `prune-runs --scratch` & `--harness-temp --apply`, set `"cleaned"` in `watch.json`).
+   - **Merged:** verify latest report head and effective `Live UI check: required` clearance ([verify merge](references/integration.md#verifying-a-merged-report)). Mark `merged` (non-final milestone stays `running`, next milestone follow-up, no cleanup yet). With no open visual hold, launch unblocked dependents (skipping split-off needs) and advance stacked `ready` (`"waiting on pending prerequisite"`) dependents. Log open follow-ups and held blockers. Clean up once task/jobs stop ([cleanup](references/integration.md#cleanup-after-a-merge): stop turn, clear jobs/leases, remove worktree/branch, settle task/idle helpers, `prune-runs --scratch` & `--harness-temp --apply`, set `"cleaned"` in `watch.json`).
+   - **Done (no merge):** verify output, mark `done`, launch dependents, settle task/idle helpers.
    - **Ready (not merged):** handle by canonical `ready_reason` ([ready tasks](references/integration.md#a-task-that-is-ready-but-not-merged)).
    - **Blocked:** follow-up for mechanical in-contract issues; else Fable second opinion if budget remains ([second opinion](references/routing.md#a-fable-second-opinion-for-your-own-decisions)), then act in-contract or mark `blocked`, park dependents, and log decision.
    - **Paused by quota:** per [quota-recovery.md](references/quota-recovery.md#when-a-window-runs-short-or-runs-out) — Fable week/budget -> Opus 5.5 on same thread ([Fable stop](references/routing.md#when-the-fable-week-runs-out-or-passes-its-budget)); weekly limit/budget > ~5h from reset -> single clean peer-primary handoff or `parked`; 5h stop or <= ~5h weekly reset -> `paused` with provider/window, resume wake scheduled, continue after reset if weekly budget remains (not counting as the one nudge; Claude API credits per contract).
@@ -98,12 +99,12 @@ End your turn after launching (Codex keeps its turn open via `wait_agent`, [host
 
 ### 7. Finish
 
-The run finishes when no task is running, paused, or launchable (pending tasks whose prerequisite will not merge in this run are parked; `scripts/heartbeat` prints `action: all tasks terminal — ready for finish` once all recorded tasks are terminal), after pre-finish retries, stacked merges, and their dependents finish (Codex without wakes: leave `ready` and report):
+The run finishes when no task is running, paused, or launchable (pending tasks whose prerequisite won't finish are parked; `scripts/heartbeat` prints `action: all tasks terminal — ready for finish` once all tasks are terminal), after pre-finish retries, stacked merges, and dependents finish (Codex without wakes: leave `ready` and report):
 - `"waiting for merge window"` released at next window, or immediately once alone;
-- `"no reviewer available"` (or visual-look reviewer limit) retried if an eligible reviewer resets within ~6h (schedule a resume wake);
+- `"no reviewer available"` (or visual-look reviewer limit) retried if an eligible reviewer resets within ~6h (schedule resume wake);
 - `"checkout dirty"` retried once an hour later (or when `heartbeat` flags checkout clean);
 - `"live UI check pending"` on `vm`/`screen` lease contention retried once 30–60m later (never a locked screen);
-- stacked `"waiting on pending prerequisite"` sent rebase/re-validate/merge once prerequisites merge.
+- stacked `"waiting on pending prerequisite"` sent rebase/re-validate/merge once prerequisites finish.
 
 Then run [finish.md](references/finish.md) in order (set `"finishing"`, stop keep-awake/leftovers, verify end state/disk, restore owner state, final check, remote finishes, costs/charts, `skill-evolution` + calibration, external posts, report/offer, T3 sweep, mark `finished`, stop schedules, notify, post).
 
@@ -126,9 +127,9 @@ ${XDG_STATE_HOME:-$HOME/.local/state}/agent-skills/long-horizon-orchestrator/<re
 Line after title: `Status: running`, `Status: paused until <time>`, or `Status: finished`. Task `scratch/` prunes after merge; older runs shrink via `scripts/prune-runs` ([disk](references/machine.md#6-shared-resources-and-disk)).
 
 [ledger.md](references/ledger.md) lists all sections. Record four line types live with host timestamps (never memory):
-- **Events:** launches, follow-ups, nudges, relaunches, rebases, level changes, merges, model changes, and quota pauses (start/resume) — charts read these.
+- **Events:** launches, follow-ups, nudges, relaunches, rebases, level/model changes, merges, quota pauses — charts read these.
 - **Decisions:** choices taken on the user's behalf and why.
-- **Incidents:** what cost time/work/interruption or needed an out-of-skill workaround, its cost, and the rule involved/missing.
+- **Incidents:** what cost time/work/interruption or needed a workaround, its cost, and the rule involved/missing.
 - **External posts** *(when authorized)*: stable IDs (`post-1`, …); check ledger before posting (skip `posted`, reconcile `pending` read-only without reposting on ambiguity/failure), log `pending` before publishing, and record canonical URL (`posted`) once posted.
 
 Update on each state change; cite its path in contract and report.
@@ -141,7 +142,7 @@ Update on each state change; cite its path in contract and report.
 - **The report ends the run.** Meet usage targets via contract/reserve list, never post-report work.
 - **Isolation by default.** Separate worktree per writer, exclusive ports/dirs, fast-forward-only merges (rebase + re-validate on loss).
 - **Stop only what you started,** by recorded PID, never by name or pattern.
-- **Never run approval-prompting commands** (especially in your thread). In Claude Code, avoid `rm -rf` on variable paths or `rm` in `sh -c`/compound commands: use standalone plain `rm` on literal absolute paths. Check tasks for approvals each wake; heartbeat <= 15m (30–40m with 5m `watch-wait`).
+- **Never run approval-prompting commands** (especially in your thread). In Claude Code, avoid `rm -rf` on variable paths or `rm` in `sh -c`/compound commands: use plain `rm` on literal absolute paths. Check tasks for approvals each wake; heartbeat <= 15m (30–40m with 5m `watch-wait`).
 - **Stay on assigned subscriptions.** 5h limits wait on the same thread; small plans never absorb primary tasks; only the five moves above cross limits; your own thread never switches model/subscription.
 - **Never push, publish, or force-update,** except provider profile/lessons to private state repo (or run branch), contract-named remote run/task/briefs branches (non-force, [remote commits](references/computers.md#6-commits-travel-through-the-remote)), and contract-authorized external posts (plus non-force push to exact canonical repo/ref for an authorized PR). Never delete branches/worktrees the run didn't create.
 - **Calibrate.** Record actual durations and usage rates so future estimates improve.

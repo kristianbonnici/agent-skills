@@ -46,7 +46,7 @@ Codex has no scheduler, so don't end your turn after posting the warm-up's admin
 A Codex orchestrator should keep its own turn going instead of ending it and hoping to be woken:
 
 1. **Give yourself a goal.** After the user approves the contract, set a goal of your own:
-   `/goal Every task in the ledger at <path> is merged, ready, blocked, failed, stopped or parked, the ledger is up to date, and the final report has been posted in the chat.`
+   `/goal Every task in the ledger at <path> is merged, done, ready, blocked, failed, stopped or parked, the ledger is up to date, and the final report has been posted in the chat.`
    If you can't run `/goal` yourself, put the exact line in the contract message for the user to send along with their approval.
 2. **Wait in a loop.** Call `wait_agent` on all running task IDs with the longest allowed timeout. Each return means at least one task reached a final status: handle it as described in "On every wake", launch anything it unblocked, then wait again on the remaining tasks.
 3. **On a timeout,** do the whole "On every wake" step, starting with `scripts/run-watch <run directory>` (the tasks, the computer, the usage windows, the ledger), then wait again. A timeout is not a failure, and it is your heartbeat: keep `wait_agent`'s timeout at 15 minutes or less while tasks run.
