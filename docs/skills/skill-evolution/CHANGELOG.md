@@ -4,6 +4,7 @@
 
 - **Regression coverage for completed read-only `"done"` tasks in `scripts/audit-run` (`tests/skill-evolution-test`, `L-S8D4`):** added unit tests verifying that read-only `"done"` tasks (in `facts.json` and/or `watch.json`, including authoritative `facts.json` `"done"` overriding a stale `watch.json` `"merged"` entry, watch-only `"done"` tasks, and `"done"`-only runs where `watch.json` omits `integration_branch`) emit zero `report-sanity` anomalies (`missing_task_review_json`, `missing_times_log_merge`, `watch_missing_integration_branch`) and zero coverage gaps, while sibling `"merged"` tasks missing `review.json` or `times.log` merge lines continue to be flagged.
 - Why: locks in `audit-run`'s existing merged-task classifier behavior alongside `long-horizon-orchestrator 5.52.0`'s new `"done"` status so read-only tasks never trigger false-positive fresh-eye audit passes.
+- **Review (Standard, 3 rounds, 0 findings on `skill-evolution`):** reviewed together with `long-horizon-orchestrator 5.52.0` by Claude Opus 5.5 (`high`) and Claude Sonnet 5.5 (`high`), with Codex short and DeepSeek V4.1 Flash (free) stopped at the 3m post-paid cap; `audit-run`'s existing merged-task classifier and the new regression tests passed cleanly with no blockers or follow-ups.
 
 ## 1.15.0 (2026-12-12)
 
