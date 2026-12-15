@@ -1,5 +1,10 @@
 # skill-evolution changelog
 
+## 1.15.1 (2026-12-16)
+
+- **Regression coverage for completed read-only `"done"` tasks in `scripts/audit-run` (`tests/skill-evolution-test`, `L-S8D4`):** added unit tests verifying that read-only `"done"` tasks (in `facts.json` and/or `watch.json`, including authoritative `facts.json` `"done"` overriding a stale `watch.json` `"merged"` entry, watch-only `"done"` tasks, and `"done"`-only runs where `watch.json` omits `integration_branch`) emit zero `report-sanity` anomalies (`missing_task_review_json`, `missing_times_log_merge`, `watch_missing_integration_branch`) and zero coverage gaps, while sibling `"merged"` tasks missing `review.json` or `times.log` merge lines continue to be flagged.
+- Why: locks in `audit-run`'s existing merged-task classifier behavior alongside `long-horizon-orchestrator 5.52.0`'s new `"done"` status so read-only tasks never trigger false-positive fresh-eye audit passes.
+
 ## 1.15.0 (2026-12-12)
 
 - **Aligned `scripts/audit-run` with the 3-minute post-paid free-slot cap (`L-ETYL`):** keeps `TAIL_THRESHOLD_MIN = 2.0` for uncapped/unexpected tails while allowing up to `3.5m` (`3m` cap + `0.5m` cancel/turn jitter, `POST_PAID_CAP_ALLOWANCE_MIN`) in round 1 when an optional free-slot reviewer was intentionally stopped under the post-paid cap (classified once by `is_post_paid_cap_skip`, e.g. `"dropped 3m after paid reviewers finished"` or `"3m post-paid cap"`), and evaluates excess stretch past round 1's slowest paid reviewer in `zero-yield-slot` for intentional post-paid-cap skips (exempting clean cutoffs at `<= 3.5m` past paid finish, flagging overruns `> 3.5m` past paid finish, emitting an attribution coverage gap when multi-round or unrecorded paid minutes prevent bounding, and keeping non-cap stall/failure skips on the existing `>= 2.0m` rule). Why: once `review-gate` cuts off optional free reviewers 3 minutes after paid reviewers finish, `audit-run`'s 2-minute tail and total-elapsed `skipped` checks would have false-positived on every passing gate that enforced the cap.

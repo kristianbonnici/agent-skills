@@ -122,7 +122,7 @@ Rules added during the run:
 Keep it short and machine-friendly. The facts you need sit on the first lines; a few plain sentences follow:
 
 ```text
-[long-horizon-orchestrator] run=<run ID> task=<task ID>< milestone=<n/m>> status=<merged|ready|blocked|failed>
+[long-horizon-orchestrator] run=<run ID> task=<task ID>< milestone=<n/m>> status=<merged|done|ready|blocked|failed>
 branch=<task branch> head=<commit> integrated=<yes|no>
 agent=<harness/model/reasoning level that did the work> helpers=<harness/model/reasoning level × count for each hand-off, or none>
 unchecked=<checks that couldn't run, such as real-screen checks on a locked screen, or none>
@@ -136,7 +136,7 @@ A task whose usage limit runs out can't send a report at all. The orchestrator n
 
 A task reports again whenever its head or its merge changes after a report: review fixes, a rebase, a follow-up, a merge it was told to do. Each report carries the next number in its request ID (`report-2`, …), and the orchestrator acts on the latest.
 
-Use `ready` when the work is reviewed and validated on its branch but not merged: the policy is "leave on branch", the merge gate failed for a reason outside the task (a dirty integration checkout, no reviewer available, a review that didn't converge, `"live UI check pending"` when a required live UI capture or visual review couldn't complete, `"waiting on pending prerequisite"` for a branch stacked on an unmerged `ready` prerequisite, or `"waiting for merge window"` when a merge cadence is active and checks/review finished outside an open merge window), or one check missed narrowly and the orchestrator decides ([integration.md](integration.md#a-narrow-measured-miss)). Use `failed` for a crash or an environment problem, not for a decision.
+Use `done` for a completed read-only or no-merge task (profiling, research, evaluation) that finished its work without merging commits. Use `ready` when the work is reviewed and validated on its branch but not merged: the policy is "leave on branch", the merge gate failed for a reason outside the task (a dirty integration checkout, no reviewer available, a review that didn't converge, `"live UI check pending"` when a required live UI capture or visual review couldn't complete, `"waiting on pending prerequisite"` for a branch stacked on an unmerged `ready` prerequisite, or `"waiting for merge window"` when a merge cadence is active and checks/review finished outside an open merge window), or one check missed narrowly and the orchestrator decides ([integration.md](integration.md#a-narrow-measured-miss)). Use `failed` for a crash or an environment problem, not for a decision.
 
 ## Continuation brief
 
