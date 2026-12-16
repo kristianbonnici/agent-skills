@@ -1,5 +1,13 @@
 # long-horizon-orchestrator changelog
 
+## 5.53.0 (2026-12-17)
+
+- **Mandatory pre-merge full-check requirement, handoff `Full check:` contract, merge-verification gate, and `run-watch` `full-check:` cue (`SKILL.md`, `references/{task-brief,integration,run-watch}.md`, `scripts/run-watch`, `scripts/watch-wait`, `tests/run-watch-test`, `tests/run-watch-ssh-test`, `L-4LHK`):**
+  - Updated the common-file and task-brief templates in `references/task-brief.md` to name the contract's full-check command unconditionally, require every code task to run and pass it once on a head of its own commits before its first merge attempt (reserving quick/targeted re-checks strictly for a later clean rebase), require each handoff (`handoff.md`) to include a machine-checkable `Full check: <command> PASS on <sha>` (or `Full check: none (docs/read-only)` for non-code/read-only tasks) line, and added a corresponding pre-send check.
+  - Added a merge-verification gate in `references/integration.md`: do not verify or accept a code task's merge (nor launch dependents) without confirming a valid `Full check: <command> PASS on <sha>` line in its handoff matching the contract's full-check command and a commit of the task's branch (allowing a pre-rebase branch commit when the task cleanly rebased after passing the full check, and checking that `none (docs/read-only)` diffs touch no code paths).
+  - Added mechanical `full-check:` cues in `scripts/run-watch` (`read_text_nofollow`, `handoff_full_check_status`, `missing_full_check_lines`, wired into `main()`, `times_before_finishing`, `one_time`, `local_one_time`, and `watch-wait`'s `ONCE`): flags merged local tasks (marked `"status": "merged"` in `watch.json` or newly observed as `merged <task>` in reflog, including over SSH in `--as` mode) whose existing regular non-symlink `<run_dir>/<task>/handoff.md` lacks a valid non-fenced `Full check:` line or is unreadable/oversized (> 10 MB), deduplicated per task in `run-watch.state.json`'s `full_check_warned` (clearing once fixed) and skipping tasks without an existing `handoff.md` for backward compatibility.
+- Why: turning the clean-rebase re-check exception into the common-file default let code-task briefs omit the full check, allowing a deterministic lint failure to land on the integration branch and stack three subsequent merges on red main for nearly three hours.
+
 ## 5.52.0 (2026-12-16)
 
 - **Completed read-only / no-merge `"done"` task status and `--repo` commit verification (`SKILL.md`, `scripts/run-charts`, `assets/run-map.html`, `scripts/run-watch`, `scripts/heartbeat`, `scripts/run-costs`, `scripts/report-offer`, `references/{final-report,host-codex,integration,ledger,run-watch,task-brief}.md`, `tests/orchestrator-scripts-test`, `L-S8D4`):**

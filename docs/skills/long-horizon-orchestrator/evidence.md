@@ -243,6 +243,15 @@ private records.
   keys and numeric values against one canonical `USAGE_MARK_KEYS` table (plus observed `providers.jsonl` windows for
   known providers), refusing typos with nearest-name suggestions in `--update-watch`, warning per wake (and in
   `heartbeat`'s fallback) without crashing, and holding the table against `provider-usage` and references in tests.*
+- **Rebase-only re-check shortcut displaced the pre-merge full check** (2026-12): in a multi-task run, the shared
+  common file turned the clean-rebase re-check exception into the default and 17 of 19 code-task briefs omitted the
+  full-check command; a deterministic lint failure landed on the integration branch, three subsequent merges stacked
+  on a red branch for nearly three hours, and fixing it consumed a standing-VM slot plus a 33-minute follow-up task.
+  → *name the contract's full-check command unconditionally in `briefs/common.md` and require every code task to pass
+  it once on a head of its own commits before its first merge attempt (reserving quick/targeted checks strictly for a
+  later clean rebase), require a machine-checkable `Full check: <command> PASS on <sha>` (or `Full check: none
+  (docs/read-only)`) line in each handoff, gate merge verification on it, and emit a `full-check:` cue in `run-watch`
+  whenever a merged task's handoff lacks a valid line.*
 
 ### The owner's decisions
 
