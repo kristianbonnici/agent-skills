@@ -1,5 +1,12 @@
 # long-horizon-orchestrator changelog
 
+## 5.54.1 (2026-12-17)
+
+- **Remove `Full check:` negation guessing and preserve inline code-span boundaries (`scripts/run-watch`, `references/run-watch.md`, `tests/run-watch-test`, `L-BSJU`):**
+  - Removed `FULL_CHECK_NEGATION_RE` from `scripts/run-watch` instead of guessing English negation words at the end of `<command>`, so valid passing commands ending in words such as `--cache no` or `--color never` (bare or inside code spans) are accepted cleanly; `references/integration.md` continues checking the command against the contract.
+  - Replaced premature code-span flattening in `handoff_full_check_status` with O(n) CommonMark code-span tokenization (`_tokenize_inline_markdown`, `_extract_full_check_value`, and right-to-left positional verdict parsing in `_valid_full_check_value`) that keeps each inline code span opaque after `Full check:`: a command inside a code span (such as `` Full check: `echo PASS on deadbeef` ``) can no longer supply `PASS on <sha>` without a real verdict outside it, while whole-line single code spans (unwrapped once as plain text) and individual spans or emphasis around the label, command, `PASS`, or `<sha>` remain valid, and trailing multi-separator placeholders (such as `TBD : —`) are stripped in O(n) and rejected.
+- Why: 5.54.0's `FULL_CHECK_NEGATION_RE` rejected valid passing commands ending in `no`, `not`, or `never`, and flattening inline code spans before matching `<command> PASS on <sha>` let a single command code span containing `PASS on <hex>` pass with no verdict outside it.
+
 ## 5.54.0 (2026-12-17)
 
 - **Markdown-safe `Full check:` handoff parsing (`scripts/run-watch`, `references/run-watch.md`, `tests/run-watch-test`, `L-W6Y7`):** `handoff_full_check_status` now tracks Markdown's lists, fences and indented code before looking for the `Full check:` line. One loop classifies the block at every container level, including list markers stacked on one line (`- - ` then a fence), so nested items count and fenced or indented code doesn't. A linear-time pass then strips bullets, checked `[x]` boxes, emphasis and code spans, keeping what is literal inside a code span (`test-*.sh`) and inside a word (`run_full_check.sh`). Bold or backticked labels, commands, `PASS` and SHAs are now valid. Placeholders, `did not PASS`, short or non-hex SHAs, unchecked `[ ]` items and bare `none` stay invalid. An exemption is still exactly `none (docs)`, `none (read-only)` or `none (docs/read-only)`, in any of that formatting. Non-UTF-8 bytes and lone surrogates don't crash it.

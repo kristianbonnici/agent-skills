@@ -637,17 +637,14 @@ ATX_HEADING_RE = re.compile(r"#{1,6}(?:[ \t]|$)")
 LIST_MARKER_RE = re.compile(r"(?:[-*+]|[0-9]{1,9}[.)])(?=[ \t]|$)")
 TASK_CHECKED_RE = re.compile(r"^\[[xX]\][ \t]+")
 FULL_CHECK_LINE = re.compile(r"^Full[ \t]+check[ \t]*:[ \t]*(.*)$", re.IGNORECASE)
+FULL_CHECK_LABEL_COLON = re.compile(r"^Full[ \t]+check[ \t]*:[ \t]*$", re.IGNORECASE)
+FULL_CHECK_LABEL_BARE = re.compile(r"^Full[ \t]+check[ \t]*$", re.IGNORECASE)
 FULL_CHECK_NONE = re.compile(
     r"^none[ \t]*\([ \t]*(?:docs/read-only|docs|read-only)[ \t]*\)\.?$",
     re.IGNORECASE,
 )
-FULL_CHECK_PASS = re.compile(
-    r"^(.+?)[ \t]+PASS[ \t]+on[ \t]+([0-9a-fA-F]{7,64})(?:[ \t]+\([^()\r\n]*\))*\.?$"
-)
-FULL_CHECK_NEGATION_RE = re.compile(
-    r"(?:^|[ \t])(?:not|did[ \t]+not|didn['\u2019]?t|no|never|failed[ \t]+to|cannot|can['\u2019]?t)$",
-    re.IGNORECASE,
-)
+FULL_CHECK_SHA = re.compile(r"^[0-9a-fA-F]{7,64}$")
+CODE_SPAN_TOKEN_RE = re.compile(r"\x00CODE(\d+)\x00")
 FULL_CHECK_PLACEHOLDERS = {"none", "n/a", "na", "tbd", "todo", "skipped", "unknown", "command", "cmd"}
 # The rules briefs/common.md must carry word for word have one owner: the block under this heading in the skill's
 # references/task-brief.md, one "- **label:** rule" line each, up to the first blank line.
@@ -2421,13 +2418,15 @@ def _strip_emphasis_linear(s: str) -> str:
     return "".join(ch for ch, rm in zip(s, remove) if not rm)
 
 
-def _strip_inline_markdown(s: str) -> str:
-    """Strip inline Markdown emphasis (* and _ at word boundaries) and unwrap CommonMark inline code
-    spans in strictly O(n) time without corrupting literal code-span contents (e.g. `dead*beef`) or
-    intraword underscores/asterisks (e.g. run_full_check.sh, dead*beef)."""
+def _tokenize_inline_markdown(s: str) -> tuple[str, list[str]]:
+    """Strip inline Markdown emphasis (* and _ at word boundaries) outside CommonMark inline code
+    spans in strictly O(n) time while replacing each code span with an opaque ``\\x00CODE<id>\\x00``
+    sentinel and returning ``(masked, code_spans)``. Literal ``\\x00`` outside code spans is replaced
+    with a space so input text cannot forge sentinel tokens, and literal code-span contents (e.g.
+    ``dead*beef`` or ``test-*.sh``) and intraword underscores/asterisks are preserved intact."""
     n = len(s)
     if "`" not in s and "*" not in s and "_" not in s:
-        return s
+        return (s.replace("\x00", " ") if "\x00" in s else s), []
     # Pre-index backtick runs by exact length for O(n) matching.
     runs_by_len: dict[int, list[int]] = {}
     i = 0
@@ -2442,7 +2441,7 @@ def _strip_inline_markdown(s: str) -> str:
             i += 1
     run_cursors = {k: 0 for k in runs_by_len}
     parts = []
-    code_spans = []
+    code_spans: list[str] = []
     i = 0
     while i < n:
         if s[i] == "`":
@@ -2472,10 +2471,81 @@ def _strip_inline_markdown(s: str) -> str:
             ch = s[i]
             parts.append(" " if ch == "\x00" else ch)
             i += 1
-    out = _strip_emphasis_linear("".join(parts))
-    if code_spans:
-        out = re.sub(r"\x00CODE(\d+)\x00", lambda m: code_spans[int(m.group(1))], out)
-    return out
+    return _strip_emphasis_linear("".join(parts)), code_spans
+
+
+def _expand_code_spans(s: str, code_spans: list[str]) -> str:
+    if not code_spans or "\x00" not in s:
+        return s
+    return CODE_SPAN_TOKEN_RE.sub(lambda m: code_spans[int(m.group(1))], s)
+
+
+def _unwrap_single_code_span(tok: str, code_spans: list[str]) -> str:
+    m = CODE_SPAN_TOKEN_RE.fullmatch(tok)
+    if m:
+        return code_spans[int(m.group(1))]
+    return tok
+
+
+def _rsplit_ws_token(s: str) -> tuple[str, str] | None:
+    i = max(s.rfind(" "), s.rfind("\t"))
+    if i < 0:
+        return None
+    tok = s[i + 1 :]
+    rest = s[:i].rstrip(" \t")
+    if not tok or not rest:
+        return None
+    return rest, tok
+
+
+def _strip_trailing_separators(cmd: str) -> str:
+    """Strip trailing separator punctuation (:, |, em/en dashes, or whitespace-preceded hyphens)
+    from `cmd` in O(n) time."""
+    end = len(cmd)
+    while end > 0:
+        while end > 0 and cmd[end - 1] in " \t":
+            end -= 1
+        if end > 0 and cmd[end - 1] in ":|\u2014\u2013":
+            end -= 1
+        elif end > 0 and cmd[end - 1] == "-":
+            j = end
+            while j > 0 and cmd[j - 1] == "-":
+                j -= 1
+            if j == 0 or cmd[j - 1] in " \t":
+                end = j
+            else:
+                break
+        else:
+            break
+    return cmd[:end].strip()
+
+
+def _extract_full_check_value(masked: str, code_spans: list[str]) -> tuple[str, list[str]] | None:
+    """Return ``(val_masked, code_spans)`` when `masked` starts with the ``Full check:`` label,
+    else None. A whole-line single code span (e.g. `` `Full check: ./t PASS on abc1234` ``) is
+    unwrapped once as plain text; a code span appearing after ``Full check:`` keeps its opaque
+    boundaries."""
+    s = masked.strip()
+    if not s:
+        return None
+    if len(code_spans) == 1 and s in ("\x00CODE0\x00", "\x00CODE0\x00."):
+        suffix = "." if s.endswith(".") else ""
+        plain = code_spans[0].strip().replace("\x00", " ") + suffix
+        lm = FULL_CHECK_LINE.match(plain)
+        return (lm.group(1).strip(), []) if lm else None
+    lm = FULL_CHECK_LINE.match(s)
+    if lm:
+        return lm.group(1).strip(), code_spans
+    if s.startswith("\x00CODE0\x00"):
+        label = code_spans[0].strip(" \t")
+        rest = s[len("\x00CODE0\x00") :]
+        if FULL_CHECK_LABEL_COLON.fullmatch(label):
+            return rest.strip(), code_spans
+        if FULL_CHECK_LABEL_BARE.fullmatch(label):
+            cm = re.match(r"^[ \t]*:[ \t]*(.*)$", rest)
+            if cm:
+                return cm.group(1).strip(), code_spans
+    return None
 
 
 def _leading_indent(line: str, idx: int = 0, col: int = 0) -> tuple[int, int]:
@@ -2505,24 +2575,53 @@ def _thematic_break_start(line: str) -> int:
     return start if end.count(end[-1], start) >= 3 else len(line)
 
 
-def _valid_full_check_value(val: str) -> bool:
-    v = val.strip()
-    if not v or len(v) > 4096:
+def _valid_full_check_value(val_masked: str, code_spans: list[str]) -> bool:
+    v_masked = val_masked.strip()
+    if not v_masked or len(v_masked) > 32768:
         return False
-    if FULL_CHECK_NONE.fullmatch(v):
+    v_expanded = _expand_code_spans(v_masked, code_spans).strip()
+    if not v_expanded or len(v_expanded) > 4096:
+        return False
+    if FULL_CHECK_NONE.fullmatch(v_expanded):
         return True
-    if "PASS" not in v:
+    s = v_masked
+    if s.endswith("."):
+        s = s[:-1]
+    while s.endswith(")"):
+        open_idx = s.rfind("(")
+        if open_idx <= 0:
+            return False
+        inner = s[open_idx + 1 : -1]
+        if ")" in inner or "\r" in inner or "\n" in inner:
+            return False
+        prefix = s[:open_idx]
+        stripped_prefix = prefix.rstrip(" \t")
+        if len(stripped_prefix) == len(prefix):
+            return False
+        s = stripped_prefix
+    r1 = _rsplit_ws_token(s)
+    if r1 is None:
         return False
-    m = FULL_CHECK_PASS.fullmatch(v)
-    if not m:
+    rest1, sha_tok = r1
+    if not FULL_CHECK_SHA.fullmatch(_unwrap_single_code_span(sha_tok, code_spans)):
         return False
-    cmd = m.group(1).strip()
-    cmd_clean = re.sub(r"(?:[ \t]*[:|\u2014\u2013]+|[ \t]+[-\u2014\u2013]+)[ \t]*$", "", cmd).strip()
+    r2 = _rsplit_ws_token(rest1)
+    if r2 is None:
+        return False
+    rest2, on_tok = r2
+    if on_tok != "on":
+        return False
+    r3 = _rsplit_ws_token(rest2)
+    if r3 is None:
+        return False
+    cmd_masked, pass_tok = r3
+    if _unwrap_single_code_span(pass_tok, code_spans) != "PASS":
+        return False
+    cmd = _expand_code_spans(cmd_masked, code_spans).strip()
+    cmd_clean = _strip_trailing_separators(cmd)
     if not cmd_clean or not any(ch.isalnum() for ch in cmd_clean):
         return False
     if re.fullmatch(r"<[^>]+>", cmd_clean) or cmd_clean.casefold() in FULL_CHECK_PLACEHOLDERS:
-        return False
-    if FULL_CHECK_NEGATION_RE.search(cmd_clean):
         return False
     return True
 
@@ -2531,7 +2630,8 @@ def handoff_full_check_status(text: str) -> str:
     """Inspect handoff.md text (outside CommonMark fenced and container-relative indented code blocks)
     for a machine-checkable 'Full check: <command> PASS on <sha>' (or 'Full check: none (docs/read-only)')
     line, handling nested and same-line stacked lists, list-opened fences, container exits, thematic-break
-    precedence, checked task boxes, and inline Markdown safely. Returns 'valid', 'missing', or 'invalid'."""
+    precedence, checked task boxes, and inline Markdown safely while preserving inline code-span
+    boundaries. Returns 'valid', 'missing', or 'invalid'."""
     if not isinstance(text, str):
         return "missing"
     fence_char = None
@@ -2539,7 +2639,7 @@ def handoff_full_check_status(text: str) -> str:
     fence_container_col = 0
     list_stack: list[int] = []
     in_paragraph = False
-    matched_values = []
+    last_match: tuple[str, list[str]] | None = None
     for line in text.splitlines():
         col, idx = _leading_indent(line)
         blank = not line[idx:].strip()
@@ -2598,13 +2698,13 @@ def handoff_full_check_status(text: str) -> str:
             continue
         if in_item:
             cand = TASK_CHECKED_RE.sub("", cand, count=1)
-        norm = _strip_inline_markdown(cand.strip()).strip()
-        lm = FULL_CHECK_LINE.match(norm)
-        if lm:
-            matched_values.append(lm.group(1).strip())
-    if not matched_values:
+        masked, code_spans = _tokenize_inline_markdown(cand.strip())
+        extracted = _extract_full_check_value(masked, code_spans)
+        if extracted is not None:
+            last_match = extracted
+    if last_match is None:
         return "missing"
-    return "valid" if _valid_full_check_value(matched_values[-1]) else "invalid"
+    return "valid" if _valid_full_check_value(last_match[0], last_match[1]) else "invalid"
 
 
 def _common_rules(text: str) -> list[tuple[str, str] | None]:
