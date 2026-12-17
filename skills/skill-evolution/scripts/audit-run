@@ -21,13 +21,15 @@ Inputs inspected (missing optional files are recorded as coverage gaps, never fa
 
 Anomaly categories:
   - reviewer-tail       round wall-clock exceeds slowest paid reviewer by > 2.0m (allowing up to
-                        3.5m in round 1 when an optional free reviewer was intentionally stopped
-                        under the 3m post-paid cap), or one paid reviewer took >= 3x and > 5.0m
-                        longer than the round's 2nd-slowest paid one
+                        3.5m in round 1 of Standard/Deep gates when an optional free-timed
+                        reviewer kept or stopped under the 3m post-paid cap explains the stretch),
+                        or one paid reviewer took >= 3x and > 5.0m longer than the round's
+                        2nd-slowest paid one
   - zero-yield-slot     optional/free reviewer in a >=3-paid Deep round added > 2.0m tail
-                        latency or spent >= 2.0m in a launched skipped attempt for 0 unique
-                        blockers (intentional 3m post-paid-cap skips cut off at <= 3.5m past
-                        slowest paid are exempt; > 3.5m still flags)
+                        latency (or > 3.5m in round 1 for an optional free-timed reviewer governed
+                        by the 3m post-paid cap) or spent >= 2.0m in a launched skipped attempt
+                        for 0 unique blockers (intentional 3m post-paid-cap skips cut off at
+                        <= 3.5m past slowest paid are exempt; > 3.5m still flags)
   - gate-churn          stopped or >=3-round gate (with round-by-round blocker titles inline,
                         >=3-round same-finding blocker recurrence highlights and the round-1
                         follow-ups fixed mid-gate), non-blocker cap breach (reusing sibling
@@ -103,6 +105,7 @@ EFFORT_RE = re.compile(r",\s*(low|medium|high|extra[- ]high|xhigh|max)\b", re.I)
 HOST_RE = re.compile(r"^(Codex|OpenCode|Antigravity)\s+", re.I)
 NAMED_RE = re.compile(r"\b(Orchestrator)\s*\(([^)]*)\)")
 FREE_MODEL_RE = re.compile(r"\b(deepseek|glm|kimi|haiku)\b", re.I)
+KIMI_RE = re.compile(r"\bkimi\b", re.I)
 PAID_MODEL_RE = re.compile(r"\b(opus|sonnet|sol|terra|neon|gpt-\d)\b", re.I)
 HYDROGEN_RE = re.compile(r"\bhydrogen\b", re.I)
 SLEPT_LINE = re.compile(
@@ -285,15 +288,106 @@ def classify_reviewer(name: str, provider_instance=None,
     return "other"
 
 
+def is_free_timed_reviewer(entry: dict, tier_fn) -> bool:
+    """Whether a reviewer or skipped entry is an optional free-timed model governed by
+    review-gate's 3-minute post-paid-finish cap (OpenCode flash free/Go, Haiku, etc.;
+    never paid reviewers, Hydrogen, or paid-timed Kimi K3.1 Pro (Go))."""
+    if tier_fn(entry) != "free":
+        return False
+    return not bool(KIMI_RE.search(reviewer_key(entry["name"])))
+
+
 def is_post_paid_cap_skip(entry: dict, tier_fn) -> bool:
-    """Whether a skipped entry represents an optional free-slot reviewer intentionally stopped
+    """Whether a skipped entry represents an optional free-timed reviewer intentionally stopped
     under the 3-minute post-paid-finish cap (e.g. 'dropped 3m after paid reviewers finished')."""
     if entry.get("launched") is False:
         return False
-    if tier_fn(entry) != "free":
+    if not is_free_timed_reviewer(entry, tier_fn):
         return False
     why = one_line(entry.get("why") or "")
     return bool(why and POST_PAID_CAP_RE.search(why))
+
+
+def free_reviewer_tail_allowance(
+    level: str,
+    r_match,
+    tier_fn,
+    *,
+    entry: dict | None = None,
+    r_mins: float | None = None,
+    paid_ref: float | None = None,
+    max_paid_bound: float | None = None,
+    non_paid_records: list[tuple[dict, float | None, bool]] | None = None,
+    skipped: list[dict] | None = None,
+) -> float:
+    """Return the post-paid tail allowance (minutes past slowest paid) for a single reviewer or
+    skipped entry (`entry` given, used by zero-yield-slot) or for a round (`entry` omitted, used
+    by reviewer-tail).
+
+    Single source of truth aligned with review-gate's 3-minute post-paid-finish cap:
+    - Applies only to round 1 of Standard/Deep gates (never Light, never round 2+ or named looks).
+    - Applies only to optional free-timed models (OpenCode flash free/Go, Haiku, etc.; never paid
+      reviewers, Hydrogen, or paid-timed Kimi K3.1 Pro (Go)).
+    - Grants POST_PAID_CAP_ALLOWANCE_MIN (3.5m) whether the free-timed reviewer was kept in
+      `reviewers` or cancelled under the cap in `skipped`, and TAIL_THRESHOLD_MIN (2.0m) otherwise.
+    """
+    if level == "light" or r_match != 1:
+        return TAIL_THRESHOLD_MIN
+
+    if entry is not None:
+        return POST_PAID_CAP_ALLOWANCE_MIN if is_free_timed_reviewer(entry, tier_fn) else TAIL_THRESHOLD_MIN
+
+    np_records = non_paid_records or []
+    skip_list = skipped or []
+    disqualify_ref = paid_ref if paid_ref is not None else max_paid_bound
+
+    # Any non-free-timed non-paid reviewer (e.g. Kimi or Hydrogen) is not governed by the 3m cap:
+    # if its minutes are unrecorded or exceed TAIL_THRESHOLD_MIN past slowest paid, keep 2.0m.
+    for rev, np_mins, np_exact in np_records:
+        if is_free_timed_reviewer(rev, tier_fn):
+            continue
+        if np_mins is None or (
+            np_exact
+            and disqualify_ref is not None
+            and np_mins > disqualify_ref + TAIL_THRESHOLD_MIN + MINUTES_EPS
+        ):
+            return TAIL_THRESHOLD_MIN
+
+    # Sum recorded elapsed minutes of launched free-tier skipped attempts so a fallback free-timed
+    # reviewer launched after an earlier free failure/stall can still account for round wall-clock.
+    total_launched_free_skip_mins = sum(
+        float(s["minutes"])
+        for s in skip_list
+        if s.get("launched") is not False and tier_fn(s) == "free" and is_minutes(s.get("minutes"))
+    )
+
+    def candidate_explains_round(mins: float | None, exact: bool, prior_skip_mins: float) -> bool:
+        if mins is None:
+            return True
+        if not exact:
+            return False
+        possible_end = mins + prior_skip_mins
+        if paid_ref is not None and possible_end < paid_ref - MINUTES_EPS:
+            return False
+        if r_mins is not None and r_mins - possible_end > TAIL_THRESHOLD_MIN + MINUTES_EPS:
+            return False
+        return True
+
+    for rev, np_mins, np_exact in np_records:
+        if not is_free_timed_reviewer(rev, tier_fn):
+            continue
+        if candidate_explains_round(np_mins, np_exact, total_launched_free_skip_mins):
+            return POST_PAID_CAP_ALLOWANCE_MIN
+
+    for s in skip_list:
+        if not is_post_paid_cap_skip(s, tier_fn):
+            continue
+        s_mins = float(s["minutes"]) if is_minutes(s.get("minutes")) else None
+        other_skip_mins = total_launched_free_skip_mins - (s_mins if s_mins is not None else 0.0)
+        if candidate_explains_round(s_mins, True, other_skip_mins):
+            return POST_PAID_CAP_ALLOWANCE_MIN
+
+    return TAIL_THRESHOLD_MIN
 
 
 # --- fd-anchored read-only file access & traversal -----------------------------------------------
@@ -810,6 +904,7 @@ def analyze_gate(
         stretch = r_mins - max_paid_bound
 
         non_paid_in_round = []
+        non_paid_records: list[tuple[dict, float | None, bool]] = []
         for rev in reviewers:
             if r_match not in rev["rounds"]:
                 continue
@@ -817,6 +912,7 @@ def analyze_gate(
             if r_class == "paid":
                 continue
             np_mins, np_exact = reviewer_round_minutes(rev, r_match)
+            non_paid_records.append((rev, np_mins, np_exact))
             non_paid_in_round.append({
                 "name": rev["name"],
                 "class": r_class,
@@ -835,28 +931,16 @@ def analyze_gate(
         ]
         r_label = f"round {rkey}" if POS_INT_KEY.match(rkey) else rkey
         paid_ref = single_round_paid_max if multi_round_paid else max_paid_bound
-        cap_skip_explains_round = (
-            r_match == 1
-            and any(
-                is_post_paid_cap_skip(s, tier)
-                and (
-                    not is_minutes(s.get("minutes"))
-                    or paid_ref is None
-                    or float(s["minutes"]) >= paid_ref - MINUTES_EPS
-                )
-                for s in skipped
-            )
-            and not any(
-                np["minutes"] is None
-                or (
-                    np["exact_minutes"]
-                    and paid_ref is not None
-                    and np["minutes"] > paid_ref + TAIL_THRESHOLD_MIN + MINUTES_EPS
-                )
-                for np in non_paid_in_round
-            )
+        tail_threshold = free_reviewer_tail_allowance(
+            level,
+            r_match,
+            tier,
+            r_mins=r_mins,
+            paid_ref=paid_ref,
+            max_paid_bound=max_paid_bound,
+            non_paid_records=non_paid_records,
+            skipped=skipped,
         )
-        tail_threshold = POST_PAID_CAP_ALLOWANCE_MIN if cap_skip_explains_round else TAIL_THRESHOLD_MIN
 
         if stretch > tail_threshold + MINUTES_EPS:
             extras = []
@@ -1004,14 +1088,18 @@ def analyze_gate(
                 canon = reviewer_key(rev["name"])
                 if unique_blockers_by_canon.get(canon, 0) > 0:
                     continue
+                rev_allowance = free_reviewer_tail_allowance(level, r, tier, entry=rev)
                 rev_mins, rev_is_exact = reviewer_round_minutes(rev, r)
                 if rev_mins is None or not rev_is_exact:
                     bound_val = rev_mins if rev_mins is not None else r_mins
                     if bound_val is not None and (
-                        (max_paid_bound is not None and bound_val > max_paid_bound + TAIL_THRESHOLD_MIN)
+                        (max_paid_bound is not None and bound_val > max_paid_bound + rev_allowance + MINUTES_EPS)
                         or (
                             multi_round_paid
-                            and (single_round_paid_max is None or bound_val > single_round_paid_max + TAIL_THRESHOLD_MIN)
+                            and (
+                                single_round_paid_max is None
+                                or bound_val > single_round_paid_max + rev_allowance + MINUTES_EPS
+                            )
                         )
                     ):
                         gap_key = ("zero-yield-free-unbounded", r, rev["name"])
@@ -1032,7 +1120,7 @@ def analyze_gate(
                     continue
 
                 added_tail = None
-                if max_paid_bound is not None and rev_mins > max_paid_bound + TAIL_THRESHOLD_MIN:
+                if max_paid_bound is not None and rev_mins > max_paid_bound + rev_allowance + MINUTES_EPS:
                     added_tail = rev_mins - max_paid_bound
                 if added_tail is not None:
                     anomalies.append({
@@ -1061,7 +1149,7 @@ def analyze_gate(
                         },
                     })
                 elif multi_round_paid and rev_mins is not None and (
-                    single_round_paid_max is None or rev_mins > single_round_paid_max + TAIL_THRESHOLD_MIN
+                    single_round_paid_max is None or rev_mins > single_round_paid_max + rev_allowance + MINUTES_EPS
                 ):
                     gap_key = ("zero-yield", r, rev["name"])
                     if gap_key not in attribution_gaps_seen and ("tail", r) not in attribution_gaps_seen:
@@ -1100,8 +1188,9 @@ def analyze_gate(
                 why = one_line(s.get("why") or "failed")
                 cap_overrun_excess: float | None = None
                 if is_post_paid_cap_skip(s, tier):
+                    cap_allowance = free_reviewer_tail_allowance(level, 1, tier, entry=s)
                     if r1_max_paid_bound is None:
-                        if s_mins > POST_PAID_CAP_ALLOWANCE_MIN + MINUTES_EPS:
+                        if s_mins > cap_allowance + MINUTES_EPS:
                             gap_key = ("zero-yield-cap-skip-unbounded", s["name"])
                             if gap_key not in attribution_gaps_seen:
                                 attribution_gaps_seen.add(gap_key)
@@ -1113,10 +1202,10 @@ def analyze_gate(
                                 ))
                         continue
                     excess = s_mins - r1_max_paid_bound
-                    if excess <= POST_PAID_CAP_ALLOWANCE_MIN + MINUTES_EPS:
+                    if excess <= cap_allowance + MINUTES_EPS:
                         if r1_multi_round_paid and (
                             r1_single_round_paid_max is None
-                            or s_mins > r1_single_round_paid_max + POST_PAID_CAP_ALLOWANCE_MIN + MINUTES_EPS
+                            or s_mins > r1_single_round_paid_max + cap_allowance + MINUTES_EPS
                         ):
                             gap_key = ("zero-yield-cap-skip", s["name"])
                             if gap_key not in attribution_gaps_seen and ("tail", 1) not in attribution_gaps_seen:
