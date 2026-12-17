@@ -632,16 +632,14 @@ REVIEW_DIR = re.compile(r"^review(?:-[1-9]\d*|-(?:fix(?:up)?|split)(?:-?[1-9]\d*
 REVIEW_LEVELS = ("light", "standard", "deep")
 REVIEW_JSON_MAX_BYTES = 10 * 1024 * 1024
 FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
-FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
-THEMATIC_BREAK_RE = re.compile(r"^([-*_])(?:[ \t]*\1){2,}[ \t]*$")
-ATX_HEADING_RE = re.compile(r"^#{1,6}(?:[ \t]|$)")
-LIST_MARKER_RE = re.compile(r"^(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)")
+# matched at a block's own start, with pattern.match(line, index)
+FENCE_OPEN_RE = re.compile(r"(`{3,}|~{3,})(.*)$")
+ATX_HEADING_RE = re.compile(r"#{1,6}(?:[ \t]|$)")
+LIST_MARKER_RE = re.compile(r"(?:[-*+]|[0-9]{1,9}[.)])(?=[ \t]|$)")
 TASK_CHECKED_RE = re.compile(r"^\[[xX]\][ \t]+")
 FULL_CHECK_LINE = re.compile(r"^Full[ \t]+check[ \t]*:[ \t]*(.*)$", re.IGNORECASE)
 FULL_CHECK_NONE = re.compile(
-    r"^none[ \t]*\([ \t]*(?:docs(?:/read-only)?|read-only(?:/docs)?)"
-    r"(?:(?:[ \t]+|-)(?:only|study|audit|research|analysis|evaluation|update|changes?|edits?|task|review|report))?"
-    r"[ \t]*\)\.?$",
+    r"^none[ \t]*\([ \t]*(?:docs/read-only|docs|read-only)[ \t]*\)\.?$",
     re.IGNORECASE,
 )
 FULL_CHECK_PASS = re.compile(
@@ -2537,10 +2535,9 @@ def _strip_inline_markdown(s: str) -> str:
     return out
 
 
-def _leading_indent(line: str) -> tuple[int, int]:
-    """Return (column_width, char_index) of leading spaces/tabs using CommonMark 4-column tab stops."""
-    col = 0
-    idx = 0
+def _leading_indent(line: str, idx: int = 0, col: int = 0) -> tuple[int, int]:
+    """Return (column, char_index) after the spaces/tabs at `idx` (which stands at column `col`), using
+    CommonMark 4-column tab stops."""
     n = len(line)
     while idx < n:
         ch = line[idx]
@@ -2554,22 +2551,15 @@ def _leading_indent(line: str) -> tuple[int, int]:
     return col, idx
 
 
-def _list_marker_layout(col: int, rest: str, match_end: int) -> tuple[int, bool]:
-    """Return (content_column, starts_indented_code) for a CommonMark list item marker."""
-    sym_end = 0
-    while sym_end < match_end and rest[sym_end] not in (" ", "\t"):
-        sym_end += 1
-    after_sym_col = col + sym_end
-    ws_col = after_sym_col
-    for ch in rest[sym_end:match_end]:
-        ws_col += (4 - (ws_col % 4)) if ch == "\t" else 1
-    after = rest[match_end:]
-    if not after.strip():
-        return after_sym_col + 1, False
-    gap = ws_col - after_sym_col
-    if gap >= 5:
-        return after_sym_col + 1, True
-    return ws_col, False
+def _thematic_break_start(line: str) -> int:
+    """Return the first index from which the rest of `line` is a CommonMark thematic break (three or more of one
+    of - * _, with only spaces and tabs between), or len(line) when it ends in none. One O(n) scan per line, so a
+    line of many stacked list markers isn't rescanned at each of them."""
+    end = line.rstrip(" \t")
+    if not end or end[-1] not in "-*_":
+        return len(line)
+    start = len(end.rstrip(end[-1] + " \t"))
+    return start if end.count(end[-1], start) >= 3 else len(line)
 
 
 def _valid_full_check_value(val: str) -> bool:
@@ -2597,8 +2587,8 @@ def _valid_full_check_value(val: str) -> bool:
 def handoff_full_check_status(text: str) -> str:
     """Inspect handoff.md text (outside CommonMark fenced and container-relative indented code blocks)
     for a machine-checkable 'Full check: <command> PASS on <sha>' (or 'Full check: none (docs/read-only)')
-    line, handling nested lists, list-opened fences, container exits, thematic-break precedence, checked
-    task boxes, and inline Markdown safely. Returns 'valid', 'missing', or 'invalid'."""
+    line, handling nested and same-line stacked lists, list-opened fences, container exits, thematic-break
+    precedence, checked task boxes, and inline Markdown safely. Returns 'valid', 'missing', or 'invalid'."""
     if not isinstance(text, str):
         return "missing"
     fence_char = None
@@ -2607,11 +2597,11 @@ def handoff_full_check_status(text: str) -> str:
     list_stack: list[int] = []
     in_paragraph = False
     matched_values = []
-    for raw_line in text.splitlines():
-        col, idx = _leading_indent(raw_line)
-        rest = raw_line[idx:]
+    for line in text.splitlines():
+        col, idx = _leading_indent(line)
+        blank = not line[idx:].strip()
         if fence_char is not None:
-            if not rest.strip():
+            if blank:
                 continue
             if fence_container_col > 0 and col < fence_container_col:
                 # CommonMark container exit closes any fenced code block opened inside the list item.
@@ -2619,55 +2609,53 @@ def handoff_full_check_status(text: str) -> str:
                 in_paragraph = False
             else:
                 if col - fence_container_col <= 3:
-                    fm = FENCE_OPEN_RE.match(rest)
+                    fm = FENCE_OPEN_RE.match(line, idx)
                     if fm and fm.group(1)[0] == fence_char and len(fm.group(1)) >= fence_len and not fm.group(2).strip():
                         fence_char, fence_len, fence_container_col = None, 0, 0
                 continue
-        if not rest.strip():
+        if blank:
             in_paragraph = False
             continue
         while list_stack and col < list_stack[-1]:
             list_stack.pop()
         base_col = list_stack[-1] if list_stack else 0
-        rel_col = col - base_col
-        if rel_col >= 4 and not in_paragraph:
-            continue
-        if rel_col <= 3:
-            # CommonMark §4.1 / §4.5 / §4.2: thematic breaks, fences, headings, and blockquotes
-            # take precedence over list-item markers (e.g. '- - -' is a break, never a list item).
-            if THEMATIC_BREAK_RE.match(rest) or ATX_HEADING_RE.match(rest) or rest.startswith(">"):
+        break_from = _thematic_break_start(line)
+        in_item = False
+        cand = None
+        # One turn per container the line opens ('- - ```' opens two items, then a fence): every level classifies
+        # its block by the same rules, in CommonMark's order of precedence, until a leaf block ends the line.
+        while True:
+            if col - base_col >= 4:
+                if in_paragraph:   # an indented line can't interrupt a paragraph: it continues it
+                    cand = line[idx:]
+                break   # otherwise indented code
+            if idx >= break_from or line[idx] == ">" or ATX_HEADING_RE.match(line, idx):
                 in_paragraph = False
-                continue
-            fm = FENCE_OPEN_RE.match(rest)
+                break
+            fm = FENCE_OPEN_RE.match(line, idx)
             if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
                 fence_char, fence_len, fence_container_col = fm.group(1)[0], len(fm.group(1)), base_col
                 in_paragraph = False
-                continue
-        mm = LIST_MARKER_RE.match(rest) if rel_col <= 3 else None
-        if mm:
-            item_col, starts_code = _list_marker_layout(col, rest, mm.end())
-            list_stack.append(item_col)
-            if starts_code:
-                in_paragraph = False
-                continue
-            after = rest[mm.end():]
-            fm2 = FENCE_OPEN_RE.match(after)
-            if fm2 and not (fm2.group(1)[0] == "`" and "`" in fm2.group(2)):
-                fence_char, fence_len, fence_container_col = fm2.group(1)[0], len(fm2.group(1)), item_col
-                in_paragraph = False
-                continue
-            after = TASK_CHECKED_RE.sub("", after, count=1)
-            cand = after.strip()
-            if not cand or cand.startswith(">") or ATX_HEADING_RE.match(cand) or THEMATIC_BREAK_RE.match(cand):
-                in_paragraph = False
-                continue
-            in_paragraph = True
-        else:
-            cand = rest.strip()
-            in_paragraph = True
-        if not cand:
+                break
+            mm = LIST_MARKER_RE.match(line, idx)
+            if not mm:
+                cand = line[idx:]
+                in_paragraph = True
+                break
+            in_item = True
+            in_paragraph = False
+            marker_col = col + mm.end() - idx
+            col, idx = _leading_indent(line, mm.end(), marker_col)
+            if idx == len(line) or col - marker_col >= 5:   # an empty item, or one that starts with indented code
+                list_stack.append(marker_col + 1)
+                break
+            base_col = col
+            list_stack.append(col)
+        if cand is None:
             continue
-        norm = _strip_inline_markdown(cand).strip()
+        if in_item:
+            cand = TASK_CHECKED_RE.sub("", cand, count=1)
+        norm = _strip_inline_markdown(cand.strip()).strip()
         lm = FULL_CHECK_LINE.match(norm)
         if lm:
             matched_values.append(lm.group(1).strip())
