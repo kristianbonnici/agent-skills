@@ -247,11 +247,12 @@ private records.
   common file turned the clean-rebase re-check exception into the default and 17 of 19 code-task briefs omitted the
   full-check command; a deterministic lint failure landed on the integration branch, three subsequent merges stacked
   on a red branch for nearly three hours, and fixing it consumed a standing-VM slot plus a 33-minute follow-up task.
-  → *name the contract's full-check command unconditionally in `briefs/common.md` and require every code task to pass
-  it once on a head of its own commits before its first merge attempt (reserving quick/targeted checks strictly for a
-  later clean rebase), require a machine-checkable `Full check: <command> PASS on <sha>` (or `Full check: none
-  (docs/read-only)`) line in each handoff, gate merge verification on it, and emit a `full-check:` cue in `run-watch`
-  whenever a merged task's handoff lacks a valid line.*
+  → *declare the contract's full-check command in `contract.md` and unconditionally in `briefs/common.md`, require
+  every code task to pass it on the final head of its own commits for each merge or milestone (invalidating an earlier
+  pass on any later own commit and reserving quick/targeted checks strictly for a later clean rebase), require a
+  machine-checkable `Full check: <command> PASS on <sha>` (or `Full check: none (docs/read-only)`) line in each
+  handoff, gate merge verification on it, and emit a `full-check:` cue in `run-watch` whenever a merged task's handoff
+  lacks a valid line.*
 
 ### The owner's decisions
 
