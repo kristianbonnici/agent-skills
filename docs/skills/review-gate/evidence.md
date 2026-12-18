@@ -2,7 +2,7 @@
 
 The skill states its rules without their reasons, to keep the model's context for the work. The reasons are here.
 
-Last checked: new work 2026-12-18; sources 2026-10-30.
+Last checked: new work 2026-11-29; sources 2026-10-30.
 
 ## Our own runs (study of 2026-10-30)
 
