@@ -1868,36 +1868,78 @@ def load_costs_for_efficiency(facts: dict, costs: dict | None, out_dir: Path | N
     return data if isinstance(data, dict) and isinstance(data.get("totals"), dict) else None
 
 
-def review_share_from_costs(costs: dict | None) -> tuple[int | None, str, float | None, float | None, int]:
-    """Return (share_pct, status, review_usd, total_usd, skipped_records) from costs.json:
-    requires every priced thread to be counted (totals.incomplete, totals.computers_missing, and
-    totals.threads_not_counted empty; totals.orchestrator_counted True; totals.total > 0).
-    Minor skipped malformed log records (totals.malformed > 0) keep the computed review share with
-    skipped_records > 0 rather than collapsing it to n/a (incomplete costs)."""
-    if not isinstance(costs, dict) or not isinstance(costs.get("totals"), dict):
-        return None, "missing", None, None, 0
+def _count_map(value) -> dict | None:
+    """A {name: count} mapping of non-empty names to non-negative integers, else None."""
+    if not isinstance(value, dict):
+        return None
+    out = {}
+    for k, v in value.items():
+        if not isinstance(k, str) or not k or not isinstance(v, int) or isinstance(v, bool) or v < 0:
+            return None
+        if v:
+            out[k] = v
+    return out
+
+
+def uncounted_threads(costs: dict) -> tuple[int, dict]:
+    """L-KP46: (how many threads weren't counted, {role: count} or {} when roles are unknown) from costs.json, read
+    the newest way it carries them: totals.uncounted_by_role (run-costs 5.55.0+), else its lines (an uncounted line
+    is one with no dollars that wasn't folded into its parent), else totals.threads_not_counted's sum (then
+    totals.incomplete's) with no roles."""
     t = costs["totals"]
-    inc = t.get("incomplete")
+    by_role = _count_map(t.get("uncounted_by_role"))
+    if by_role is not None:
+        return sum(by_role.values()), by_role
+    lines = costs.get("lines")
+    if isinstance(lines, list) and lines and all(isinstance(l, dict) for l in lines):
+        roles: dict = {}
+        unknown = 0
+        for l in lines:
+            if l.get("usd") is not None or l.get("included"):
+                continue
+            role = l.get("role")
+            if isinstance(role, str) and role.strip():
+                roles[role.strip()] = roles.get(role.strip(), 0) + 1
+            else:
+                unknown += 1
+        if unknown:
+            roles["uncounted"] = roles.get("uncounted", 0) + unknown
+        return sum(roles.values()), roles
+    for key in ("threads_not_counted", "incomplete"):
+        counts = _count_map(t.get(key))
+        if counts:
+            return sum(counts.values()), {}
+    return 0, {}
+
+
+def review_share_from_costs(costs: dict | None) -> tuple[int | None, str, float | None, float | None, int, int, dict]:
+    """Return (share_pct, status, review_usd, total_usd, skipped_records, uncounted, uncounted_by_role) from
+    costs.json. L-KP46: the share is of the counted spend, so uncounted threads (named by role, see
+    uncounted_threads) and skipped malformed records qualify it rather than hide it. It is "incomplete" (None) only
+    when the counted spend itself can't be trusted: no positive total, no by_role, the orchestrator's own tokens
+    not counted, a computer's costs that didn't arrive, or an invalid malformed count."""
+    if not isinstance(costs, dict) or not isinstance(costs.get("totals"), dict):
+        return None, "missing", None, None, 0, 0, {}
+    t = costs["totals"]
     cm = t.get("computers_missing")
     mal = t.get("malformed", 0)
-    tnc = t.get("threads_not_counted")
     total = t.get("total")
     by_role = t.get("by_role")
-    inc_empty = inc is None or (isinstance(inc, (dict, list)) and len(inc) == 0)
     cm_empty = cm is None or (isinstance(cm, (dict, list)) and len(cm) == 0)
     mal_ok = isinstance(mal, int) and not isinstance(mal, bool) and mal >= 0
     orch_ok = t.get("orchestrator_counted") is True
-    tnc_empty = tnc is None or (isinstance(tnc, dict) and all(is_number(v) and v == 0 for v in tnc.values()))
     total_ok = is_number(total) and total > 0
     role_ok = isinstance(by_role, dict)
     rev_raw = by_role.get("reviewer", 0.0) if role_ok else None
     rev_ok = is_number(rev_raw) and rev_raw >= 0
-    if not (inc_empty and cm_empty and mal_ok and orch_ok and tnc_empty and total_ok and role_ok and rev_ok):
-        return None, "incomplete", None, None, 0
+    if not (cm_empty and mal_ok and orch_ok and total_ok and role_ok and rev_ok):
+        return None, "incomplete", None, None, 0, 0, {}
     rev_usd = float(rev_raw)
     tot_usd = float(total)
     pct_val = min(100.0, max(0.0, 100.0 * rev_usd / tot_usd))
-    return int(math.floor(pct_val + 0.5)), "ok", round(rev_usd, 2), round(tot_usd, 2), mal
+    n_unc, unc_roles = uncounted_threads(costs)
+    return (int(math.floor(pct_val + 0.5)), "partial" if n_unc else "ok", round(rev_usd, 2), round(tot_usd, 2), mal,
+            n_unc, unc_roles)
 
 
 def is_review_gate_dir(folder: Path) -> tuple[bool, bool]:
@@ -2981,7 +3023,7 @@ def efficiency_data(facts: dict, run_dir: Path, out_dir: Path | None, costs: dic
     Returns None when none of costs.json, finished review*/review.json, or times.log is present.
     With tasks and only_round, one round's: its tasks' gates and the longest wait inside its window."""
     eff_costs = load_costs_for_efficiency(facts, costs, out_dir)
-    share_pct, share_status, rev_usd, tot_usd, share_skipped = review_share_from_costs(eff_costs)
+    share_pct, share_status, rev_usd, tot_usd, share_skipped, share_unc, share_unc_roles = review_share_from_costs(eff_costs)
     gates_info = review_gate_metrics(run_dir, tasks=tasks)
     wait_mins, wait_kind, wait_detail, has_times_log = longest_wait_metrics(facts, run_dir, only_round)
     has_valid_gates = bool(gates_info and gates_info["gates_total"] > 0)
@@ -3001,6 +3043,8 @@ def efficiency_data(facts: dict, run_dir: Path, out_dir: Path | None, costs: dic
         "review_share_pct": share_pct,
         "review_share_status": share_status,
         "review_share_skipped": share_skipped,
+        "review_share_uncounted": share_unc,
+        "review_share_uncounted_by_role": share_unc_roles,
         "review_usd": rev_usd,
         "total_usd": tot_usd,
         "gates": gates_info["gates"] if has_valid_gates else None,
@@ -3018,10 +3062,23 @@ def efficiency_data(facts: dict, run_dir: Path, out_dir: Path | None, costs: dic
 
 
 def review_share_text(eff: dict) -> str:
-    """Format the computed review cost share, appending a clean qualifier when minor malformed
-    log records were skipped while all priced threads were counted."""
+    """Format the review share of the counted spend with one qualifier naming what it leaves out: uncounted threads
+    by role ("1 uncounted: reviewer", "2 uncounted: 1 reviewer, 1 task") and skipped malformed log records."""
     skipped = eff.get("review_share_skipped") or 0
-    qual = f" ({skipped} {'record' if skipped == 1 else 'records'} skipped)" if skipped > 0 else ""
+    n_unc = eff.get("review_share_uncounted") or 0
+    roles = eff.get("review_share_uncounted_by_role") or {}
+    parts = []
+    if n_unc:
+        named = sorted(roles.items(), key=lambda kv: (-kv[1], kv[0]))
+        if len(named) == 1 and named[0][1] == n_unc:
+            parts.append(f"{n_unc} uncounted: {named[0][0]}")
+        elif named and sum(roles.values()) == n_unc:
+            parts.append(f"{n_unc} uncounted: " + ", ".join(f"{n} {role}" for role, n in named))
+        else:
+            parts.append(f"{n_unc} uncounted")
+    if skipped > 0:
+        parts.append(f"{skipped} {'record' if skipped == 1 else 'records'} skipped")
+    qual = f" ({'; '.join(parts)})" if parts else ""
     return f"reviews {eff['review_share_pct']}% of cost{qual}"
 
 

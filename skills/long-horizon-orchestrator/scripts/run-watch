@@ -111,12 +111,15 @@ Each line starts with a word saying what it is:
                    and emitted once per newly observed `<run>/<task>/review*/review.json` whose `"result"` is
                    `"stopped"` across every task in `watch.json` (regardless of status, persisted in
                    `stopped_reviews_seen`), so a running task that hits a stop rule and tries to self-chain
-                   rework wakes the orchestrator within one heartbeat
+                   rework wakes the orchestrator within one heartbeat; when that stop is the task's latest
+                   finalized review and it stopped on "review didn't converge", it ends "; next: ..." naming
+                   what is due (a Fable second opinion, the fix-up's peer-family switch, the split path)
   full-check:      emitted once per merged local task (marked `"status": "merged"` in `watch.json` or newly
                    observed as `merged <task>` in reflog, persisted in `full_check_warned` and cleared once
                    valid) whose existing regular non-symlink `<run>/<task>/handoff.md` lacks a valid non-fenced,
                    non-indented `Full check: <command> PASS on <sha>` (or `Full check: none (docs/read-only)`)
-                   line (tolerating inline Markdown emphasis/backticks and leading list/checkbox prefixes), or is
+                   line (tolerating inline Markdown emphasis, backticks wherever they wrap the command, verdict or
+                   SHA, trailing "(...)" notes outside them, and leading list/checkbox prefixes), or is
                    unreadable/oversized (> 10 MB); tasks without an existing `handoff.md` are skipped
   slept <from> <to> (<reason>)   (once each) where the Mac slept since the run began, from pmset's log: a
                    sleep something asked for passes caffeinate -i, and tasks then run only in dark wakes;
@@ -311,7 +314,7 @@ WATCH_KEYS = {
     "computer": "string", "host": "string", "orchestrator_thread": "string", "keep_awake_pid": "integer",
     "sampler_pid": "integer", "owner_defaults": "array", "queued": "array", "usage_marks": "object",
     "tasks": "object", "machines": "object", "next_run": "object", "leases": "string", "lease_prefix": "string",
-    "vms": "array", "watcher": "string", "finishing": "string", "finished": "string",
+    "vms": "array", "watcher": "string", "finishing": "string", "finished": "string", "fable_opinions": "object",
 }
 # keys written for one of WATCH_KEYS, said with the refusal or the wake's line (a near spelling is found as well)
 WATCH_KEY_HINTS = {
@@ -2324,11 +2327,150 @@ def missing_review_lines(run_dir: str, timed_lines: list) -> list:
     return out
 
 
-def stopped_review_lines(run_dir: str, local_tasks: dict, seen: set) -> list:
+# L-9RHK: what a stopped review's cue names as due next (references/run-watch.md, "review:").
+REVIEW_FINAL_RESULTS = ("passed", "stopped", "no reviewer", "reported")
+SECOND_OPINION_FILE = re.compile(r"^second-opinion(?:-[A-Za-z0-9][A-Za-z0-9_-]*)?\.md$")
+# routing.md's review-gate state line in briefs/common.md (the one owner of that state; withdrawn by removing it)
+CODEX_SHORT_LINE = "Codex is short: the review gate uses its stand-ins for Codex"
+# one classifier for a model, author or harness name: the family each word belongs to
+FAMILY_WORDS = {
+    "claude": "Claude", "opus": "Claude", "sonnet": "Claude", "fable": "Claude", "haiku": "Claude",
+    "gemini": "Gemini", "neon": "Gemini", "hydrogen": "Gemini", "argon": "Gemini",
+    "codex": "Codex", "gpt": "Codex", "sol": "Codex", "terra": "Codex",
+}
+PEER_PRIMARY = {"Claude": "Gemini (Neon)", "Gemini": "Claude (Opus)"}
+
+
+def model_families(text) -> set:
+    """The model families a model, author or harness name says (an empty set when it names none, as
+    "antigravity", which runs several)."""
+    if not isinstance(text, str):
+        return set()
+    return {FAMILY_WORDS[w] for w in re.findall(r"[a-z]+", text.casefold()) if w in FAMILY_WORDS}
+
+
+def codex_short(run_dir: str, watch: dict | None) -> bool:
+    """Whether routing.md's "Codex is short" state is on: its line in <run>/briefs/common.md (never followed through
+    a symlink), or, in --as mode on another computer, the flag the main run-watch sent from its own common.md."""
+    if isinstance(watch, dict) and isinstance(watch.get("codex_short"), bool):
+        return watch["codex_short"]
+    briefs = os.path.join(run_dir, "briefs")
+    try:
+        if not stat.S_ISDIR(os.lstat(briefs).st_mode):
+            return False
+    except (OSError, ValueError):
+        return False
+    text, _ = read_text_nofollow(os.path.join(briefs, "common.md"))
+    return isinstance(text, str) and CODEX_SHORT_LINE in text
+
+
+def fable_opinion_left(watch: dict | None) -> tuple[bool, str]:
+    """(left, why not) from watch.json's "fable_opinions" ({"used": n, "cap": m, "spent": bool}): none is left when
+    "spent" is true (the Fable budget or week is used, or no live reading allows one) or "used" has reached "cap".
+    Absent or unreadable fields leave one."""
+    fo = watch.get("fable_opinions") if isinstance(watch, dict) else None
+    if not isinstance(fo, dict):
+        return True, ""
+    if fo.get("spent") is True:
+        return False, "spent"
+    used, cap = fo.get("used"), fo.get("cap")
+    if (isinstance(used, int) and not isinstance(used, bool) and isinstance(cap, int) and not isinstance(cap, bool)
+            and cap >= 0 and used >= cap):
+        return False, f"{used}/{cap} used"
+    return True, ""
+
+
+def _mtime_ns(path: str) -> int | None:
+    try:
+        st = os.lstat(path)
+    except (OSError, ValueError):
+        return None
+    return st.st_mtime_ns if stat.S_ISREG(st.st_mode) else None
+
+
+def stopped_review_next(run_dir: str, task_dir: str, task: dict, folder: str, data: dict, watch: dict | None,
+                        entries: list, short_codex) -> str:
+    """L-9RHK: what is due after a task's review gate stopped on "review didn't converge", as one " | "-joined
+    clause, or "" when nothing is: the task merged, its ready_reason is another one, the record's note says a live UI
+    check is pending, or a newer finalized review*/review.json of the task supersedes this one."""
+    if str(task.get("status") or "").strip().casefold() == "merged":
+        return ""
+    reason = task.get("ready_reason")
+    if reason is not None and canonical_ready_reason(reason) != "review didn't converge":
+        return ""
+    note = data.get("note")
+    if isinstance(note, str) and note.strip().casefold().startswith("live ui check pending"):
+        return ""
+    own = _mtime_ns(os.path.join(task_dir, folder, "review.json"))
+    if own is None:
+        return ""
+    for entry in entries:
+        if entry.name == folder or not REVIEW_DIR.fullmatch(entry.name):
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        other = os.path.join(entry.path, "review.json")
+        t = _mtime_ns(other)
+        if t is None or t <= own:
+            continue
+        rec = load_json_nofollow(other)
+        res = rec.get("result") if isinstance(rec, dict) else None
+        if isinstance(res, str) and res.strip().casefold() in REVIEW_FINAL_RESULTS:
+            return ""
+    due = []
+    taken = []
+    try:
+        names = sorted(os.listdir(task_dir))
+    except (OSError, ValueError):
+        names = []
+    for name in names:
+        if SECOND_OPINION_FILE.fullmatch(name):
+            t = _mtime_ns(os.path.join(task_dir, name))
+            if t is not None and t > own:
+                taken.append(name)
+    if taken:
+        due.append(f"Fable second opinion on file ({single_line_safe(taken[-1])})")
+    else:
+        left, why = fable_opinion_left(watch)
+        due.append("Fable second opinion due" if left else f"no Fable second opinion left ({why})")
+    fams = model_families(data.get("author")) or model_families(task.get("model")) or model_families(task.get("harness"))
+    if len(fams) > 1:
+        due.append("fix-up keeps its families (" + " + ".join(sorted(fams)) + " already switched)")
+    elif fams:
+        fam = next(iter(fams))
+        if fam in PEER_PRIMARY:
+            if short_codex():
+                due.append(f"fix-up keeps {fam} (Codex short)")
+            else:
+                due.append(f"fix-up must switch to {PEER_PRIMARY[fam]}")
+        else:
+            due.append("fix-up must switch to a roomy peer primary (Claude or Gemini)")
+    split_of = task.get("split_of")
+    if (isinstance(split_of, str) and split_of.strip()) or folder.startswith("review-split"):
+        of = f" (split of {single_line_safe(' '.join(split_of.split())[:60])})" if isinstance(split_of, str) and split_of.strip() else ""
+        due.append("split -> one cross-reviewer whole-diff look; set prior" + of)
+    else:
+        due.append("or split -> one cross-reviewer whole-diff look; set prior")
+    return " | ".join(due)
+
+
+def stopped_review_lines(run_dir: str, local_tasks: dict, seen: set, watch: dict | None = None) -> list:
     """L-GP4K: scan every local task in watch.json (regardless of status) for non-symlink review*/ folders
     matching REVIEW_DIR containing a non-symlink regular review.json whose 'result' is 'stopped'. Emit one
-    concise 'review:' wake cue per newly observed '<task>/<folder>' and record it in `seen`."""
+    concise 'review:' wake cue per newly observed '<task>/<folder>' and record it in `seen`. L-9RHK: when that
+    stop is the task's latest finalized review and it stopped on "review didn't converge", the cue ends with
+    "next: ..." naming what is due (stopped_review_next)."""
     out = []
+    short_cache: list = []
+
+    def short_codex() -> bool:
+        if not short_cache:
+            short_cache.append(codex_short(run_dir, watch))
+        return short_cache[0]
+
     for tid in sorted(local_tasks):
         task_dir = safe_task_dir(run_dir, tid)
         if task_dir is None:
@@ -2364,8 +2506,10 @@ def stopped_review_lines(run_dir: str, local_tasks: dict, seen: set) -> list:
             cand_level = raw_level.strip().casefold() if isinstance(raw_level, str) else ""
             level_s = cand_level if cand_level in REVIEW_LEVELS else ""
             meta = f"status={status}, level={level_s}" if level_s else f"status={status}"
+            nxt = stopped_review_next(run_dir, task_dir, task, entry.name, data, watch, entries, short_codex)
             out.append(f"review: {safe_tid} {entry.name} stopped ({meta}) — "
-                       "check whether the task reported ready or is self-chaining rework")
+                       "check whether the task reported ready or is self-chaining rework"
+                       + (f"; next: {nxt}" if nxt else ""))
     return out
 
 
@@ -2480,13 +2624,6 @@ def _expand_code_spans(s: str, code_spans: list[str]) -> str:
     return CODE_SPAN_TOKEN_RE.sub(lambda m: code_spans[int(m.group(1))], s)
 
 
-def _unwrap_single_code_span(tok: str, code_spans: list[str]) -> str:
-    m = CODE_SPAN_TOKEN_RE.fullmatch(tok)
-    if m:
-        return code_spans[int(m.group(1))]
-    return tok
-
-
 def _rsplit_ws_token(s: str) -> tuple[str, str] | None:
     i = max(s.rfind(" "), s.rfind("\t"))
     if i < 0:
@@ -2523,8 +2660,8 @@ def _strip_trailing_separators(cmd: str) -> str:
 def _extract_full_check_value(masked: str, code_spans: list[str]) -> tuple[str, list[str]] | None:
     """Return ``(val_masked, code_spans)`` when `masked` starts with the ``Full check:`` label,
     else None. A whole-line single code span (e.g. `` `Full check: ./t PASS on abc1234` ``) is
-    unwrapped once as plain text; a code span appearing after ``Full check:`` keeps its opaque
-    boundaries."""
+    unwrapped once as plain text; a code span appearing after ``Full check:`` stays masked until
+    _valid_full_check_value has stripped trailing notes outside it."""
     s = masked.strip()
     if not s:
         return None
@@ -2576,6 +2713,10 @@ def _thematic_break_start(line: str) -> int:
 
 
 def _valid_full_check_value(val_masked: str, code_spans: list[str]) -> bool:
+    """L-U8U7: one rule for every backtick placement. Trailing parenthetical notes are stripped from the masked value
+    (so a "(...)" inside a code span is never touched), every code span is then unwrapped to its text, and the plain
+    text is checked by position: `<command> PASS on <7-64 hex sha>`. A backtick left outside any code span (an
+    unclosed or unbalanced span) makes the value malformed. Words in <command> are never judged (no negation regex)."""
     v_masked = val_masked.strip()
     if not v_masked or len(v_masked) > 32768:
         return False
@@ -2584,6 +2725,8 @@ def _valid_full_check_value(val_masked: str, code_spans: list[str]) -> bool:
         return False
     if FULL_CHECK_NONE.fullmatch(v_expanded):
         return True
+    if "`" in v_masked:
+        return False
     s = v_masked
     if s.endswith("."):
         s = s[:-1]
@@ -2599,11 +2742,12 @@ def _valid_full_check_value(val_masked: str, code_spans: list[str]) -> bool:
         if len(stripped_prefix) == len(prefix):
             return False
         s = stripped_prefix
-    r1 = _rsplit_ws_token(s)
+    plain = _expand_code_spans(s, code_spans)
+    r1 = _rsplit_ws_token(plain)
     if r1 is None:
         return False
     rest1, sha_tok = r1
-    if not FULL_CHECK_SHA.fullmatch(_unwrap_single_code_span(sha_tok, code_spans)):
+    if not FULL_CHECK_SHA.fullmatch(sha_tok):
         return False
     r2 = _rsplit_ws_token(rest1)
     if r2 is None:
@@ -2614,11 +2758,10 @@ def _valid_full_check_value(val_masked: str, code_spans: list[str]) -> bool:
     r3 = _rsplit_ws_token(rest2)
     if r3 is None:
         return False
-    cmd_masked, pass_tok = r3
-    if _unwrap_single_code_span(pass_tok, code_spans) != "PASS":
+    cmd, pass_tok = r3
+    if pass_tok != "PASS":
         return False
-    cmd = _expand_code_spans(cmd_masked, code_spans).strip()
-    cmd_clean = _strip_trailing_separators(cmd)
+    cmd_clean = _strip_trailing_separators(cmd.strip())
     if not cmd_clean or not any(ch.isalnum() for ch in cmd_clean):
         return False
     if re.fullmatch(r"<[^>]+>", cmd_clean) or cmd_clean.casefold() in FULL_CHECK_PLACEHOLDERS:
@@ -2630,8 +2773,8 @@ def handoff_full_check_status(text: str) -> str:
     """Inspect handoff.md text (outside CommonMark fenced and container-relative indented code blocks)
     for a machine-checkable 'Full check: <command> PASS on <sha>' (or 'Full check: none (docs/read-only)')
     line, handling nested and same-line stacked lists, list-opened fences, container exits, thematic-break
-    precedence, checked task boxes, and inline Markdown safely while preserving inline code-span
-    boundaries. Returns 'valid', 'missing', or 'invalid'."""
+    precedence, checked task boxes, and inline Markdown safely, wherever backticks wrap the command, verdict or
+    SHA (_valid_full_check_value). Returns 'valid', 'missing', or 'invalid'."""
     if not isinstance(text, str):
         return "missing"
     fence_char = None
@@ -3665,6 +3808,9 @@ def main(argv: list[str]) -> int:
             sub_watch["finishing"] = watch["finishing"]
         if watch.get("finished"):
             sub_watch["finished"] = watch["finished"]
+        if isinstance(watch.get("fable_opinions"), dict):
+            sub_watch["fable_opinions"] = watch["fable_opinions"]
+        sub_watch["codex_short"] = codex_short(run_dir, watch)   # common.md lives here, not there
         res: dict = {}
         job = threading.Thread(target=check_over_ssh, args=(cfg, remote_script(name, cfg, run_dir, sub_watch), res), daemon=True)
         job.start()
@@ -4419,7 +4565,7 @@ def main(argv: list[str]) -> int:
     full_check_warned = ({x for x in raw_fc_warned if isinstance(x, str) and x}
                          if isinstance(raw_fc_warned, list) else set())
     if watch_readable and isinstance(watch.get("tasks"), dict) and not watch.get("finished"):
-        lines.extend(stopped_review_lines(run_dir, local_tasks, stopped_reviews_seen))
+        lines.extend(stopped_review_lines(run_dir, local_tasks, stopped_reviews_seen, watch))
         lines.extend(missing_full_check_lines(run_dir, local_tasks, timed_lines, full_check_warned))
     lines.extend(times_notes)
 
