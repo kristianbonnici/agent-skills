@@ -2,7 +2,7 @@
 name: long-horizon-orchestrator
 description: Run a set of long-running agent tasks to completion while the user is away. Launch each task as its own agent (T3 threads on any provider, Claude Code background subagents, or Codex subagents). Get woken automatically when a task finishes or blocks, launch dependent tasks once their prerequisites finish, and have finished work reviewed, checked and merged into the branch the run started from. End with a plain-language report of what was built and what needs the user. Use whenever the user wants several tasks run in parallel or overnight, asks you to launch, coordinate, chain or babysit agents or follow-up tasks, says "launch everything and merge it", or wants work to continue while they sleep or step away, even if they never say "orchestrate". If no task list exists yet, plan one first and get a single approval.
 metadata:
-  version: 5.55.0
+  version: 5.56.0
 ---
 
 # Long-Horizon Orchestrator
@@ -35,7 +35,7 @@ Read [routing.md](references/routing.md) before routing, [quota-recovery.md](ref
 - **Opus default on Claude; Fable rare:** Fable 5.2 only when the contract names why Opus would likely fall short; never for helpers, reviewers, fix-ups, later milestones, or your own thread unless owner-set.
 - **Fable second opinion:** Fable 5.2 on `claudeAgent` is the **only** second-opinion model (never substitute another model/harness; skip if your thread runs Fable). Ask one bounded read-only question before contract, before a non-converged review waits for owner, or before parking/relaunching a non-mechanical block, within count/budget; it advises, you decide and record both ([second opinion](references/routing.md#a-fable-second-opinion-for-your-own-decisions)).
 - **Reasoning:** `medium` bounded, `high` demanding, never `low`; `xhigh` only with a named contract benefit (never on Antigravity Claude). Multi-agent mode sparingly with named gain and brief lane cap. Always set explicitly ([reasoning](references/routing.md#reasoning-level-medium-for-bounded-work-high-for-demanding-work)).
-- **Helpers inside tasks:** fast helpers prefer Antigravity Hydrogen (`gemini-4-hydrogen`, `high`) while `gemini_models_five_hour` < ~85% and Gemini weekly budget has room, ahead of OpenCode free/Go; `gemini-4-neon` (`high`) takes bounded harder sub-tasks inside non-Neon tasks within budget. Caller checks results; never merge gates or orchestrators, task agents only if requested, reviewers only per `review-gate`.
+- **Helpers inside tasks:** fast helpers prefer Antigravity Helium (`gemini-helium`, `high`) while `gemini_models_five_hour` < ~85% and Gemini weekly budget has room, ahead of OpenCode free/Go; `gemini-4-neon` (`high`) takes bounded harder sub-tasks inside non-Neon tasks within budget. Caller checks results; never merge gates or orchestrators, task agents only if requested, reviewers only per `review-gate`.
 - **Quota pauses vs. moves:** 5h limits pause/resume on the same thread via scheduled wake. Only five work types move ([quota recovery](references/quota-recovery.md#when-a-window-runs-short-or-runs-out)): (1) helper -> next helper; (2) free/Go task -> pool then paid without asking; (3) Fable task on Fable week/budget -> Opus 5.5 on same thread; (4) Claude sub <-> API credits per contract; (5) primary task on weekly limit/budget -> roomy peer primary (queued re-routed; running moved once via clean handoff).
 
 ## Workflow
