@@ -3622,6 +3622,81 @@ assert res_redos_tot.returncode == 0 and elapsed_tot_redos < 2.0, (elapsed_tot_r
 redos_models = {row["model"] for row in json.loads(res_redos_tot.stdout)["by_model_level"]}
 assert "Gemini 4 Neon" in redos_models, redos_models
 
+# Model-key normalization runs one O(N) forward scan (_scan_label): '(...)' groups are classified by
+# content (effort dropped, free/go set the tier, codenames kept inline), a ', <effort>' clause is
+# matched on whole words, and adversarial ~400k-character labels each finish far under 2.0s.
+import importlib.machinery, importlib.util
+_ar_loader = importlib.machinery.SourceFileLoader("audit_run_under_test", str(script))
+_ar_spec = importlib.util.spec_from_loader("audit_run_under_test", _ar_loader)
+audit_mod = importlib.util.module_from_spec(_ar_spec)
+_ar_loader.exec_module(audit_mod)
+norm = audit_mod.normalize_author_model
+for label, want in (
+    ("Antigravity (T3) · Gemini 4 (Neon)", "Gemini 4 Neon"),
+    ("Gemini 4 Neon (high → xhigh)", "Gemini 4 Neon"),
+    ("Gemini 4 Neon (high->xhigh)", "Gemini 4 Neon"),
+    ("Gemini 4 Neon (extra-high)", "Gemini 4 Neon"),
+    ("Gemini 4 Neon, extra high", "Gemini 4 Neon"),
+    ("Opus 5.5 (free, high)", "Claude Opus 5.5 (free)"),
+    ("Opus 5.5, high (free)", "Claude Opus 5.5 (free)"),
+    ("Kimi K3.1 Pro (Go), high", "Kimi K3.1 Pro (Go)"),
+    ("GPT-6.2 Sol, high-effort", "GPT-6.2 Sol"),
+    ("Codex GPT-6.2 Sol, medium", "GPT-6.2 Sol"),
+    ("GPT-6.2 Sol, extra context", "GPT-6.2 Sol, extra context"),
+    ("GPT-6.2 Sol, highest", "GPT-6.2 Sol, highest"),
+    ("Orchestrator (Carbon)", "Orchestrator Carbon"),
+    ("Claude Code (T3) · Opus 5.5 (High)", "Claude Opus 5.5"),
+    ("Gemini 4 Neon, high + Claude Opus 5.5, high", "Gemini 4 Neon"),
+    ("claude-opus-5-5/high", "Claude Opus 5.5"),
+    ("Antigravity (high)", None),
+):
+    got = norm(label)
+    assert got == want, (label, got, want)
+for adv_name, adv_label in (
+    ("()*200000", "()" * 200000),
+    ("'() '*150000", "() " * 150000),
+    ("'('*200000+')'", "(" * 200000 + ")"),
+    ("')'*400000", ")" * 400000),
+    ("','*400000", "," * 400000),
+    ("', extra'*60000", ", extra" * 60000),
+    ("'(,'*200000+')'", "(," * 200000 + ")"),
+    ("', high'*80000", ", high" * 80000),
+):
+    t_adv = time.monotonic()
+    norm(adv_label)
+    elapsed_adv = time.monotonic() - t_adv
+    assert elapsed_adv < 2.0, (adv_name, elapsed_adv)
+
+# Overflow-safe median: two merged tasks of one model x level costing 1e308 each give a finite
+# median ((lo + hi) / 2 would overflow to inf) in both --json and Markdown output.
+assert audit_mod._median([1e308, 1e308]) == 1e308 and audit_mod._median([3, 1, 2]) == 2.0, "median helper"
+med_dir = work / "totals-median-overflow"
+for idx, rname in enumerate(("demo-20261216-0500", "demo-20261216-0600"), 5):
+    rr = med_dir / rname
+    write_json(rr / "facts.json", {
+        "run": {"start": f"2026-12-16 0{idx}:00", "end": f"2026-12-16 0{idx}:30"},
+        "tasks": [{"id": "T1", "name": "Huge", "agent": "Claude Code (T3) · Opus 5.5 (High)", "status": "merged", "worked_minutes": 20 + 10 * (idx - 5)}],
+    })
+    write_json(rr / "report" / "costs.json", {
+        "totals": {
+            "total": 1e308,
+            "by_role": {"orchestrator": 0.0, "task": 1e308},
+            "owners": {"T1": {"total": 1e308, "roles": {"task": 1e308}, "incomplete": []}},
+            "incomplete": {}, "computers_missing": {}, "malformed": 0, "orchestrator_counted": True,
+        },
+    })
+med_j = run_totals("--runs-dir", str(med_dir), "--json")
+assert med_j.returncode == 0, med_j.stderr
+med_rows = json.loads(med_j.stdout, parse_constant=lambda tok: (_ for _ in ()).throw(ValueError(tok)))["by_model_level"]
+med_row = next(r for r in med_rows if r["model"] == "Claude Opus 5.5")
+assert med_row["costed_merged_tasks"] == 2 and med_row["median_usd_per_merged"] == 1e308, med_row
+assert med_row["timed_tasks"] == 2 and med_row["median_worked_minutes"] == 25.0, med_row
+med_md = run_totals("--runs-dir", str(med_dir))
+assert med_md.returncode == 0, med_md.stderr
+med_md_row = next(line for line in med_md.stdout.splitlines() if line.startswith("| Claude Opus 5.5 |"))
+med_md_cells = [c.strip() for c in med_md_row.strip("|").split("|")]
+assert med_md_cells[6].startswith("$100,000,000,") and "inf" not in med_md_row.lower() and "nan" not in med_md_row.lower(), med_md_row
+
 # Overflow safety: extreme finite cost values (single-run 1e308/1*100 -> inf, multi-run 1e308+1e308 -> inf,
 # AND relaunched logical-task role-cost overflow in review_exceeds_task_cost) never crash Markdown
 # formatting and never emit non-standard JSON tokens (Infinity/NaN).

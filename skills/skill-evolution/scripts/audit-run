@@ -71,7 +71,6 @@ import os
 import re
 import runpy
 import stat
-import statistics
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -181,6 +180,9 @@ EFFORT_MULTI_TOKENS = frozenset({
     ("above", "extra", "high"),
 })
 EFFORT_SEP_CHARS = frozenset(" \t/-")
+EFFORT_FILLER_TOKENS = frozenset({"effort"})
+LABEL_DELIM_RE = re.compile(r"[(,]")
+PAREN_PART_SPLIT_RE = re.compile(r"(?:->|\u2192|[\s/-])+")
 CLAUDE_SLUG_RE = re.compile(r"^(?:claude[- ])?(opus|sonnet|haiku|fable)[- ](\d+)[.-](\d+)(?:[- ].*)?$", re.I)
 GEMINI_SLUG_RE = re.compile(r"^gemini[- ](\d+(?:\.\d+)?)[- ]([a-z][a-z0-9]*(?:[- ][a-z0-9]+)*)$", re.I)
 GPT_SLUG_RE = re.compile(r"^gpt[- ](\d+(?:\.\d+)?)[- ]([a-z][a-z0-9]*(?:[- ][a-z0-9]+)*)$", re.I)
@@ -227,6 +229,16 @@ def non_empty_text(value) -> bool:
 
 def one_line(value) -> str:
     return " ".join(str(value).split())
+
+
+def _median(values) -> float:
+    """Median of a non-empty sequence of finite numbers. The even-count midpoint is lo / 2 + hi / 2,
+    never (lo + hi) / 2 (statistics.median), so two values near the float maximum stay finite."""
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return float(ordered[mid])
+    return ordered[mid - 1] / 2.0 + ordered[mid] / 2.0
 
 
 def _safe_sum(values) -> float | None:
@@ -2792,7 +2804,7 @@ def audit_timing_and_report(
                 span_share = dur / active_span_min
                 work_share = dur / total_task_min
                 others = [x["active_min"] for x in scope_tasks if x["id"] != t["id"]]
-                med_other = statistics.median(others) if others else 0.0
+                med_other = _median(others) if others else 0.0
                 # Require >40% of active span AND (>40% of combined task wall-clock OR >=2x median of peers)
                 # so a healthy parallel wave of 3 equal tasks does not falsely trigger on every task.
                 if span_share > SINGLE_TASK_SHARE_THRESHOLD and (
@@ -4279,69 +4291,112 @@ def _strip_trailing_effort(text: str) -> str:
     return ""
 
 
-def _strip_parens_linear(text: str) -> tuple[str, list[str]]:
-    """Strip parenthetical groups in strict O(N) linear time (safe on 100k unclosed '(' or
-    malformed delimiters), preserving 'Orchestrator (<codename>)' as 'Orchestrator <codename>'
-    and returning (cleaned_text, lowercase_note_tokens)."""
-    out: list[str] = []
-    notes: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        pos = text.find("(", i)
-        if pos == -1:
-            out.append(text[i:])
-            break
-        close = text.find(")", pos + 1)
-        if close == -1:
-            # No closing parenthesis anywhere left in text: keep remainder literal and stop in O(1).
-            out.append(text[i:])
-            break
-        out.append(text[i:pos])
-        inner = text[pos + 1:close]
-        # Check in O(1) whether the output so far ends with standalone word "Orchestrator".
-        tail = ""
-        for chunk in reversed(out):
-            tail = chunk + tail
-            if len(tail.rstrip()) >= 14:
-                break
-        tail_stripped = tail.rstrip()
-        if tail_stripped.endswith("Orchestrator") and (
-            len(tail_stripped) == 12 or not tail_stripped[-13].isalnum()
-        ):
-            while out and not out[-1].strip():
-                out.pop()
-            if out:
-                out[-1] = out[-1].rstrip()
-            out.append(" ")
-            out.append(inner)
+def _effort_phrase_len(words: list[str], start: int) -> int:
+    """Return how many words of the recognized effort phrase begin at words[start] (longest
+    phrase first, from EFFORT_MULTI_TOKENS then EFFORT_SINGLE_TOKENS), or 0 if none does."""
+    for size in (3, 2):
+        if start + size <= len(words) and tuple(words[start:start + size]) in EFFORT_MULTI_TOKENS:
+            return size
+    return 1 if start < len(words) and words[start] in EFFORT_SINGLE_TOKENS else 0
+
+
+def _is_effort_part(part_lower: str) -> bool:
+    """True when one comma-separated part of a '(...)' group names only reasoning effort: one or more
+    recognized phrases, optionally joined by a transition ('high → xhigh', 'high->xhigh') or followed
+    by the word 'effort' ('high-effort')."""
+    words = [w for w in PAREN_PART_SPLIT_RE.split(part_lower) if w]
+    idx = 0
+    seen = False
+    while idx < len(words):
+        size = _effort_phrase_len(words, idx)
+        if size:
+            seen = True
+            idx += size
+        elif words[idx] in EFFORT_FILLER_TOKENS:
+            idx += 1
         else:
-            for part in inner.split(","):
-                tok = part.strip().lower()
-                if tok:
-                    notes.append(tok)
-        i = close + 1
-    return "".join(out), notes
+            return False
+    return seen
 
 
-def _strip_comma_effort_linear(text: str) -> str:
-    """Strip a trailing ', <effort>...' suffix in strict O(N) time without regex backtracking."""
-    i = 0
+def _comma_effort_at(text: str, j: int, n: int) -> bool:
+    """True when the clause after a comma (text[j:]) opens with a whole-word effort phrase
+    (', high', ', extra high', ', high-effort'), read by index without slicing the remainder.
+    Reading stops at the first character that is neither a word character nor a separator, so the
+    regions read after successive commas never overlap (no comma is a word or separator)."""
+    while j < n and text[j].isspace():
+        j += 1
+    words: list[str] = []
+    while len(words) < 3:
+        k = j
+        while k < n and (text[k].isalnum() or text[k] == "_"):
+            k += 1
+        if k == j:
+            break
+        words.append(text[j:k].lower())
+        j = k
+        while j < n and text[j] in EFFORT_SEP_CHARS:
+            j += 1
+    return _effort_phrase_len(words, 0) > 0
+
+
+def _scan_label(text: str) -> tuple[str, str]:
+    """Scan an author/model label once, left to right, in O(N) time and return (text, tier).
+
+    Each '(...)' group (up to its first ')') is classified by content, one comma-separated part at a
+    time: effort phrases are dropped, 'free' / 'go' set the tier suffix, and anything else (model
+    codenames such as 'Neon', or 'Orchestrator (X)') stays inline as words. A '(' after the last ')'
+    is literal. A comma followed by an effort phrase ends the kept text there; the rest is still read
+    for tier notes only. The index only rises, every '(...)' group is skipped past as a whole, and each
+    kept slice is appended once, so the total work is linear in len(text)."""
     n = len(text)
+    last_close = text.rfind(")")
+    out: list[str] = []
+    free = go = False
+    keep_from = 0  # start of the literal slice not yet appended
+    dropping = False  # True once a ', <effort>' clause ended the kept text
+    i = 0
     while i < n:
-        pos = text.find(",", i)
-        if pos == -1:
-            return text
-        rest = text[pos + 1:].lstrip()
-        if rest:
-            end = 0
-            while end < len(rest) and (rest[end].isalnum() or rest[end] == "-"):
-                end += 1
-            first = rest[:end].lower()
-            if first in EFFORT_SINGLE_TOKENS or first in ("extra", "extra-high"):
-                return text[:pos]
-        i = pos + 1
-    return text
+        m = LABEL_DELIM_RE.search(text, i)
+        if m is None:
+            break
+        pos = m.start()
+        if text[pos] == ",":
+            if not dropping and _comma_effort_at(text, pos + 1, n):
+                out.append(text[keep_from:pos])
+                dropping = True
+            i = pos + 1
+            continue
+        if pos > last_close:
+            # No ')' is left after this '(': it and every later '(' are literal text.
+            if dropping:
+                break
+            i = pos + 1
+            continue
+        close = text.find(")", pos + 1)  # found: pos < last_close
+        kept: list[str] = []
+        for part in text[pos + 1:close].split(","):
+            word = part.strip()
+            low = word.lower()
+            if not low:
+                continue
+            if low == "free":
+                free = True
+            elif low == "go":
+                go = True
+            elif not dropping and not _is_effort_part(low):
+                kept.append(word)
+        if not dropping:
+            out.append(text[keep_from:pos])
+            out.append(" ")
+            if kept:
+                out.append(" ".join(kept))
+                out.append(" ")
+        i = keep_from = close + 1
+    if not dropping:
+        out.append(text[keep_from:])
+    tier = " (free)" if free else " (Go)" if go else ""
+    return "".join(out), tier
 
 
 def normalize_author_model(raw: object) -> str | None:
@@ -4363,12 +4418,11 @@ def normalize_author_model(raw: object) -> str | None:
     elif AUTHOR_HARNESS_ONLY_RE.match(text):
         return None
 
-    # Single-pass O(N) parenthetical extraction (preserves 'Orchestrator (<name>)' and tier notes).
-    text, notes = _strip_parens_linear(text)
-    tier = " (free)" if "free" in notes else " (Go)" if "go" in notes else ""
-
-    text = _strip_comma_effort_linear(text)
-    text = AUTHOR_HOST_PREFIX_RE.sub("", " ".join(text.split())).strip(" ,")
+    # Drop a leading host prefix ('Antigravity (T3) ') first, so its '(T3)' never reaches the scan.
+    text = AUTHOR_HOST_PREFIX_RE.sub("", text.strip())
+    # One O(N) forward scan classifies '(...)' groups by content and drops a ', <effort>' clause.
+    text, tier = _scan_label(text)
+    text = " ".join(text.split()).strip(" ,")
     # Strip trailing effort suffix in linear time before stripping leading provider slash prefixes.
     text = _strip_trailing_effort(text)
     if not text or AUTHOR_HARNESS_ONLY_RE.match(text) or AUTHOR_ONLY_EFFORT_RE.match(text):
@@ -5041,8 +5095,8 @@ def collect_totals(runs_dir: Path, since: str | None = None, *, explicit_runs_di
             x["worked_minutes"] for x in items
             if x["worked_minutes"] is not None and math.isfinite(x["worked_minutes"])
         ]
-        med_usd = float(statistics.median(merged_usds)) if merged_usds else None
-        med_min = float(statistics.median(worked_mins)) if worked_mins else None
+        med_usd = _median(merged_usds) if merged_usds else None
+        med_min = _median(worked_mins) if worked_mins else None
 
         by_model_level.append({
             "model": model,
