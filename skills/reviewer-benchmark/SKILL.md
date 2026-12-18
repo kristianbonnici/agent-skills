@@ -2,7 +2,7 @@
 name: reviewer-benchmark
 description: Measure how well a model reviews code, by having it review past changes whose defects are known and scoring its reports blind. Run models through the owner's private set of past changes, score each report against the set's answer key, check every other finding against the code (real, minor or false), add the confirmed finds to the key, and report one table for the set's version. Use when the owner asks how good a model is as a reviewer, wants reviewers compared or a new model tested before it reviews in the review gate, or wants changes added to the benchmark. It never changes who reviews in the review gate.
 metadata:
-  version: 1.9.0
+  version: 1.10.0
 ---
 
 # Reviewer Benchmark
@@ -33,7 +33,7 @@ Run `scripts/bench setup`. For each change it plants a unique `honeytoken` in `k
 
 Run `scripts/bench run <model>` once for each model, in the background, the models side by side. It reviews one change at a time, skips a review already saved, and stops one that passes its time, recording it as timed out. That is a result, not a failure to retry: a reviewer that doesn't report in its time is of no use to a gate. A review whose tool ends in an error (a usage limit, a login) is no result, whatever it printed: it is recorded as failed, and the same command later does it again. To stop a run, stop `bench` (Ctrl-C, or ending its command): it stops its reviewer and keeps nothing of that review, and an earlier review of that change stays as it was. Don't end the reviewer yourself.
 
-- The models it knows: `deepseek-max`, `glm-max` (current `review-gate` flash reviewers at `max`), `deepseek`, `glm` (kept at `high` for saved runs), `muse`, `haiku`, `hydrogen` (15 minutes, the gate's brief for a free reviewer), and `terra`, `sonnet`, `opus` (30 minutes, no time line in the brief, as the gate gives a paid reviewer). Another model goes in the data folder's `models.json` ([references/set.md](references/set.md#another-model)).
+- The models it knows: `deepseek-max`, `glm-max` (current `review-gate` flash reviewers at `max`), `deepseek`, `glm` (kept at `high` for saved runs), `muse`, `haiku`, `helium-high`, `hydrogen` (15 minutes, the gate's brief for a free reviewer), and `helium-xhigh`, `terra`, `sonnet`, `opus` (30 minutes, no time line in the brief, as the gate gives a paid reviewer). Another model goes in the data folder's `models.json` ([references/set.md](references/set.md#another-model)).
 - A host's own review tool runs as it ships, added in `models.json` with kind `claude-review` (Claude Code's `/code-review` at the model's `effort`, `low` to `max`) or `codex-review` (`codex exec review` on the change's commit). Never `/code-review ultra`: only the owner starts it, and it runs in the cloud. These rows get no brief and use the tool's own recipe and tags, so they measure the tool with its model: set each beside the same model under the gate's brief, and label it apart in the charts. Give them `"minutes": 30`, as a paid reviewer; `paid` changes nothing for them.
 - A paid model may run as two commands, each given half of the changes' names.
 - When a model fails its first two reviews the same way (no report, out of time, or an error after a good report), stop it and say so. Don't spend the whole set on it: a failed review is run again by every later run.

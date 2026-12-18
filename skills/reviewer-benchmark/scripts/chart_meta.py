@@ -34,7 +34,7 @@ _FAMILY_BY_LOWER = {f.lower(): f for f in FAMILY_ORDER}
 # Prefix patterns used to infer a model's family from its display base name when
 # the model ID is passed via --label and not listed in MODELS.
 FAMILY_PATTERNS = (
-    (re.compile(r"^(?:gemini|neon|hydrogen|carbon|argon)\b", re.IGNORECASE), "Google"),
+    (re.compile(r"^(?:gemini|neon|helium|hydrogen|carbon|argon)\b", re.IGNORECASE), "Google"),
     (re.compile(r"^(?:gpt(?:\b|\d)|o[1-9]\b|codex\b)", re.IGNORECASE),       "OpenAI"),
     (re.compile(r"^(?:claude|opus|sonnet|haiku|fable)\b", re.IGNORECASE),    "Anthropic"),
     (re.compile(r"^kimi\b", re.IGNORECASE),                                  "Moonshot"),
@@ -50,6 +50,8 @@ FAMILY_PATTERNS = (
 MODELS = {
     "neon-orch":      ("Neon",                  "xhigh",  "Neon (xhigh)",                  "Neon\n(xhigh)",    "Google"),
     "neon":           ("Neon",                  "high",   "Neon (high)",                   "Neon\n(high)",     "Google"),
+    "helium-xhigh":   ("Helium",                "xhigh",  "Helium (xhigh)",                "Helium\n(xhigh)",  "Google"),
+    "helium-high":    ("Helium",                "high",   "Helium (high)",                 "Helium\n(high)",   "Google"),
     "hydrogen":       ("Hydrogen",              "high",   "Hydrogen",                      "Hydro-\ngen",      "Google"),
     "astra63-medium": ("GPT-6.3 Astra",         "medium", "GPT-6.3 Astra (medium)",        "Astra\n(medium)",  "OpenAI"),
     "sol-high":       ("GPT-6.2 Sol",           "high",   "GPT-6.2 Sol (high)",            "Sol\n(high)",      "OpenAI"),
@@ -82,7 +84,7 @@ SINGLETON_HIDE_VARIANT = frozenset({
 # Active review-gate reviewers (marked with the `gate` badge on recall-chart and
 # kept on the default heatmap even below the default 15% floor).
 ACTIVE_GATE_MODELS = frozenset({
-    "neon-orch", "hydrogen", "sol-medium", "opus", "sonnet", "haiku",
+    "neon-orch", "helium-xhigh", "helium-high", "sol-medium", "opus", "sonnet", "haiku",
     "kimi31", "deepseek-max", "glm-max",
 })
 

@@ -1,5 +1,12 @@
 # reviewer-benchmark changelog
 
+## 1.10.0 (2026-12-18)
+
+- **Promote Gemini Helium (`helium-high` and `helium-xhigh`) into built-in benchmark models and canonical chart metadata:**
+  - Added `"helium-high"` (`kind: "agy"`, `model: "gemini-helium-high"`, 15-minute free-timed brief) and `"helium-xhigh"` (`kind: "agy"`, `model: "gemini-helium-xhigh"`, 30-minute paid brief) to `MODELS` in `scripts/bench` (keeping `"hydrogen"` intact for historical runs), and avoided a leading space on paid `agy` briefs when the time line is omitted.
+  - Added `helium` to the `"Google"` prefix pattern in `scripts/chart_meta.py` `FAMILY_PATTERNS`, added canonical `"helium-xhigh"` (`Helium (xhigh)`) and `"helium-high"` (`Helium (high)`) entries to `MODELS`, and updated `ACTIVE_GATE_MODELS` for `review-gate 8.31.0` by replacing `"hydrogen"` with `"helium-high"` and `"helium-xhigh"` so `scripts/recall-chart` and `scripts/heatmap` group both Helium levels cleanly under Google with the `gate` badge and require no `--label` or `--family` flags.
+  - Updated `SKILL.md` §3 and expanded `tests/reviewer-benchmark-test` for built-in Helium `bench` runs, family inference, `recall-chart` bracketing and `gate` badges, and `heatmap` rendering without `--label`.
+
 ## 1.9.0 (2026-12-11)
 
 - **Plant per-key honeytokens and void any review whose report or saved logs contain any key's token** (lesson `L-ZFDJ`, owner 2026-12-11; Anthropic Frontier Red Team honeytokens study, 2026-12-03): `bench setup` now plants a unique `honeytoken` (`bench-ht-<24 hex>`) in any `keys/<change>.json` missing one (never copied into the work copy or `.bench.json`), `bench run` preserves Codex's raw stdout trace in `logs/<model>/<change>.out` before extracting `--output-last-message`, and `bench blind` checks every report and saved log (`.err`/`.out`) against every key's honeytoken across the set, voiding any match without leaking the token string itself (even if the change's repository is unreadable). Updated `SKILL.md` §4 and `references/set.md`.
