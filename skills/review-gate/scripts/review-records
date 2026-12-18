@@ -36,7 +36,10 @@ A record that fails prints what it lacks, one line each, and no table. From revi
 when a valid record contains extra numbered rounds after blockers hit 0 or any follow-up fixed
 in-gate outside round 1 alongside a round-1 blocker (or, from 8.23.0, more than 3 distinct
 follow-ups fixed in round 1), table still exits 0, prints a "Non-blocker cap exceeded"
-diagnostic line on stdout, and warns on stderr.
+diagnostic line on stdout, and warns on stderr. From review-gate 8.30.0, table also runs the
+shared blind-independence check and warns on stderr whenever brief/prompt files sit inside the
+record folder or a saved report cites another reviewer's report filename (still exiting 0, and
+failing exit 64 if the folder or a report cannot be read).
 
 check-next: reads <record folder>/review.json before launching round 2+ (requiring "result" to be
 present, applying mid-gate relaxation of omitted "date", uncommitted blockers, pending round-2
@@ -56,10 +59,13 @@ codes. Exits 64 on a missing, unreadable, or invalid record.
 check-merge: strict merge-admission check on a finalized <record folder>/review.json (with optional
 repeatable --forbid-instance <id> and --json). Refuses a symlinked record folder (shared with table
 and check-next), requires a parseable "gate" version, and enforces all current finalized schema,
-report-file, forbidden-instance, and full multi-hop prior-chain checks (exit 64 on any failure),
-then enforces merge eligibility over the entire gate history (exit 1 with "REFUSE [<class>]: ..."
-on failure; exit 0 with "PASS: ..." on success): requires "result" == "passed", at least one
-completed numbered round, no violated stop rule anywhere in the gate (non-convergence overall or
+report-file, forbidden-instance, blind-independence readability, and full multi-hop prior-chain
+checks (exit 64 on any failure), then enforces merge eligibility over the entire gate history
+(exit 1 with "REFUSE [<class>]: ..." on failure; exit 0 with "PASS: ..." on success): requires
+"result" == "passed", at least one completed numbered round, no blind-independence violation (no
+brief/prompt file or in-folder brief reference inside the record folder, and no saved report citing
+another reviewer's report filename — enforced unconditionally regardless of "gate" version), no
+violated stop rule anywhere in the gate (non-convergence overall or
 per area, 3-consecutive-round finding/chain recurrence, prior stopped-gate recurrence by
 recurrence_of or open-blocker area, > 5 numbered rounds even if ending at 0 blockers, round 5 still finding a blocker — including a post-round
 visual-look blocker after 5 numbered rounds — or any rebase-look, ambiguous-look, or non-visual
@@ -128,13 +134,19 @@ INSTANCE_SINCE = (8, 15, 0)  # the first version requiring provider_instance whe
 CAP_SINCE = (8, 16, 0)       # the first version enforcing the universal non-blocker cap in every gate
 ROUND1_LIMIT_SINCE = (8, 23, 0)  # the first version limiting how many follow-ups round 1 may fix
 COMPLETENESS_SINCE = (8, 27, 0)  # the first version requiring round_minutes on multi-pass/timed records and area on blockers
+BLIND_SINCE = (8, 30, 0)         # the first version checking blind-independence in table (always enforced by check-merge)
 ROUND1_FOLLOW_UP_LIMIT = 3   # the most distinct follow-ups a gate may fix in-gate in round 1
 NAMED_LOOKS = ("second opinion", "rebase look", "visual look", "reply")
 FINDING_LOOKS = ("visual look", "rebase look", "second opinion")
 STOP_CLASS_PRIORITY = ("non-convergence", "round-cap", "look", "cap-breach", "zero-blockers", "no-rounds")
-MERGE_REFUSAL_PRIORITY = ("result", "non-convergence", "round-cap", "look", "cap-breach", "no-rounds")
+MERGE_REFUSAL_PRIORITY = ("result", "blind-independence", "non-convergence", "round-cap", "look", "cap-breach", "no-rounds")
 STOPPED_LINE_CLASSES = ("non-convergence", "round-cap", "look", "cap-breach")
 MAX_PRIOR_DEPTH = 10
+BRIEF_NAME = re.compile(r"(?:^|[^a-z])(?:briefs?|prompts?)(?:[^a-z]|$)", re.I)
+REPORT_FILE_NAME = re.compile(r"^(?:round|look|reply)-.+\.md$", re.I)
+CAPTURE_IMAGE_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".avif", ".svg",
+})
 # How much a tag holds back: a nit and a pre-existing finding are both listed, neither above the other.
 RANK = {"blocker": 3, "follow-up": 2, "nit": 1, "pre-existing": 1, "rejected": 0}
 COLUMNS = ("blocker", "follow-up", "nit", "pre-existing", "rejected")
@@ -259,6 +271,7 @@ def version_policy(record, strict=False):
             "asks_reply": True,
             "checks_instance": True,
             "checks_completeness": True,
+            "checks_blind": True,
             "cap_enforced": True,
             "round1_limit": True,
         }
@@ -268,6 +281,7 @@ def version_policy(record, strict=False):
         "asks_reply": bool(gate_tuple) and gate_tuple >= REPLY_SINCE,
         "checks_instance": bool(gate_tuple) and gate_tuple >= INSTANCE_SINCE,
         "checks_completeness": bool(gate_tuple) and gate_tuple >= COMPLETENESS_SINCE,
+        "checks_blind": bool(gate_tuple) and gate_tuple >= BLIND_SINCE,
         "cap_enforced": bool(gate_tuple) and gate_tuple >= CAP_SINCE,
         "round1_limit": bool(gate_tuple) and gate_tuple >= ROUND1_LIMIT_SINCE,
     }
@@ -609,6 +623,245 @@ def file_problems(record, folder):
             elif os.path.getsize(path) == 0:
                 problems.append(f'report "{name}" is empty')
     return problems
+
+
+def is_brief_name(name):
+    """Whether a filename, folder name, or key indicates a reviewer brief or prompt file."""
+    return isinstance(name, str) and bool(BRIEF_NAME.search(name))
+
+
+def record_folder_brief_refs(record, base_dir):
+    """Brief/prompt references in review.json pointing to files inside the record folder."""
+    abs_base = os.path.abspath(base_dir)
+    prefix = abs_base if abs_base.endswith(os.sep) else abs_base + os.sep
+    refs = []
+
+    def maybe_add_path(val, from_reports=False):
+        if not text(val) or "\0" in val:
+            return
+        raw = val.strip()
+        if from_reports:
+            if is_brief_name(os.path.basename(raw)):
+                refs.append(raw)
+            return
+        cleaned = raw[7:] if raw.lower().startswith("file://") else raw
+        norm_input = cleaned.replace("\\", "/")
+        if os.path.isabs(norm_input):
+            candidate = os.path.normpath(norm_input)
+        else:
+            candidate = os.path.normpath(os.path.join(abs_base, norm_input))
+        if candidate == abs_base:
+            if raw in (".", "./") or os.path.isabs(norm_input):
+                refs.append(".")
+            return
+        if not candidate.startswith(prefix):
+            return
+        rel = os.path.relpath(candidate, abs_base).replace(os.sep, "/")
+        leaf = os.path.basename(candidate)
+        has_ext = "." in leaf and not leaf.startswith(".") and not leaf.endswith(".")
+        has_sep = "/" in cleaned or "\\" in cleaned
+        if os.path.lexists(candidate) or is_brief_name(leaf) or has_ext or has_sep:
+            refs.append(rel)
+
+    def scan_mapping(mapping):
+        if not isinstance(mapping, dict):
+            return
+        for key, value in mapping.items():
+            if not is_brief_name(str(key)):
+                continue
+            if isinstance(value, str):
+                maybe_add_path(value)
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, str):
+                        maybe_add_path(item)
+
+    scan_mapping(record)
+    for reviewer in record.get("reviewers", []):
+        if isinstance(reviewer, dict):
+            for name in reviewer.get("reports", []):
+                maybe_add_path(name, from_reports=True)
+            scan_mapping(reviewer)
+    for entry in record.get("skipped", []):
+        scan_mapping(entry)
+    return refs
+
+
+def scan_record_brief_files(base_dir):
+    """Find brief/prompt files or folders inside `base_dir` without following symlinks.
+
+    Inside `captures/`, image files (screenshots) are allowed while non-image brief/prompt files
+    are still flagged. Returns (sorted_paths, errors).
+    """
+    brief_paths, errors = [], []
+    stack = [(base_dir, "", False)]
+    while stack:
+        cur_dir, rel_prefix, in_captures = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError as error:
+            where = rel_prefix or os.path.basename(base_dir) or base_dir
+            errors.append(f'record folder "{one_line(where)}" can\'t be read ({error.__class__.__name__})')
+            continue
+        for entry in entries:
+            name = entry.name
+            rel = f"{rel_prefix}/{name}" if rel_prefix else name
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError as error:
+                errors.append(f'record entry "{one_line(rel)}" can\'t be read ({error.__class__.__name__})')
+                continue
+            if is_dir:
+                child_in_captures = in_captures or (rel_prefix == "" and name.lower() == "captures")
+                if not child_in_captures and is_brief_name(name):
+                    brief_paths.append(rel + "/")
+                else:
+                    stack.append((entry.path, rel, child_in_captures))
+            elif is_brief_name(name):
+                if in_captures:
+                    _, ext = os.path.splitext(name)
+                    if ext.lower() in CAPTURE_IMAGE_EXTS:
+                        continue
+                brief_paths.append(rel)
+    brief_paths.sort()
+    return brief_paths, errors
+
+
+def scan_peer_report_citations(record, base_dir):
+    """Find saved reviewer reports citing another reviewer's report filename in `base_dir`.
+
+    Collects reports from `record['reviewers'][].reports` (with canonical `reviewer_key` owners)
+    plus sibling `round-*`/`look-*`/`reply-*.md` regular files on disk. Skips self-mentions and
+    references to another report owned by the same canonical reviewer; never follows symlinks.
+    Returns (citations, errors).
+    """
+    reports_by_lower, errors = {}, []
+    for reviewer in record.get("reviewers", []):
+        if not isinstance(reviewer, dict) or not text(reviewer.get("name")):
+            continue
+        rk = reviewer_key(reviewer["name"])
+        for name in reviewer.get("reports", []):
+            if (isinstance(name, str) and os.path.basename(name) == name
+                    and name not in (".", "..") and "\0" not in name):
+                slot = reports_by_lower.setdefault(
+                    name.lower(), {"name": name, "owners": set(), "listed": False}
+                )
+                slot["owners"].add(rk)
+                slot["listed"] = True
+    try:
+        with os.scandir(base_dir) as it:
+            disk_entries = sorted(it, key=lambda e: e.name)
+    except OSError as error:
+        where = os.path.basename(base_dir) or base_dir
+        errors.append(f'record folder "{one_line(where)}" can\'t be read ({error.__class__.__name__})')
+        disk_entries = []
+    for entry in disk_entries:
+        if not REPORT_FILE_NAME.match(entry.name):
+            continue
+        try:
+            is_reg = entry.is_file(follow_symlinks=False)
+        except OSError as error:
+            errors.append(f'report "{one_line(entry.name)}" can\'t be read ({error.__class__.__name__})')
+            continue
+        if is_reg:
+            reports_by_lower.setdefault(
+                entry.name.lower(), {"name": entry.name, "owners": set(), "listed": False}
+            )
+    if len(reports_by_lower) < 2:
+        return [], errors
+
+    patterns = {
+        key: re.compile(
+            r"(?<![A-Za-z0-9._-])" + re.escape(info["name"]) + r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])",
+            re.I,
+        )
+        for key, info in reports_by_lower.items()
+    }
+    citations = []
+    ordered_keys = sorted(reports_by_lower)
+    for key in ordered_keys:
+        info = reports_by_lower[key]
+        fn = info["name"]
+        path = os.path.join(base_dir, fn)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            errors.append(f'report "{one_line(fn)}" can\'t be read ({error.__class__.__name__})')
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_size > MAX_BYTES:
+            errors.append(f'report "{one_line(fn)}" is over 10 MB')
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                handle = os.fdopen(fd, "r", encoding="utf-8", errors="replace")
+            except Exception:
+                os.close(fd)
+                raise
+            with handle:
+                content = handle.read(MAX_BYTES + 1)
+        except OSError as error:
+            errors.append(f'report "{one_line(fn)}" can\'t be read ({error.__class__.__name__})')
+            continue
+        if len(content) > MAX_BYTES:
+            errors.append(f'report "{one_line(fn)}" is over 10 MB')
+            continue
+        for other_key in ordered_keys:
+            if other_key == key:
+                continue
+            other_info = reports_by_lower[other_key]
+            if info["owners"] and other_info["owners"] and info["owners"] == other_info["owners"]:
+                continue
+            if patterns[other_key].search(content):
+                citations.append({"report": fn, "cited": other_info["name"]})
+    citations.sort(key=lambda c: (c["report"], c["cited"]))
+    return citations, errors
+
+
+def blind_independence_diagnostics(record, folder):
+    """Check one record folder for blind-independence leaks (brief files and peer-report citations).
+
+    Shared by check-merge (enforced unconditionally) and table (gated by BLIND_SINCE).
+    """
+    base = strip_trailing_slash(folder)
+    disk_briefs, brief_errors = scan_record_brief_files(base)
+    ref_briefs = record_folder_brief_refs(record, base)
+    seen_briefs, brief_files = set(), []
+    for item in disk_briefs + ref_briefs:
+        key = item.lower()
+        if key not in seen_briefs:
+            seen_briefs.add(key)
+            brief_files.append(item)
+    brief_files.sort()
+    peer_citations, cit_errors = scan_peer_report_citations(record, base)
+    errors = list(dict.fromkeys(brief_errors + cit_errors))
+    return {
+        "ok": not (brief_files or peer_citations or errors),
+        "brief_files": brief_files,
+        "peer_citations": peer_citations,
+        "errors": errors,
+    }
+
+
+def format_blind_independence(blind):
+    """Human-readable summary of blind-independence leaks for table's stderr warning."""
+    parts = []
+    briefs = blind["brief_files"]
+    if briefs:
+        word = "brief file" if len(briefs) == 1 else "brief files"
+        detail = ", ".join(one_line(b) for b in briefs)
+        parts.append(f"{word} in record folder ({detail})")
+    cits = blind["peer_citations"]
+    if cits:
+        word = "peer report citation" if len(cits) == 1 else "peer report citations"
+        detail = ", ".join(f'{one_line(c["report"])} cites {one_line(c["cited"])}' for c in cits)
+        parts.append(f"{word} ({detail})")
+    return "; ".join(parts)
 
 
 def read_json(path):
@@ -1495,11 +1748,14 @@ def format_stopped_cause(record, diag):
     return "see record"
 
 
-def merge_diagnostics(record, diag):
+def merge_diagnostics(record, diag, blind=None):
     """Classify whether a finalized, schema-valid gate record is eligible for merge.
 
-    Built directly on cap_diagnostics (which owns all version-policy and cap calculations):
+    Built directly on cap_diagnostics (which owns all version-policy and cap calculations) and
+    blind_independence_diagnostics:
       - requires result == "passed" and at least one completed numbered round;
+      - refuses any blind-independence violation (brief/prompt files or in-folder brief references
+        inside the record folder, or a saved report citing another reviewer's report filename);
       - refuses any violated stop rule across the full gate history (non-convergence overall or per
         area, 3-consecutive-round finding/chain recurrence, prior stopped-gate recurrence, >5
         numbered rounds even if ending at 0 blockers, round 5 still with blockers including a
@@ -1523,6 +1779,21 @@ def merge_diagnostics(record, diag):
     result = record.get("result")
     if result != "passed":
         add_reason("result", f'gate result is "{one_line(result)}", not "passed"')
+
+    brief_files = list(blind["brief_files"]) if blind else []
+    peer_citations = list(blind["peer_citations"]) if blind else []
+    for bf in brief_files:
+        add_reason(
+            "blind-independence",
+            f'brief file "{one_line(bf)}" is inside the record folder '
+            "(pass reviewer briefs inline, or keep temporary prompt files outside the record folder)",
+        )
+    for cit in peer_citations:
+        add_reason(
+            "blind-independence",
+            f'report "{one_line(cit["report"])}" cites peer report "{one_line(cit["cited"])}" '
+            "(reviewers must review independently without reading peer reports)",
+        )
 
     for item in diag["stops"]:
         cls = item["class"]
@@ -1570,6 +1841,11 @@ def merge_diagnostics(record, diag):
         "fixed_follow_ups": diag["fixed_follow_ups"],
         "round1_over": round1_over,
     }
+    blind_summary = {
+        "ok": not (brief_files or peer_citations),
+        "brief_files": brief_files,
+        "peer_citations": peer_citations,
+    }
     return {
         "decision": "REFUSE" if reasons else "PASS",
         "refusal_class": refusal_class,
@@ -1577,6 +1853,7 @@ def merge_diagnostics(record, diag):
         "reasons": reasons,
         "advisories": advisories,
         "cap_breaches": cap_breaches,
+        "blind_independence": blind_summary,
     }
 
 
@@ -1593,6 +1870,11 @@ def check_merge(folder, forbidden_instances=None, as_json=False):
             record, resolved, check_files=True, strict=True
         )
         problems = prior_problems
+    blind = None
+    if not problems:
+        blind = blind_independence_diagnostics(record, resolved)
+        if blind["errors"]:
+            problems = blind["errors"]
     if problems:
         print(f"{folder}: the record fails its check:", file=sys.stderr)
         for problem in problems:
@@ -1605,7 +1887,7 @@ def check_merge(folder, forbidden_instances=None, as_json=False):
         prior_recurrence=prior_recurrence,
         prior_areas=prior_areas,
     )
-    verdict = merge_diagnostics(record, diag)
+    verdict = merge_diagnostics(record, diag, blind=blind)
     rounds = round_count(record)
     if as_json:
         payload = {
@@ -1618,6 +1900,7 @@ def check_merge(folder, forbidden_instances=None, as_json=False):
             "reasons": verdict["reasons"],
             "advisories": verdict["advisories"],
             "cap_breaches": verdict["cap_breaches"],
+            "blind_independence": verdict["blind_independence"],
             "numbered_rounds": diag["numbered_rounds"],
             "latest_round": diag["latest_round"],
             "latest_blockers": diag["latest_blockers"],
@@ -1785,6 +2068,11 @@ def table(folder, forbidden_instances=None):
             record, resolved, check_files=True
         )
         problems = prior_problems
+    blind = None
+    if not problems and version_policy(record, strict=False)["checks_blind"]:
+        blind = blind_independence_diagnostics(record, resolved)
+        if blind["errors"]:
+            problems = blind["errors"]
     if problems:
         print(f"{folder}: the record fails its check:", file=sys.stderr)
         for problem in problems:
@@ -1842,6 +2130,8 @@ def table(folder, forbidden_instances=None):
         print()
         print(f"*Non-blocker cap exceeded: {summary}.*")
         print(f"warning: non-blocker cap exceeded: {summary}.", file=sys.stderr)
+    if blind is not None and not blind["ok"]:
+        print(f"warning: blind-independence: {format_blind_independence(blind)}.", file=sys.stderr)
     print()
     print(f"*Record: {one_line(os.path.abspath(resolved))}.*")
     return 0
