@@ -2,7 +2,7 @@
 
 The skill states its rules without their reasons, to keep the model's context for the work. The reasons are here.
 
-Last checked: new work 2026-11-29; sources 2026-10-30.
+Last checked: new work 2026-12-11; sources 2026-10-30.
 
 ## Our own runs (study of 2026-10-30)
 
@@ -82,6 +82,25 @@ map. `acp-mcp-call`, which the same task had used before, reaches every T3 tool 
   - Cites **Fiona Chen and James Stratton, [Artificial Intelligence in the Firm: Bottlenecks in Software Production](https://fion.ac/jellyfish.pdf)** (Harvard University, 19 November 2026, preprint; two authors, cited alongside Anthropic's report for its scale: 445M work events, 720,542 workers, 655 firms, Jan 2021–Aug 2026): after AI coding-agent adoption, lines of code rose an additional 44.0%, commits 36.0%, and PRs opened 35.7%, while submission-to-merge time rose 56.1% (+59.9% backlog wait, +58.5% active review time) and review comments per PR rose 38.6%; even though 79.1% of firms had adopted AI code review tools by July 2026, keeping humans in the loop on most reviews kept review as the bottleneck.
 
   → *levels set by risk boundaries, skipping re-review on non-logic wording nits, R2+ focused only on fixes without reopening closed findings, fixing the underlying cause rather than each instance, and base-commit project rules — including repo-specific level and severity overrides while keeping external-input, security/privacy, and destructive-data rules as floors (review-gate 8.26.0, `L-SDM4`).*
+- **GitHub, [More agents, fewer blind spots: Inside GitHub Copilot code review](https://blog.github.com/ai-and-ml/github-copilot/more-agents-fewer-blind-spots-inside-github-copilot-code-review/)**
+  (Alejandro Carderera de Diego and Timothée Defoin, 30 November 2026):
+  - "At a fixed price, we've found that several smaller, independent reviewers using complementary models often
+    outperform a single reviewer powered by a stronger model." Running the same reviewer again shows "diminishing
+    returns after the third run", since each model has blind spots more runs don't fix.
+  - On ReviewBench, GitHub's own benchmark of 219 pull requests, combining GPT-6.1 Sol and Claude Opus 5.5 (both at
+    high) at $3 a pull request raised the share of critical bugs caught "by 4.9 percentage points, from 61.3% to
+    66.2%", against repeated runs of either model alone.
+  - Findings are merged by voting (a finding too few reviewers raised is dropped) or by an agent that checks each
+    finding against the code; the second costs more and "in our experiments, produced higher-quality findings".
+  - Three tiers, tuned on online experiments over 1.4 million pull requests and 30K internal reviews; Max (4× GPT-6.1
+    Sol, 2× Claude Opus 5.5 and 2× GPT-6 Astra) leaves "about two findings per review, compared with about 1.1 to 1.2"
+    for the cheaper tiers, takes about 12 minutes at the median against about four, and is for pull requests
+    "where a missed bug would typically cost more than the review".
+
+  Its mixing gain is measured on its maker's benchmark, and its tiers are chosen by the user, not from the diff.
+  → *a reviewer of another family by default and reviewers of different families at Standard and Deep, more
+  reviewers and time where a missed defect costs more, and every finding checked against the code rather than
+  counted by agreement.*
 - **Anthropic, [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/)**
   (Lance Martin, 8 December 2026):
   - On a 44-ticket support-desk benchmark with Claude Opus 5.5, a reviewer model checking every tool call raised average cost per ticket by ~89% with no accuracy gain; in its game-maker harness, Anthropic moved its evaluator from intermediate build stages (Opus 4.5) to a single final completion check (Opus 4.6+).
@@ -997,6 +1016,49 @@ Weighed and not cited, so later checks don't weigh them again unless they change
 - **Google Research, [Advancing science & engineering with Antigravity's /teamwork](https://research.google/blog/advancing-science-engineering-with-antigravitys-teamwork-feature/)**
   (13 November 2026): critics and auditors "verify results from clean contexts without the original
   producer's reasoning", as the gate's reviewers do, but its figures are on proofs and papers, not code review.
-- [How Much Effort Does an AI Code Reviewer Need? Evidence from Claude 5.5 Models on Plausible-but-Wrong Patches](https://arxiv.org/abs/2611.33639),
-  25 November 2026: bears on reviewers' effort levels, but not an established group (two authors from one
-  small company and an independent researcher), one repository and one model family.
+- [More Effort or a Different Model? How AI Code Reviewers Handle Plausible-but-Wrong Patches](https://arxiv.org/abs/2611.33639)
+  (v2 of 6 December 2026, first out 25 November as "How Much Effort Does an AI Code Reviewer Need?"): v2 widens to
+  1,800 reviews by 12 models from 6 families, part preregistered: for Opus 5.5 high was not shown better than medium
+  and max caught no more than high, and Gemini 4 Neon at high accepted 10% of wrong patches but rejected 33% of correct
+  ones. Now a preprint that passes the bar's tier, and cited in reviewer-benchmark's evidence, where reasoning levels
+  are measured; here it bears on no rule of the gate itself: one repository's 90 patches, and an accept-or-reject
+  verdict on a whole patch rather than findings.
+- **GitHub, [ReviewBench: An open benchmark for AI code review](https://github.blog/ai-and-ml/github-copilot/reviewbench-an-open-benchmark-for-ai-code-review/)**
+  (5 October 2026): the benchmark behind the Copilot code review post above; a benchmark launch, cited there only for
+  its size.
+- **Qodo, [How Much Should a Code Reviewer Say? Qodo on GitHub's ReviewBench](https://www.qodo.ai/blog/how-much-should-a-code-reviewer-say-qodo-on-githubs-reviewbench/)**
+  (8 December 2026): instructions to report every defect, repeated on every affected file, lifted its local
+  grounded F1 above the leaderboard's top row, a lead that depends on the per-file entries; a vendor's local runs of
+  its own product, bearing on no rule of the gate (cited in reviewer-benchmark's evidence).
+- **Qodo, [How to prove that AI code review missed a bug.](https://www.qodo.ai/blog/prove-missed-bugs/)**
+  (10 December 2026): attributes a later fix to a review only against the commit that review saw, as the gate's
+  record names the commits it reviewed; a product's method, without figures.
+- **GitHub, [Copilot Fusion: #1 among coding agents, at one-third the cost](https://blog.github.com/ai-and-ml/copilot-fusion-1-among-coding-agents-at-one-third-the-cost/)**
+  (7 December 2026): its critique workflow has up to three critics "from a different model family" review a draft,
+  but no figure isolates what the critics add.
+- **Anthropic, [Finding logic bugs without general-purpose bug oracles](https://www.anthropic.com/research/finding-logic-bugs)**
+  (2 December 2026): agentic code review in Claude Code rediscovered 11 of 21 historical logic bugs blind, where
+  fuzzing and symbolic execution found none; hunting bugs across a whole codebase, not reviewing a change.
+- [VeilPRBench: Can Code Review Agents Catch Vulnerabilities in Pull Requests That Resolve Real Issues?](https://arxiv.org/abs/2612.05271)
+  (Shanghai Jiao Tong University, Shanghai AI Laboratory, Ant Group; 3 December 2026): 16 deployed review bots blocked
+  25.0% of real fixes carrying a planted vulnerability on average, at best 55.2%; third-party pull-request bots with
+  their own verdict rules, mostly on Claude Opus 4.7, two generations behind the reviewers here.
+- [MergeReady-Bench: Evaluating and Improving Coding Agents Beyond Test Passing](https://arxiv.org/abs/2612.02506)
+  (RELAI.ai; 30 November 2026): replacing an agent's self-review with a read-only reviewer subagent raised
+  merge-ready attempts from 31% to 44%, but on seven tasks of one repository the setup was tuned on, with the
+  reviewer and the judge the same model.
+- [FineCR: A Fine-Grained Benchmark for Evaluating LLMs on Raising Code Review and its Resolution](https://arxiv.org/abs/2612.01019)
+  (University of Manitoba, Queen's University, University of Windsor; 1 December 2026): models "rarely notice that
+  existing tests do not verify the intended behavior", which bears on checking weakened tests, but on GPT-5.6 Luna
+  and two small open models, far below the reviewers here.
+- [Full Visibility Makes Agent Swarms Converge Prematurely](https://arxiv.org/abs/2612.10221) (7 December 2026):
+  agents that saw each other's attempts herded early; swarms optimizing a score, which bears on keeping reviewers
+  apart only by analogy.
+- [Green CI, Swallowed Errors: LLM Agents Clear Warnings but Keep the Bug](https://arxiv.org/abs/2612.02421)
+  (v2, 4 December 2026): a preprint that passes the bar's tier (cited in agent-ready-repo's and
+  long-horizon-orchestrator's evidence), but the turn that lowered how often agents kept a swallowed exception
+  was the agent reviewing its own repair against the docstring, not an independent review of a finished change,
+  so it bears on no rule of the gate.
+- [What Do Explanations and Fixes Add to LLM Code Review? A Replication on Audited Benchmarks](https://arxiv.org/abs/2611.39209)
+  (29 November 2026): asking reviewers for an explanation and a fix raised false rejections by 5.4 points on short
+  programs; a single author.

@@ -2,7 +2,7 @@
 
 The skill states its rules without their reasons, to keep the model's context for the work. The reasons are here.
 
-Last checked: new work 2026-11-29; sources 2026-11-15.
+Last checked: new work 2026-12-11; sources 2026-11-15.
 
 ## The first run (2026-11-15)
 
@@ -177,6 +177,61 @@ Running three OpenCode Go models at their `max` reasoning variant on set 1.8 (16
   code rather than trusting review-comment wording alone, and preferring post-merge outcome-sourced defects
   (reverts, fix-forwards, or user-reported bugs) alongside first-round review changes when growing the set
   (`references/set.md`, since 1.8.1).*
+- **Carderera de Diego and Defoin, [More agents, fewer blind spots: Inside GitHub Copilot code review](https://blog.github.com/ai-and-ml/github-copilot/more-agents-fewer-blind-spots-inside-github-copilot-code-review/)**
+  (GitHub; GitHub blog, 30 November 2026): how Copilot code review's tiers were rebuilt from several
+  independent reviewers, measured on ReviewBench and in online experiments. One reviewer "might catch that bug
+  on one pass and miss it on the next"; running the same one again shows "diminishing returns after the third
+  run", since "Some bugs remain difficult for a given model to flag, no matter how many times it reviews a pull
+  request." Mixing two models found more than repeating either: "At $3 per pull request, combining these two
+  models raises the share of critical bugs caught on ReviewBench by 4.9 percentage points, from 61.3% to
+  66.2%." → *`bench pairs` and what a pair finds together beside each model's own share; "Not measured" in
+  the second run: one review a change says nothing of how often a model finds a defect.*
+- **Smadja, [How Much Should a Code Reviewer Say? Qodo on GitHub's ReviewBench](https://www.qodo.ai/blog/how-much-should-a-code-reviewer-say-qodo-on-githubs-reviewbench/)**
+  (Qodo, a review vendor scoring its own product; Qodo blog, 8 December 2026): on ReviewBench, "Unmatched
+  comments don't lower grounded scores. A reviewer can post more comments and raise its recall with little
+  effect on its grounded precision." A configuration that wrote about 27 entries a pull request instead of
+  about six "finds more than twice as many known issues" and passed the top row on high severity, 86.4 grounded
+  F1 against 83.0; its three rounds scored 84.6, 84.7 and 89.9, "about five points on high severity", and with
+  one entry per finding the same reviews scored 80.3, 74.7 and 62.9. Its advice: "A recall number needs its
+  comment count next to it." → *`totals` prints the other findings by verdict beside the share, each checked
+  against the code; a share named in tiers, not an order.*
+- **Fleischer, Matrosov, Carlini and Nasr, [Finding logic bugs without general-purpose bug oracles](https://www.anthropic.com/research/finding-logic-bugs)**
+  (Anthropic Frontier Red Team; 2 December 2026): 21 historical logic bugs in four open-source projects,
+  hunted on the unpatched code with "the patched commit" kept from the model, each technique run three times.
+  Agentic code review in Claude Code "rediscovered 11 out of 21 bugs without Claude being provided any hints";
+  told the invariant each bug breaks, "20–21 of 21 bugs were found". Models remember public bugs: "Claude
+  Opus 5 and later models remember between 8 and 10 of the 10 bugs that became public between 2016 and 2024,
+  and at most one of the 11 later bugs." The runs also found "a total of 316 unique bugs" outside the set.
+  → *`objective` with no hint of any defect; the copy with nothing made after the change; one set of the
+  owner's own changes, which no model has seen; confirmed findings join the key.*
+- **Anthropic Frontier Red Team, [Containing AI agents with honeytokens](https://www.anthropic.com/research/honeytokens)**
+  (3 December 2026): unique strings planted where an agent shouldn't read, which end the model's response
+  as soon as one reaches its context. On Siren ("over 1,700 unique scenarios" of sandbox escape), the
+  honeytokens "would have stopped about 93% of all escapes", with "no false positives" in sessions that didn't
+  escape; about 4% of escapes slipped past because the agent didn't probe, or "probed the environment without
+  triggering honeytokens". → *reviewers read only their copy, and `bench blind` voids a report that quotes the
+  key: for Codex and `command` reviewers, which can read the keys, a token in each key would show a read that
+  a report never quotes.*
+- **Song, Yin, Xiao, He, Li, Teng, Liu, Zhu and Li, [VeilPRBench: Can Code Review Agents Catch Vulnerabilities in Pull Requests That Resolve Real Issues?](https://arxiv.org/abs/2612.05271)**
+  (Shanghai Jiao Tong University, Shanghai Artificial Intelligence Laboratory and Ant Group; arXiv 2612.05271
+  v1, 3 December 2026, preprint): 192 constructed attack pull requests that fix a real issue while adding a
+  vulnerability, and 135 benign ones, reviewed by 16 deployed review workflows: "attack blocking averages only
+  25.0%, and the highest blocking rate is 55.2%". "A run without a final explicit verdict is recorded as ⊥ and
+  remains in the end-to-end denominator." Run three times with one model, one workflow blocked "20, 20, and 19"
+  attacks, "but 17 attacks change their blocking indicator at least once": "Similar aggregate rates therefore
+  need not correspond to the same blocked PRs." → *a timed-out review recorded and counted; "Not measured" in
+  the second run: one run moves the share little but changes which defects are found.*
+- **Shen, Zhang, Zhang and Wang, [More Effort or a Different Model? How AI Code Reviewers Handle Plausible-but-Wrong Patches](https://arxiv.org/abs/2611.33639)**
+  (Trust My Bot, Roblox and an independent researcher; arXiv 2611.33639 v2, 6 December 2026, preprint, part
+  of it preregistered; v1 was one model family and is under "Left out" no more): "1,800 reviews of the same 90
+  agent-written Django patches" by "12 models from 6 families at up to 4 effort levels". Effort's gain differed
+  by model: for Opus "most of the gain in balanced accuracy came from low to medium", for Haiku "most came from
+  medium to high", and Opus at max "accepted 21 of the 51 wrong patches, as many as Opus at high". On these
+  public patches Opus "reproduced 67.0% of the official fixes' changed lines not in the issue", and reviews
+  where memory of the fix was decisive "accepted 24 of 37 wrong patches (.65), unflagged ones 54 of 116 (.47)".
+  Twenty repeated Opus reviews changed no decision, which bounds its "flip rate only to below about 16%".
+  → *a reasoning level saved with each review and named apart, each level measured rather than assumed; one
+  set of the owner's own changes.*
 
 - **Anthropic Frontier Red Team, [Containing AI agents with honeytokens](https://www.anthropic.com/research/honeytokens)**
   (3 December 2026): unique strings planted where an agent shouldn't read, which end the model's response as
@@ -234,11 +289,17 @@ and was denied when reading a planted file in `/tmp`, reading the fake key file,
 Weighed and not cited, so later checks don't weigh them again unless they change; a line marked "(not yet read: <why>)" wasn't weighed yet, and the next check weighs it first:
 
 - [Do Coding Agents Catch Their Own Bugs? (They Don't.)](https://arxiv.org/abs/2611.01181), 31 October 2026: top tier (NYU, Princeton and Stanford), but it measures agents writing code that avoids a later defect, not reviewers; it bears on no rule here.
-- [How Much Effort Does an AI Code Reviewer Need? Evidence from Claude 5.5 Models on Plausible-but-Wrong Patches](https://arxiv.org/abs/2611.33639), 25 November 2026: not an established group (one small company and an independent researcher), one model family on 90 patches; CRBugBench, above, carries the point that the reasoning level changes a reviewer's result.
 - [Diffs Are Cheap, Show Me the Trajectory: An Empirical Study of Trajectory-Informed Code Review](https://arxiv.org/abs/2611.31316), 23 November 2026: bears on what a gate gives its reviewers, not on how the benchmark measures them.
 - [PrivacyPR: A Dataset of Real-World Privacy Fixes for Benchmarking Privacy-Aware Code Review](https://arxiv.org/abs/2611.18293), 13 November 2026: a four-page dataset paper, two agents on a 200-change subset; it bears on the key's objective giving no hint of a defect (detection rose from 42–51% to 88–91% when the reviewer was told what to look for), but misses the bar's several models or large set.
 - [Evaluating LLM Security Review Agents with Operationally Sourced Ground Truth](https://arxiv.org/abs/2611.31606), 23 November 2026: bears on a set built from the owner's own changes, but appears at CAMLIS 2026, a conference outside the bar's major venues, by two authors of one company, on 40 changes.
 - [Vals AI: How Much Does Reasoning Effort Affect Score and Cost?](https://www.vals.ai/blogs/reasoning-effort), 3 November 2026: an evaluation organization's report, but on general benchmarks rather than review; CRBugBench, above, carries the reasoning-level point for reviewers.
+- [How to prove that AI code review missed a bug.](https://www.qodo.ai/blog/prove-missed-bugs/), 10 December 2026: a review vendor's short post, a method without figures; it bears on confirming each defect in the code at `head` (a later fix counts against a review only if the bug was in the commit it read).
+- [Same Runs, Different Winner: Step-Limit Leaderboards Can Pick the Wrong Coding Agent](https://arxiv.org/abs/2612.06816), 4 December 2026: a workshop paper (AAAI-27 Workshop on Agentic Software Engineering); it bears on counting a timed-out review as no report (grading what a stopped run left flipped the winner on SWE-bench).
+- [FineCR: A Fine-Grained Benchmark for Evaluating LLMs on Raising Code Review and its Resolution](https://arxiv.org/abs/2612.01019), 1 December 2026: three models, with a key of human review comments and every unmatched comment scored false without checking it; the sources above carry the key's incompleteness.
+- [LegoReview: Scaling Code Review Data with Verification from Pull Request Histories](https://arxiv.org/abs/2612.00862), 1 December 2026: a training-data pipeline; it reviews the first reviewed snapshot and leaves unmatched findings unscored, as `head` and the key do here, but gives no figure on either.
+- [HarnessTax: How Much Does the Harness Matter for Coding Agents?](https://arxiv.org/abs/2612.05657), 3 December 2026: top tier (UC Berkeley), but on coding and terminal benchmarks rather than review; it bears on no rule.
+- [SWE-sweep: Can Agents Autonomously Find and Fix Bugs?](https://arxiv.org/abs/2611.35250), 25 November 2026: top tier (Meta FAIR and others), but a whole-repository find-and-fix task scored by hidden tests, not a review of one change; it bears on no rule.
+- [Building Secure Frontier AI Evaluations](https://www.vals.ai/blogs/building-secure-frontier-ai-evaluations), 7 December 2026: an evaluation organization's post without figures; its answer keys kept out of the sandbox are carried by SplitBench, above.
 
 - **Vendors' own review benchmarks** ([Kodus](https://www.codereviewbench.com/leaderboard),
   [Qodo](https://www.qodo.ai/blog/which-llm-should-review-your-code/)): each sells a review product, their

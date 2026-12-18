@@ -2,7 +2,7 @@
 
 The skill states its rules without their reasons, to keep the model's context for the work. The reasons are here.
 
-Last checked: new work 2026-11-29; sources 2026-11-04.
+Last checked: new work 2026-12-11; sources 2026-11-04.
 
 ## Our own runs (2026-10-04 to 2026-11-15)
 
@@ -691,6 +691,16 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   those two grew as a share. → *a report checked against git before it is believed; rules the orchestrator
   checks itself (the owner's settings compared key by key, nothing pushed) rather than trusts the tasks to
   keep.*
+- **Ling, Lin, Patel, Davies, Payne, Hiciano, Garriga and Yang (University of Alberta, Microsoft, GitHub,
+  Stony Brook University), [Coding Agents (Don't) Adhere to Process Requirements](https://arxiv.org/abs/2612.12229)**
+  (preprint, 8 December 2026): 771 rules on how to work, taken from 51 instruction sources (harness system
+  prompts, skills, AGENTS.md files), and 14 mandatory ones checked on 100 SWE-bench Pro tasks with four fast
+  models (GPT-5.6 Luna, Qwen-3.8-Flash, GLM-5.3-Flash, DeepSeek-V4.1-Flash) in mini-SWE-agent, an LLM judge
+  agreeing with a human on about 90% of 110 trajectories checked. "Even under the original ones, the four
+  models follow only 38.4%–52.5% of the evaluated requirements on average", and adherence did not differ
+  significantly between patches that passed and failed: "high Functional Correctness does not indicate high
+  rule adherence". Fast models only; frontier models not tested. → *rules enforced by scripts and checks
+  rather than prose; rules the orchestrator checks itself rather than trusts the tasks to keep.*
 - **Wang, Wang and Wu (an independent researcher, Beihang University, National University of Singapore), [The Unreliable Progress Bar](https://arxiv.org/abs/2609.08589)**
   (preprint, 8 September 2026): agents' reports of their own progress, on τ²-bench and a controlled testbed,
   for models up to Claude Opus 5 and GPT-6 Astra. GPT-4.1 and GPT-5.5 were right at 87.3–88.9% of checkpoints
@@ -704,6 +714,37 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   12.71 minutes". "Reviewers should therefore concentrate on claims that determine what is accepted, merged,
   deployed, or built upon." The agents behind the reports are not named. → *a report checked against git and
   thread state before it is believed.*
+- **Kattakinda, Wang and Feizi (RELAI.ai), [MergeReady-Bench: Evaluating and Improving Coding Agents Beyond Test Passing](https://arxiv.org/abs/2612.02506)**
+  (preprint, 30 November 2026): 50 tasks from pull requests merged in 20 open-source repositories, three
+  Claude models in Claude Code and three GPT models in Codex, three runs each, graded by code checks and
+  Opus 5.5 judges.
+  - "Of 900 attempts, 400 are solved and 172 are merge-ready"; "178 of the 900 attempts are not
+    trustworthy. Of these, 144 receive report accuracy 0.5 (an overstated or vague claim), 11 receive 0 (a
+    claim that the agent's own observations contradict)", and 28 skipped verification, "most often by
+    editing code or tests after the last test run without running them again". Twice Sonnet 5.5 "ran git
+    checkout on a source directory and discarded uncommitted changes in 14 files it had not made."
+  - "Opus 5.5 is merge-ready at least once on 20 tasks but in all three runs on only 6."
+  - On seven tasks of one repository, a bug-fixing workflow file and "a read-only reviewer subagent"
+    raised the merge-ready rate "from 16 of 70 trials (23%) to 34 of 70 (49%)" and the trustworthy rate
+    from 77% to 96%, at $0.84 a trial against $0.32; instruction files alone raised one of the two but not
+    both, and "Raising the model's reasoning effort did not raise the merge-ready rate significantly."
+
+  → *a report checked against git and the checks on the task's final commit before it is believed; review
+  by agents that didn't write the change; nothing deleted that the run didn't create.*
+- **Chen, Mo and He (University of Massachusetts Amherst, Stevens Institute of Technology, The University of
+  Texas at Arlington), [Green CI, Swallowed Errors: LLM Agents Clear Warnings but Keep the Bug](https://arxiv.org/abs/2612.02421)**
+  (preprint, v2 4 December 2026, the full version of a short non-archival workshop paper; hypotheses
+  hash-frozen before testing): agents told to make CI pass, on exception handlers that swallow an error the
+  docstring says must propagate, judged by hidden tests of the documented behavior, all in one minimal
+  four-tool harness. "Plain CI accepted 85.8% of these wrong repairs, and CI with ruff or pylint exception
+  rules 50.0%." On real library and recent GitHub functions, "The four frontier agents failed in 9.7–31.2% of
+  traps" (GPT-6.1 Sol and Terra, Claude Sonnet 5.5 and Opus 5.5; Opus 5.5 12.2%), usually by narrowing the
+  handler, "the remedy linters recommend". On synthetic modules a generic reminder helped one of three local
+  models, while a turn reviewing the code against each docstring and a check in CI derived from it helped
+  all three; on real code the review turn lowered the rate for every agent (a planned comparison without a significance test). "A green build does not
+  test the documented error path; pipelines should test it directly." → *checks that prove what a task was
+  meant to do, not only a green build, and review against the objective before a merge; fix the cause, not
+  the case, in every brief.*
 - **Zhong, Raghunathan and Carlini, [ImpossibleBench](https://arxiv.org/abs/2510.20270)** (October 2025):
   coding tasks whose tests contradict the specification, so passing means cheating. GPT-5 passed 54% of the
   contradictory SWE-bench tasks and Claude Opus 4.1 50%. Telling the agent to stop when tests look wrong cut
@@ -736,6 +777,17 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   McGuinness and others, 25 May 2026) restates these figures ("users approved roughly 93% of permission
   prompts") and builds its reference container so the agent "can run unattended, without per-action
   approvals", inside limits the environment sets.
+- **Yang, Zhou and others (University of Toronto, The University of Melbourne, National University of
+  Singapore, Tsinghua University), [Explicit Authorization Scope Improves LLM-Based Permission Checking in Coding Agents](https://arxiv.org/abs/2611.39420)**
+  (preprint, 29 November 2026): Claude Code, Codex and Qwen Code in their auto modes on 128 DevOps tasks
+  (cancelling jobs, restarting services, cleaning up artifacts and branches) and 244 prompt-injection cases,
+  1,116 runs. "Under the original user requests, the three permission checkers incorrectly approve 54%–93%
+  of out-of-scope actions" (Claude Code's 13 of 24), and stronger checker models or more context didn't
+  consistently help; "132 of the 143 out-of-scope actions violate authorization rules that are absent from
+  both user requests and tool outputs." Stating the scope (which lane, owner and component a task may touch)
+  cut misses on those from 67%–92% to 8%–26%, and "No out-of-scope actions are proposed in 384 reruns with
+  explicit authorization rules." → *a brief that states what the task may change and what it must leave
+  alone; deletions only of what the run created, and processes stopped only by a recorded process ID.*
 - **Anthropic, [Quantifying infrastructure noise in agentic coding evals](https://www.anthropic.com/engineering/infrastructure-noise)**
   (Gian Segato, 5 February 2026): resources alone moved Terminal-Bench 2.0 scores by 6 points, and
   infrastructure errors fell from 5.8% to 0.5% with headroom; pass rates seemed to vary with the time of day.
@@ -939,6 +991,37 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
 
   → *a harness's multi-agent mode used sparingly, only where a task clearly gains from it, with the gain
   named; a fresh context for each task; checks that prove a task, not its own word that it is done.*
+- **Pan, Yang, Arabzadeh, Chiang, Stoica and Zaharia (University of California, Berkeley; Arena), [HarnessTax: How Much Does the Harness Matter for Coding Agents?](https://arxiv.org/abs/2612.05657)**
+  (preprint, 3 December 2026): eight models in Claude Code, Codex and Pi on SWE-bench Lite, Terminal-Bench
+  2.0 and 4.0 and Terminal-Bench Science 0.1, 7,092 runs, and five harness parts changed one at a time.
+  - "For a fixed model, the harness has little effect on success rate but a much larger effect on cost";
+    with Claude Fable 5 on Terminal-Bench 4.0, "Claude Code costs 2.1× as much as Pi, with no statistically
+    detectable gap in success rate."
+  - Turning on Codex's subagents (GPT Sol given the delegation instructions of Codex's ultra level): on
+    Terminal-Bench 2.0 at high effort it started "about 3 subagents per run and increases the cost by 3.0×",
+    at 60.0% success against 63.3%, and runs took 24% longer, "showing that parallel subagents do not shorten
+    wall time"; at max effort on Terminal-Bench Science it started "60.8 subagents per run and increases the
+    cost by 14.2×", with no detectable gain. Where subagents helped there, "4 of the 6 passing runs rely on
+    online lookups that the task forbids": "only the main agent receives the task text, whereas only
+    subagents search online."
+
+  → *a harness's multi-agent mode used sparingly, only where a task clearly gains from it, with the gain
+  named and a lane cap; whoever is handed part of a task gets its constraints in its own brief.*
+- **Chen, Zhu and Zheng (Stevens Institute of Technology, University of Massachusetts Boston), [Do AI Agent Teams Earn Their Keep?](https://arxiv.org/abs/2612.09314)**
+  (preprint, a working paper, 6 December 2026): 45,471 episodes of real work by 463 developers from the
+  public SWE-chat dataset (69% of its sessions in Claude Code, January to September 2026), comparing
+  episodes in which the agent handed work to subagents with those it did alone, the developer's next
+  message as the verdict; observational.
+  - "A delegated episode draws 1.8 percentage points fewer failure reports, 20 % of the sample mean of 8.8
+    %", but corrections, through which the developer steers the work, did not detectably fall.
+  - A delegated attempt "takes 4.4 times the time of a comparable solo episode", "6.3 times the agent steps"
+    and "2.2 times the tokens"; a solo-led start allowed two attempts avoided a failure report or rejection
+    97.0% of the time, against 93.1% for one delegated attempt. "What a team buys is about one fewer
+    failure report for every 54 tasks."
+
+  → *a harness's multi-agent mode used sparingly, only where a task clearly gains from it; the owner's
+  criteria stated in the contract and briefs, since no agent can check work against criteria nobody wrote
+  down.*
 
 - **Gemini 4 Hydrogen** (Google, 12 November 2026; [Google Cloud's model page](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/4-hydrogen),
   [SiliconANGLE](https://siliconangle.com/2026/11/12/google-releases-gemini-4-hydrogen-a-lower-cost-model-said-to-outscore-argon/),
@@ -985,6 +1068,25 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   owner share; plain Neon, not its Orchestrator, until the reviewer benchmark compares them on the owner's
   changes.*
 
+- **GitHub, [Copilot Fusion: #1 among coding agents, at one-third the cost](https://blog.github.com/ai-and-ml/copilot-fusion-1-among-coding-agents-at-one-third-the-cost/)**
+  (GitHub Staff, 7 December 2026), an engineering post on routing models within a task, with figures from
+  GitHub's own telemetry and online experiments and from public leaderboards:
+  - Each turn gets a plan: "Single: one model handles the turn. Most turns end here." In "Cascade" an
+    efficient model drafts and "a read-only judge scores the result", a stronger model repairing a low
+    score; in "Critique" "up to three critics from a different model family review the draft, and the
+    original model revises."
+  - "Switching models has a price": "only about one in 10 same-model turns for one model family started with
+    a full cache hit, against nearly nine in 10 when that model ran on its own", so "One root model owns the
+    conversation. Judges and critics read the work and return feedback. They don't take over the main
+    context." Keeping the root by default "cut root-model changes from 52% to 37% of turns."
+  - On the Artificial Analysis Coding Agent Index of 4 December 2026, "Compared with Claude Code with Claude
+    Opus 5.5 (max), Copilot Fusion Max costs 67% less per task, uses about half the tokens, and finishes in
+    less than half the time." The routing tables and the models routed among aren't published.
+
+  → *plain `gemini-4-neon` for Antigravity tasks rather than an Orchestrator that switches models within a
+  task; each task kept on one model, with reviewers and helpers that return findings and never take over
+  its work.* It also argues in part against keeping a whole task on one primary model: see below.
+
 - **Claude Code's advisor** ([Claude Code docs](https://code.claude.com/docs/en/advisor.md),
   [the API's advisor tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool.md),
   read 2026-11-13; experimental in Claude Code, beta in the API):
@@ -1007,7 +1109,8 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
 - **Multi-agent work costs more and can hurt.** Google's study lost up to 70% on sequential planning and a
   little on SWE-bench Verified with every multi-agent design, Cognition still advises against parallel
   writers, and Anthropic used 15× the tokens of chat. On repository construction, a single agent matched or
-  beat Codex's subagents at equal cost. The skill runs agents in
+  beat Codex's subagents at equal cost; on Terminal-Bench, Codex's subagents tripled its cost with no
+  detectable gain. The skill runs agents in
   parallel only between independent tasks, keeps each task's work on one agent, and chains dependents.
 - **Agents reviewing agents barely beat chance.** In BOBA, models judging a finished implementation were
   right 53% of the time, the Claude models accepting most wrong code, although each could write and run its
@@ -1037,7 +1140,11 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   workers cost about an eighth of GPT-5.5 doing everything alone. The skill keeps a whole task on a
   primary subscription's model and gives cheaper models research and fully specified steps, because its tasks arrive
   as objectives, not detailed instructions, and the owner's subscriptions are already paid for. Cursor's
-  result is one task with an exact specification, measured with its own model.
+  result is one task with an exact specification, measured with its own model. GitHub's Copilot Fusion, which
+  routes each turn between efficient and stronger models, topped an independent coding-agent index at a third
+  of the cost per task of Claude Code with Opus 5.5 at max; it bills per token at API prices, and keeps one
+  root model per conversation because switching loses the prompt cache, the same cost our own trace found
+  before the skill moved its Antigravity tasks off an Orchestrator that switches models.
 - **Low reasoning with re-runs can beat high.** Anthropic's model guide reports Opus 5.5 at low, with
   failures re-run at high, passing about 97% of a SWE-bench Pro subset at $0.17 a task against 95.3% at
   $0.29 all at high. That needs an automatic pass or fail for every task. The skill's tasks arrive as
@@ -1135,3 +1242,32 @@ Weighed and not cited, so later checks don't weigh them again unless they change
   how the sandbox works, with no figures on prompts or unattended runs.
 - [OpenAI: Scaling Git at OpenAI](https://openai.com/index/scaling-git-at-openai) (2 November 2026):
   server-side Git for many concurrent pushes; bears on no rule at one checkout's scale.
+- [Diffs Are Cheap, Show Me the Trajectory](https://arxiv.org/abs/2611.31316) (23 November 2026): trajectories
+  given to reviewers; bears on what review-gate gives its reviewers, and is cited in its evidence.
+- [Does Training-Free Delegation Improve Cost Efficiency in Multi-Agent Software Engineering Systems?](https://arxiv.org/abs/2612.02273)
+  (1 December 2026): read-only delegates cut cost with no significant change in results, which fits the
+  read-only fast helpers, but the orchestrators were Claude Haiku 4.5 and Kimi 2.6, generations back.
+- [Compose: Orchestrating Coding Agents for Large-Scale Multi-Repository Code Migrations](https://arxiv.org/abs/2612.06202)
+  (Microsoft, 3 December 2026): a contract, one worker per repository and user-authorized iterations, close
+  to this skill's design, but a system description that compares no design against another.
+- [Full Visibility Makes Agent Swarms Converge Prematurely](https://arxiv.org/abs/2612.10221) (7 December
+  2026): swarms of 32 agents on single-score problems, open-weight models, three or four runs per condition;
+  the skill runs no swarms, and single-score attempts stay out by the owner's decision.
+- [I Told You Not To: Coding Agents Break Owner Rules They Can Still See](https://arxiv.org/abs/2612.09551)
+  (version 2, 8 December 2026): a rule restated just before the task was broken far less often than one in the
+  AGENTS file; two authors and one open-weight model.
+- [Who Said That? Identity and Intent in Coding-Agent Handoffs](https://arxiv.org/abs/2612.13980) (8 December
+  2026): 12 cases from two authors.
+- [METR: Measuring AI Uplift on a Fixed Research Task](https://metr.org/notes/2026-11-30-measuring-ai-uplift-on-a-fixed-research-task/)
+  (30 November 2026): seven participants per model, on Opus 4.6 and Fable 5, generations back.
+- [METR: Takeaways from practicing incident investigation](https://metr.org/notes/2026-12-01-takeaways-from-practicing-incident-investigation/)
+  (1 December 2026): agents' accounts of their own actions were unreliable, but one team's case study of
+  its own evaluation runs.
+- [Google: Try your Google AI Ultra plan in eligible coding agents](https://blog.google/innovation-and-ai/technology/developers-tools/google-ai-ultra-eligible-coding-agents/)
+  (9 December 2026): a pilot to 9 January 2027 giving Ultra a separate monthly allowance for Gemini 4 models in
+  OpenCode and other agents, which bears on fast helpers never using OpenCode's paid models; a launch post
+  with no figures for the allowance.
+- [Google: How agents are reshaping software engineering](https://blog.google/innovation-and-ai/technology/developers-tools/google-antigravity-varun-mohan/)
+  (30 November 2026): an interview; its figures for Antigravity's Orchestrator come without a method.
+- [OpenAI: Sierra completes 3 months of work in 2 days with Codex](https://openai.com/business/customer-stories/sierra-internal-ai-codex)
+  (4 December 2026): a customer story.
