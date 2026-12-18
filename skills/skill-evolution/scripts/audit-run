@@ -113,6 +113,7 @@ FREE_MODEL_RE = re.compile(r"\b(deepseek|glm|kimi|haiku)\b", re.I)
 KIMI_RE = re.compile(r"\bkimi\b", re.I)
 PAID_MODEL_RE = re.compile(r"\b(opus|sonnet|sol|terra|neon|gpt-\d)\b", re.I)
 HYDROGEN_RE = re.compile(r"\bhydrogen\b", re.I)
+HELIUM_RE = re.compile(r"\bhelium\b", re.I)
 SLEPT_LINE = re.compile(
     r"^slept\s+(?P<start>\S+)(?:\s+on\s+(?P<computer>\S+))?\s+(?P<end>\S+)(?:\s+\((?P<reason>[^)]*)\))?"
 )
@@ -184,7 +185,10 @@ EFFORT_FILLER_TOKENS = frozenset({"effort"})
 LABEL_DELIM_RE = re.compile(r"[(,]")
 PAREN_PART_SPLIT_RE = re.compile(r"(?:->|\u2192|[\s/-])+")
 CLAUDE_SLUG_RE = re.compile(r"^(?:claude[- ])?(opus|sonnet|haiku|fable)[- ](\d+)[.-](\d+)(?:[- ].*)?$", re.I)
-GEMINI_SLUG_RE = re.compile(r"^gemini[- ](\d+(?:\.\d+)?)[- ]([a-z][a-z0-9]*(?:[- ][a-z0-9]+)*)$", re.I)
+GEMINI_SLUG_RE = re.compile(
+    r"^gemini[- ](?:(\d+(?:\.\d+)?)[- ])?([a-z][a-z0-9]*(?:[- ][a-z0-9]+)*)$",
+    re.I,
+)
 GPT_SLUG_RE = re.compile(r"^gpt[- ](\d+(?:\.\d+)?)[- ]([a-z][a-z0-9]*(?:[- ][a-z0-9]+)*)$", re.I)
 DEEPSEEK_SLUG_RE = re.compile(r"^deepseek[- ]v?(\d+(?:\.\d+)?)(?:[- ]([a-z][a-z0-9-]*))?$", re.I)
 KIMI_SLUG_RE = re.compile(r"^kimi[- ]k?(\d+(?:\.\d+)?)(?:[- ]([a-z][a-z0-9-]*))?$", re.I)
@@ -370,6 +374,61 @@ def gate_version(record: dict) -> tuple[int, int, int] | None:
     return tuple(int(part or 0) for part in m.groups()) if m else None
 
 
+def _reviewer_effort(name: str) -> str | None:
+    """Extract the final normalized reasoning effort ('xhigh', 'high', 'medium', 'low', 'max',
+    etc.) from a reviewer label in O(N) time, or None if no effort is stated."""
+    text = one_line(name)
+    cut_positions = [p for sep in (" — ", " – ", ";") if (p := text.find(sep)) != -1]
+    if cut_positions:
+        text = text[:min(cut_positions)].strip()
+    if " · " in text:
+        text = text.rsplit(" · ", 1)[1].strip()
+    if not text:
+        return None
+
+    n = len(text)
+    last_close = text.rfind(")")
+    found: str | None = None
+    bare_parts: list[str] = []
+    keep_from = 0
+    i = 0
+    while i < n:
+        m = LABEL_DELIM_RE.search(text, i)
+        if m is None:
+            break
+        pos = m.start()
+        if text[pos] == ",":
+            words = _comma_effort_words_at(text, pos + 1, n)
+            size = _effort_phrase_len(words, 0)
+            lvl = _normalize_effort_phrase(words, 0, size)
+            if lvl is not None:
+                found = lvl
+            i = pos + 1
+            continue
+        if pos > last_close:
+            i = pos + 1
+            continue
+        close = text.find(")", pos + 1)
+        for part in text[pos + 1:close].split(","):
+            part_words = [w for w in PAREN_PART_SPLIT_RE.split(part.strip().lower()) if w]
+            if not part_words:
+                continue
+            lvl = _extract_effort_from_words(part_words)
+            if lvl is not None:
+                found = lvl
+        bare_parts.append(text[keep_from:pos])
+        bare_parts.append(" ")
+        i = keep_from = close + 1
+    if found is not None:
+        return found
+    bare_parts.append(text[keep_from:])
+    bare = " ".join("".join(bare_parts).split()).strip(" ,/-")
+    if not bare:
+        return None
+    hit = _match_trailing_effort(bare, len(bare))
+    return hit[1] if hit is not None else None
+
+
 def classify_reviewer(name: str, provider_instance=None,
                       gate_tuple: tuple[int, int, int] | None = None,
                       level: str | None = None) -> str:
@@ -377,12 +436,20 @@ def classify_reviewer(name: str, provider_instance=None,
     key = reviewer_key(name)
     low_key = key.lower()
     inst = provider_instance.strip().lower() if isinstance(provider_instance, str) else ""
+    lvl = level.strip().lower() if isinstance(level, str) else ""
     if "(free)" in low_key or "(go)" in low_key or inst == "opencode" or FREE_MODEL_RE.search(low_key):
         return "free"
     if PAID_MODEL_RE.search(low_key) or inst == "codex":
         return "paid"
+    if HELIUM_RE.search(low_key):
+        effort = _reviewer_effort(name)
+        if effort == "xhigh":
+            return "paid"
+        if effort is not None:
+            return "other"
+        return "paid" if lvl in ("standard", "deep") else "other"
     if HYDROGEN_RE.search(low_key):
-        if gate_tuple is not None and gate_tuple < (8, 5, 0) and level == "deep":
+        if gate_tuple is not None and gate_tuple < (8, 5, 0) and lvl == "deep":
             return "paid"
         return "other"
     return "other"
@@ -391,7 +458,7 @@ def classify_reviewer(name: str, provider_instance=None,
 def is_free_timed_reviewer(entry: dict, tier_fn) -> bool:
     """Whether a reviewer or skipped entry is an optional free-timed model governed by
     review-gate's 3-minute post-paid-finish cap (OpenCode flash free/Go, Haiku, etc.;
-    never paid reviewers, Hydrogen, or paid-timed Kimi K3.1 Pro (Go))."""
+    never paid reviewers, Hydrogen, Light Gemini Helium, or paid-timed Kimi K3.1 Pro (Go))."""
     if tier_fn(entry) != "free":
         return False
     return not bool(KIMI_RE.search(reviewer_key(entry["name"])))
@@ -427,7 +494,7 @@ def free_reviewer_tail_allowance(
     Single source of truth aligned with review-gate's 3-minute post-paid-finish cap:
     - Applies only to round 1 of Standard/Deep gates (never Light, never round 2+ or named looks).
     - Applies only to optional free-timed models (OpenCode flash free/Go, Haiku, etc.; never paid
-      reviewers, Hydrogen, or paid-timed Kimi K3.1 Pro (Go)).
+      reviewers, Hydrogen, Light Gemini Helium, or paid-timed Kimi K3.1 Pro (Go)).
     - Grants POST_PAID_CAP_ALLOWANCE_MIN (3.5m) whether the free-timed reviewer was kept in
       `reviewers` or cancelled under the cap in `skipped`, and TAIL_THRESHOLD_MIN (2.0m) otherwise.
       Note: `review.json` does not record whether a round-1 free slot was required (e.g. a
@@ -443,8 +510,9 @@ def free_reviewer_tail_allowance(
     skip_list = skipped or []
     disqualify_ref = paid_ref if paid_ref is not None else max_paid_bound
 
-    # Any non-free-timed non-paid reviewer (e.g. Kimi or Hydrogen) is not governed by the 3m cap:
-    # if its minutes are unrecorded or exceed TAIL_THRESHOLD_MIN past slowest paid, keep 2.0m.
+    # Any non-free-timed non-paid reviewer (e.g. Kimi, Hydrogen, or Light Gemini Helium) is not
+    # governed by the 3m cap: if its minutes are unrecorded or exceed TAIL_THRESHOLD_MIN past
+    # slowest paid, keep 2.0m.
     for rev, np_mins, np_exact in np_records:
         if is_free_timed_reviewer(rev, tier_fn):
             continue
@@ -4242,52 +4310,57 @@ def _md_cell(value: object) -> str:
     return one_line(value).replace("|", "/")
 
 
+def _match_trailing_effort(text: str, end: int) -> tuple[int, str | None] | None:
+    """Match one recognized trailing effort phrase ending at text[:end] in O(1) tokens from the
+    right (requiring a preceding separator). Returns (cut_index, normalized_level) where
+    normalized_level is 'xhigh' for extra-high/above-extra-high/xhigh, None for bare 'above',
+    or the single effort token; returns None if no effort phrase matches."""
+    tokens: list[tuple[str, int]] = []  # (word_lower, start_index_of_preceding_separator)
+    pos = end
+    for _ in range(3):
+        w_end = pos
+        while pos > 0 and text[pos - 1] not in EFFORT_SEP_CHARS and text[pos - 1] != ",":
+            pos -= 1
+        if pos == w_end:
+            break
+        word = text[pos:w_end].lower()
+        sep_end = pos
+        while pos > 0 and text[pos - 1] in EFFORT_SEP_CHARS:
+            pos -= 1
+        if pos == sep_end:
+            # Word reached index 0 (or a comma with no separator): cannot be a separated suffix.
+            tokens.append((word, -1))
+            break
+        tokens.append((word, pos))
+
+    # Match longest recognized phrase first (3-word, 2-word, 1-word) requiring a preceding separator.
+    if len(tokens) >= 3 and tokens[2][1] >= 0:
+        if (tokens[2][0], tokens[1][0], tokens[0][0]) in EFFORT_MULTI_TOKENS:
+            return tokens[2][1], "xhigh"
+    if len(tokens) >= 2 and tokens[1][1] >= 0:
+        if (tokens[1][0], tokens[0][0]) in EFFORT_MULTI_TOKENS:
+            return tokens[1][1], "xhigh"
+    if len(tokens) >= 1 and tokens[0][1] >= 0:
+        tok = tokens[0][0]
+        if tok in EFFORT_SINGLE_TOKENS:
+            return tokens[0][1], (None if tok == "above" else tok)
+    return None
+
+
 def _strip_trailing_effort(text: str) -> str:
     """Strip recognized trailing effort tokens (slash-, space-, or hyphen-separated, e.g.
-    'claude-opus-5-5/high', 'gemini-4-neon-high', 'gemini-4-neon extra high') in strict O(N) time
-    from the right, avoiding regex backtracking on long separator runs."""
+    'claude-opus-5-5/high', 'gemini-4-neon-high', 'gemini-helium-xhigh', 'gemini-4-neon extra high')
+    in strict O(N) time from the right, avoiding regex backtracking on long separator runs."""
     end = len(text)
     while end > 0:
         while end > 0 and text[end - 1] in " ,/-":
             end -= 1
         if end == 0:
             return ""
-        # Extract up to 3 trailing word tokens scanning monotonically leftward.
-        tokens: list[tuple[str, int]] = []  # (word_lower, start_index_of_preceding_separator)
-        pos = end
-        for _ in range(3):
-            w_end = pos
-            while pos > 0 and text[pos - 1] not in EFFORT_SEP_CHARS and text[pos - 1] != ",":
-                pos -= 1
-            if pos == w_end:
-                break
-            word = text[pos:w_end].lower()
-            sep_end = pos
-            while pos > 0 and text[pos - 1] in EFFORT_SEP_CHARS:
-                pos -= 1
-            if pos == sep_end:
-                # Word reached index 0 (or a comma with no separator): cannot be a separated suffix.
-                tokens.append((word, -1))
-                break
-            tokens.append((word, pos))
-
-        # Match longest recognized phrase first (3-word, 2-word, 1-word) requiring a preceding separator.
-        matched_cut: int | None = None
-        if len(tokens) >= 3 and tokens[2][1] >= 0:
-            phrase3 = (tokens[2][0], tokens[1][0], tokens[0][0])
-            if phrase3 in EFFORT_MULTI_TOKENS:
-                matched_cut = tokens[2][1]
-        if matched_cut is None and len(tokens) >= 2 and tokens[1][1] >= 0:
-            phrase2 = (tokens[1][0], tokens[0][0])
-            if phrase2 in EFFORT_MULTI_TOKENS:
-                matched_cut = tokens[1][1]
-        if matched_cut is None and len(tokens) >= 1 and tokens[0][1] >= 0:
-            if tokens[0][0] in EFFORT_SINGLE_TOKENS:
-                matched_cut = tokens[0][1]
-
-        if matched_cut is None:
+        hit = _match_trailing_effort(text, end)
+        if hit is None:
             return text[:end]
-        end = matched_cut
+        end = hit[0]
     return ""
 
 
@@ -4298,6 +4371,36 @@ def _effort_phrase_len(words: list[str], start: int) -> int:
         if start + size <= len(words) and tuple(words[start:start + size]) in EFFORT_MULTI_TOKENS:
             return size
     return 1 if start < len(words) and words[start] in EFFORT_SINGLE_TOKENS else 0
+
+
+def _normalize_effort_phrase(words: list[str], start: int, size: int) -> str | None:
+    """Normalize a matched effort phrase to 'xhigh' (for xhigh / extra-high / above-extra-high)
+    or the single effort token, returning None for bare 'above'."""
+    if size >= 2:
+        return "xhigh"
+    if size == 1:
+        tok = words[start]
+        return None if tok == "above" else tok
+    return None
+
+
+def _extract_effort_from_words(words: list[str]) -> str | None:
+    """Return the final normalized effort level from a tokenized effort-only phrase, or None if
+    any non-effort word appears (or only bare 'above' / filler appears)."""
+    idx = 0
+    found: str | None = None
+    while idx < len(words):
+        size = _effort_phrase_len(words, idx)
+        if size:
+            lvl = _normalize_effort_phrase(words, idx, size)
+            if lvl is not None:
+                found = lvl
+            idx += size
+        elif words[idx] in EFFORT_FILLER_TOKENS:
+            idx += 1
+        else:
+            return None
+    return found
 
 
 def _is_effort_part(part_lower: str) -> bool:
@@ -4319,11 +4422,11 @@ def _is_effort_part(part_lower: str) -> bool:
     return seen
 
 
-def _comma_effort_at(text: str, j: int, n: int) -> bool:
-    """True when the clause after a comma (text[j:]) opens with a whole-word effort phrase
-    (', high', ', extra high', ', high-effort'), read by index without slicing the remainder.
-    Reading stops at the first character that is neither a word character nor a separator, so the
-    regions read after successive commas never overlap (no comma is a word or separator)."""
+def _comma_effort_words_at(text: str, j: int, n: int) -> list[str]:
+    """Read up to 3 whole-word tokens opening the clause after a comma (text[j:]) without slicing
+    the remainder. Reading stops at the first character that is neither a word character nor a
+    separator, so the regions read after successive commas never overlap (no comma is a word or
+    separator)."""
     while j < n and text[j].isspace():
         j += 1
     words: list[str] = []
@@ -4337,7 +4440,13 @@ def _comma_effort_at(text: str, j: int, n: int) -> bool:
         j = k
         while j < n and text[j] in EFFORT_SEP_CHARS:
             j += 1
-    return _effort_phrase_len(words, 0) > 0
+    return words
+
+
+def _comma_effort_at(text: str, j: int, n: int) -> bool:
+    """True when the clause after a comma (text[j:]) opens with a whole-word effort phrase
+    (', high', ', extra high', ', high-effort')."""
+    return _effort_phrase_len(_comma_effort_words_at(text, j, n), 0) > 0
 
 
 def _scan_label(text: str) -> tuple[str, str]:
@@ -4443,7 +4552,8 @@ def normalize_author_model(raw: object) -> str | None:
     if m:
         ver = m.group(1)
         words = [w.capitalize() for w in re.split(r"[- ]+", m.group(2).strip()) if w]
-        return f"Gemini {ver} {' '.join(words)}{tier}"
+        prefix = f"Gemini {ver}" if ver else "Gemini"
+        return f"{prefix} {' '.join(words)}{tier}"
 
     m = GPT_SLUG_RE.match(text)
     if m:
