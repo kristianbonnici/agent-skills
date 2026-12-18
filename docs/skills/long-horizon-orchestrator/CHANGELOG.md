@@ -1,5 +1,16 @@
 # long-horizon-orchestrator changelog
 
+## 5.57.1 (2026-12-18)
+
+- **Symmetric versioned/unversioned Gemini codename pricing in `scripts/run-costs` (`L-8ZKM`):**
+  - Added one general symmetric resolution rule in `price_of` (and `FALLBACK_PRICES` lookup) after exact price-table candidates miss: versioned `gemini-<N>-<codename>` candidates (such as `gemini-4-helium` / `gemini-4-helium-xhigh` logged by Antigravity) retry unversioned `gemini-<codename>` against LiteLLM's cached price list and then `FALLBACK_PRICES`, and unversioned `gemini-<codename>` candidates retry the highest numeric `gemini-<N>-<codename>` version present in the price list and then `FALLBACK_PRICES`.
+  - Exact versioned/unversioned price-list entries always take precedence over version adaptation, cached price-list entries always take precedence over `FALLBACK_PRICES`, distinct versions never cross-match (`gemini-4-X` never resolves to `gemini-5-X`), and multi-generation tier names (`flash`, `pro`, `ultra`, `nano`, `lite`, `exp`, `experimental`, `latest`) are excluded from version stripping/insertion.
+  - Added unit and end-to-end tests in `tests/orchestrator-scripts-test` covering `gemini-4-helium` / `gemini-4-helium-xhigh` (both live `vertex_ai/gemini-helium` and `FALLBACK_PRICES`), a future codename family (`gemini-5-xenon` <-> `gemini-xenon`, numeric version ordering, non-cross-version safety, and fallback reverse lookup), and regression checks for exact versioned models (`gemini-4-neon`, `gemini-4-hydrogen`, `gemini-3.8-flash`) and generic tier isolation.
+- **Fix `--look-kind` wording and deduplicate Gemini role breakdown in `references/routing.md`:**
+  - Separated `--look-kind` guidance under `Reviews: the review gate` so `--look-kind whole-diff-fresh` and `--look-kind visual` keep Deep on Neon (`xhigh`) while Standard and Light use Helium (`high` for Light's own whole-diff reviewer, `xhigh` for Standard and Light visual/cross looks), and `--look-kind scoped-fixup`, `rebase`, or `tag-reply` select the incremental/cross roles (`Gemini Helium, xhigh`, else `Neon, high` at every level).
+  - Replaced the duplicated Gemini review-role breakdown under `Fast helpers` with a one-sentence pointer to `Reviews`, leaving one owner for the role matrix in `routing.md`.
+- Why: Antigravity logs Helium as `gemini-4-helium` / `gemini-4-helium-xhigh` while LiteLLM lists `vertex_ai/gemini-helium`, leaving live Helium threads unpriced without symmetric versioned/unversioned codename resolution; and `routing.md` previously grouped incremental `--look-kind` values under the Deep-Neon/Standard-Helium split and duplicated the full Gemini review breakdown in two sections.
+
 ## 5.57.0 (2026-12-18)
 
 - **Brief-authoring contract, metadata-ownership, and exact-format rules (`references/task-brief.md`, `L-SZXN`):**
