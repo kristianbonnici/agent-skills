@@ -173,14 +173,18 @@ AUTHOR_COMMA_EFFORT_RE = re.compile(
     r",\s*(?:low|medium|high|extra[- ]high|xhigh|max|above|ultra(?:code|think)?|default)\b.*$",
     re.I,
 )
-AUTHOR_TRAILING_EFFORT_RE = re.compile(
-    r"(?:[/\s-]+)(?:extra[- ]high|above[- ]extra[- ]high|xhigh|high|medium|low|max|ultra(?:code|think)?|default)$",
-    re.I,
-)
 AUTHOR_ONLY_EFFORT_RE = re.compile(
     r"^(?:extra[- ]high|above[- ]extra[- ]high|xhigh|high|medium|low|max|ultra(?:code|think)?|default)$",
     re.I,
 )
+EFFORT_SINGLE_TOKENS = frozenset({
+    "low", "medium", "high", "xhigh", "max", "above", "ultra", "ultracode", "ultrathink", "default",
+})
+EFFORT_MULTI_TOKENS = frozenset({
+    ("extra", "high"),
+    ("above", "extra", "high"),
+})
+EFFORT_SEP_CHARS = frozenset(" \t/-")
 CLAUDE_SLUG_RE = re.compile(r"^(?:claude[- ])?(opus|sonnet|haiku|fable)[- ](\d+)[.-](\d+)(?:[- ].*)?$", re.I)
 GEMINI_SLUG_RE = re.compile(r"^gemini[- ](\d+(?:\.\d+)?)[- ]([a-z][a-z0-9]*(?:[- ][a-z0-9]+)*)$", re.I)
 GPT_SLUG_RE = re.compile(r"^gpt[- ](\d+(?:\.\d+)?)[- ]([a-z][a-z0-9]*(?:[- ][a-z0-9]+)*)$", re.I)
@@ -229,8 +233,47 @@ def one_line(value) -> str:
     return " ".join(str(value).split())
 
 
+def _safe_sum(values) -> float | None:
+    total = 0.0
+    for v in values:
+        if not is_number(v):
+            return None
+        total += float(v)
+        if not math.isfinite(total):
+            return None
+    return total
+
+
+def _safe_ratio(numerator: float, denominator: float) -> float | None:
+    if not (is_number(numerator) and is_number(denominator)):
+        return None
+    den = float(denominator)
+    if den <= 0.0:
+        return None
+    try:
+        q = float(numerator) / den
+    except OverflowError:
+        return None
+    return q if math.isfinite(q) else None
+
+
+def _safe_pct(numerator: float, denominator: float) -> float | None:
+    q = _safe_ratio(numerator, denominator)
+    if q is None:
+        return None
+    try:
+        pct = q * 100.0
+    except OverflowError:
+        return None
+    return pct if math.isfinite(pct) else None
+
+
 def fmt_min(value: float) -> str:
+    if not is_number(value):
+        return "–"
     rounded = round(float(value), 1)
+    if not math.isfinite(rounded):
+        return "–"
     if rounded == int(rounded):
         return f"{int(rounded)}m"
     return f"{rounded:.1f}m"
@@ -242,7 +285,10 @@ def fmt_span(minutes: int) -> str:
 
 
 def fmt_usd(value: float) -> str:
-    return f"${value:,.0f}" if value >= 100 else f"${value:,.2f}"
+    if not is_number(value):
+        return "–"
+    v = float(value)
+    return f"${v:,.0f}" if v >= 100 else f"${v:,.2f}"
 
 
 def fmt_bytes(n: int) -> str:
@@ -439,6 +485,67 @@ def free_reviewer_tail_allowance(
 
 
 # --- fd-anchored read-only file access & traversal -----------------------------------------------
+
+def _strip_trailing_slashes(raw: str) -> str:
+    name = raw
+    while len(name) > 1 and (name.endswith("/") or name.endswith("/.")):
+        name = name[:-1] if name.endswith("/") else name[:-2]
+    return name or raw
+
+
+def _open_dir_nofollow_leaf(path: Path) -> int:
+    """Open a caller-supplied directory path without following a symlinked leaf or crossing a
+    symlink before '..'. Ancestor symlinks without a following '..' (e.g. /var -> /private/var
+    on macOS) remain allowed as the caller's own path. Raises OSError (ELOOP on symlink)."""
+    raw = str(path)
+    if not raw or "\x00" in raw:
+        raise OSError(errno.ENOENT, "empty or invalid path")
+    cleaned = _strip_trailing_slashes(raw)
+    if cleaned == "/":
+        return os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+
+    # Reject any '..' component that would climb out across a symlinked directory.
+    parts = cleaned.split("/")
+    if ".." in parts:
+        cur = "/" if cleaned.startswith("/") else os.getcwd()
+        for part in parts:
+            if not part or part == ".":
+                continue
+            if part == "..":
+                st = os.lstat(cur)
+                if stat.S_ISLNK(st.st_mode):
+                    raise OSError(errno.ELOOP, "symlinked directory refused")
+                if not stat.S_ISDIR(st.st_mode):
+                    raise OSError(errno.ENOTDIR, "not a directory")
+                cur = os.path.dirname(cur)
+            else:
+                cur = os.path.join(cur, part)
+        cleaned = _strip_trailing_slashes(cur)
+        if cleaned == "/":
+            return os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+
+    leaf = os.path.basename(cleaned)
+    parent = os.path.dirname(cleaned) or "."
+    if leaf in ("", "."):
+        st = os.lstat(cleaned)
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, "symlinked directory refused")
+        return os.open(cleaned, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+
+    parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        try:
+            st = os.lstat(leaf, dir_fd=parent_fd)
+        except OSError:
+            raise
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, "symlinked directory refused")
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(errno.ENOTDIR, "not a directory")
+        return os.open(leaf, DIR_NOFOLLOW_FLAGS, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
+
 
 def _read_regular_fd(fd: int, max_bytes: int) -> str | None:
     try:
@@ -1705,78 +1812,131 @@ def check_costs_completeness(t: object) -> tuple[bool, list[str], int]:
     return (len(reasons) == 0), reasons, skipped_records
 
 
-def extract_uncounted_breakdown(t: dict, lines: object = None) -> tuple[int, dict[str, int]]:
-    """Extract (uncounted_total, uncounted_by_role) from a costs.json totals object (L-KP46).
+def extract_uncounted_breakdown(t: dict, lines: object = None) -> tuple[int, dict[str, int], int]:
+    """Extract (uncounted_total, uncounted_by_role, qualified_total) from a costs.json totals
+    object (L-KP46).
+
+    Separates genuinely unpriced threads (uncounted_total / uncounted_by_role) from priced-but-
+    qualified threads (qualified_total, e.g. OpenCode session-totals-only or rotated-baseline
+    threads whose spend IS counted in totals.total).
 
     Priority:
       1. totals.uncounted_by_role (run-costs 5.55.0+ schema) when non-empty.
-      2. Uncounted non-included lines in costs.lines (usd is None and not included), grouped by role.
-      3. sum(totals.threads_not_counted.values()) with generic uncounted (empty role dict).
-      4. sum(totals.incomplete.values()) (or len(incomplete)) with generic uncounted.
+      2. Scoped costs.lines when present: deduplicate non-included usd-is-None rows by thread ID
+         per role for uncounted_total; separately count distinct priced non-included threads carrying
+         a non-empty 'missing' qualification as qualified_total without calling them uncounted.
+      3. When lines is absent: sum(totals.threads_not_counted.values()) as generic uncounted; if
+         threads_not_counted is explicitly empty while totals.incomplete is non-empty, report
+         totals.incomplete as qualified_total (partial), else fall back to totals.incomplete as
+         generic uncounted.
     """
     ubr = t.get("uncounted_by_role")
+    by_role: dict[str, int] = {}
     if isinstance(ubr, dict):
-        by_role: dict[str, int] = {}
         for k, v in ubr.items():
             if non_empty_text(k) and isinstance(v, int) and not isinstance(v, bool) and v > 0:
                 rk = k.strip()
                 by_role[rk] = by_role.get(rk, 0) + v
-        if by_role:
-            return sum(by_role.values()), by_role
 
     if isinstance(lines, list):
-        by_role = {}
+        unpriced_threads: set[str] = set()
+        role_counts: dict[str, int] = {}
+        qualified_threads: set[str] = set()
+        qualified_anon = 0
+
         for line in lines:
-            if not isinstance(line, dict):
+            if not isinstance(line, dict) or line.get("included"):
                 continue
-            if line.get("included"):
-                continue
+            tid = line["thread"].strip() if non_empty_text(line.get("thread")) else None
             if line.get("usd") is None:
+                if tid is not None:
+                    if tid in unpriced_threads:
+                        continue
+                    unpriced_threads.add(tid)
                 rk = line["role"].strip() if non_empty_text(line.get("role")) else "uncounted"
-                by_role[rk] = by_role.get(rk, 0) + 1
+                role_counts[rk] = role_counts.get(rk, 0) + 1
+
+        for line in lines:
+            if not isinstance(line, dict) or line.get("included"):
+                continue
+            if line.get("usd") is None or not non_empty_text(line.get("missing")):
+                continue
+            tid = line["thread"].strip() if non_empty_text(line.get("thread")) else None
+            if tid is not None:
+                if tid in unpriced_threads or tid in qualified_threads:
+                    continue
+                qualified_threads.add(tid)
+            else:
+                qualified_anon += 1
+
+        qualified_total = len(qualified_threads) + qualified_anon
         if by_role:
-            total = sum(by_role.values())
-            if set(by_role) == {"uncounted"}:
-                return total, {}
-            return total, by_role
+            return sum(by_role.values()), by_role, qualified_total
+        if role_counts:
+            total = sum(role_counts.values())
+            return total, ({} if set(role_counts) == {"uncounted"} else role_counts), qualified_total
+        return 0, {}, qualified_total
+
+    if by_role:
+        return sum(by_role.values()), by_role, 0
 
     tnc = t.get("threads_not_counted")
-    if isinstance(tnc, dict):
+    tnc_present = isinstance(tnc, dict)
+    if tnc_present:
         total = sum(int(v) for v in tnc.values() if is_number(v) and float(v) > 0)
         if total > 0:
-            return total, {}
+            return total, {}, 0
 
     inc = t.get("incomplete")
+    inc_count = 0
     if isinstance(inc, dict) and inc:
         num_sum = sum(int(v) for v in inc.values() if is_number(v) and float(v) > 0)
-        return (num_sum if num_sum > 0 else len(inc)), {}
-    if isinstance(inc, list) and inc:
-        return len(inc), {}
-    return 0, {}
+        inc_count = num_sum if num_sum > 0 else len(inc)
+    elif isinstance(inc, list) and inc:
+        inc_count = len(inc)
+
+    if inc_count > 0:
+        # When threads_not_counted is explicitly {} (0 uncounted), incomplete holds priced-but-qualified threads.
+        if tnc_present:
+            return 0, {}, inc_count
+        return inc_count, {}, 0
+    return 0, {}, 0
 
 
-def format_uncounted_summary(uncounted_total: int, uncounted_by_role: dict[str, int]) -> str:
-    """Format the uncounted-threads caveat phrase without surrounding parentheses, e.g.
-    '1 uncounted: reviewer', '2 uncounted: 1 reviewer, 1 task', or '2 uncounted'."""
-    if uncounted_total <= 0:
-        return ""
-    positive = [(rk, cnt) for rk, cnt in uncounted_by_role.items() if cnt > 0]
-    if not positive:
-        return f"{uncounted_total} uncounted"
-    role_rank = {r: idx for idx, r in enumerate(ROLE_CAVEAT_ORDER)}
-    positive.sort(key=lambda kv: (-kv[1], role_rank.get(kv[0], len(ROLE_CAVEAT_ORDER)), kv[0]))
-    if len(positive) == 1:
-        role_name, cnt = positive[0]
-        if cnt == uncounted_total:
-            return f"{uncounted_total} uncounted: {role_name}"
-    role_parts = ", ".join(f"{cnt} {role_name}" for role_name, cnt in positive)
-    return f"{uncounted_total} uncounted: {role_parts}"
-
-
-def format_cost_caveat(uncounted_total: int, uncounted_by_role: dict[str, int], skipped_records: int) -> str:
-    """Combine uncounted-thread and skipped-malformed-record caveats into a trailing note."""
+def format_uncounted_summary(
+    uncounted_total: int,
+    uncounted_by_role: dict[str, int],
+    qualified_total: int = 0,
+) -> str:
+    """Format the uncounted/partial-threads caveat phrase without surrounding parentheses, e.g.
+    '1 uncounted: reviewer', '2 uncounted: 1 reviewer, 1 task', '1 partial', or combined."""
     parts: list[str] = []
-    unc = format_uncounted_summary(uncounted_total, uncounted_by_role)
+    if uncounted_total > 0:
+        positive = [(rk, cnt) for rk, cnt in uncounted_by_role.items() if cnt > 0]
+        if not positive:
+            parts.append(f"{uncounted_total} uncounted")
+        else:
+            role_rank = {r: idx for idx, r in enumerate(ROLE_CAVEAT_ORDER)}
+            positive.sort(key=lambda kv: (-kv[1], role_rank.get(kv[0], len(ROLE_CAVEAT_ORDER)), kv[0]))
+            if len(positive) == 1 and positive[0][1] == uncounted_total:
+                parts.append(f"{uncounted_total} uncounted: {positive[0][0]}")
+            else:
+                role_parts = ", ".join(f"{cnt} {role_name}" for role_name, cnt in positive)
+                parts.append(f"{uncounted_total} uncounted: {role_parts}")
+    if qualified_total > 0:
+        parts.append(f"{qualified_total} partial")
+    return "; ".join(parts)
+
+
+def format_cost_caveat(
+    uncounted_total: int,
+    uncounted_by_role: dict[str, int],
+    skipped_records: int,
+    qualified_total: int = 0,
+) -> str:
+    """Combine uncounted-thread, partial-coverage, and skipped-malformed-record caveats."""
+    parts: list[str] = []
+    unc = format_uncounted_summary(uncounted_total, uncounted_by_role, qualified_total)
     if unc:
         parts.append(unc)
     if skipped_records > 0:
@@ -2085,7 +2245,9 @@ def _audit_cost_totals(
 ) -> None:
     usable, hard_reasons, skipped_records = check_costs_completeness(t)
     t_dict = t if isinstance(t, dict) else {}
-    uncounted_total, uncounted_by_role = extract_uncounted_breakdown(t_dict, lines) if usable else (0, {})
+    uncounted_total, uncounted_by_role, qualified_total = (
+        extract_uncounted_breakdown(t_dict, lines) if usable else (0, {}, 0)
+    )
     owners = t_dict.get("owners") if isinstance(t_dict.get("owners"), dict) else {}
     by_owner = t_dict.get("by_owner") if isinstance(t_dict.get("by_owner"), dict) else {}
 
@@ -2142,7 +2304,7 @@ def _audit_cost_totals(
 
     is_round_scope = scope_round is not None
     scope_tag = f" ({scope_label})" if is_round_scope else ""
-    cost_note = format_cost_caveat(uncounted_total, uncounted_by_role, skipped_records)
+    cost_note = format_cost_caveat(uncounted_total, uncounted_by_role, skipped_records, qualified_total)
 
     def attach_caveat_details(det: dict) -> None:
         if skipped_records > 0:
@@ -2151,6 +2313,8 @@ def _audit_cost_totals(
             det["uncounted_threads"] = uncounted_total
             if uncounted_by_role:
                 det["uncounted_by_role"] = dict(uncounted_by_role)
+        if qualified_total > 0:
+            det["partial_threads"] = qualified_total
 
     if not usable:
         reason_str = ", ".join(hard_reasons)
@@ -2167,8 +2331,8 @@ def _audit_cost_totals(
             "details": {"reason": "costs_incomplete_denominator", "source": rel_costs, "reasons": hard_reasons},
         })
     else:
-        if uncounted_total > 0:
-            unc_phrase = format_uncounted_summary(uncounted_total, uncounted_by_role)
+        if uncounted_total > 0 or qualified_total > 0:
+            unc_phrase = format_uncounted_summary(uncounted_total, uncounted_by_role, qualified_total)
             coverage_gaps.append((
                 scope_round,
                 f"{rel_costs}{scope_tag}: {unc_phrase} (cost checks evaluated on counted spend)",
@@ -2183,14 +2347,17 @@ def _audit_cost_totals(
         rev_raw = by_role.get("reviewer", 0.0)
         if is_number(rev_raw) and float(rev_raw) >= 0:
             rev_usd = float(rev_raw)
-            share = rev_usd / total_usd
-            if share >= REVIEW_COST_SHARE_THRESHOLD:
+            share = _safe_ratio(rev_usd, total_usd)
+            share_pct = _safe_pct(rev_usd, total_usd)
+            if share is None or share_pct is None:
+                coverage_gaps.append((scope_round, f"{rel_costs}{scope_tag}: review cost share overflowed (skipped)"))
+            elif share >= REVIEW_COST_SHARE_THRESHOLD:
                 det = {
                     "reason": "review_cost_share",
                     "source": rel_costs,
                     "reviewer_usd": round(rev_usd, 2),
                     "total_usd": round(total_usd, 2),
-                    "share_pct": round(share * 100, 1),
+                    "share_pct": round(share_pct, 1),
                 }
                 if is_round_scope:
                     det["scope"] = scope_label
@@ -2203,15 +2370,22 @@ def _audit_cost_totals(
                     "source": rel_costs,
                     "message": (
                         f"review spend is {fmt_usd(rev_usd)} of {fmt_usd(total_usd)} "
-                        f"({share * 100:.1f}% >= 35% threshold){cost_note}"
+                        f"({share_pct:.1f}% >= 35% threshold){cost_note}"
                     ),
                     "details": det,
                 })
 
-        task_totals = {tid: slot["total"] for tid, slot in merged_owners.items() if slot["has_total"]}
+        task_totals = {
+            tid: slot["total"]
+            for tid, slot in merged_owners.items()
+            if slot["has_total"] and math.isfinite(slot["total"])
+        }
         if len(task_totals) >= 3:
             for tid, t_usd in sorted(task_totals.items()):
-                share = t_usd / total_usd
+                share = _safe_ratio(t_usd, total_usd)
+                share_pct = _safe_pct(t_usd, total_usd)
+                if share is None or share_pct is None:
+                    continue
                 if share > SINGLE_TASK_SHARE_THRESHOLD:
                     tid_rounds = sorted(merged_owners[tid]["rounds"])
                     anom_round = scope_round if is_round_scope else (
@@ -2225,7 +2399,7 @@ def _audit_cost_totals(
                         "task": tid,
                         "task_usd": round(t_usd, 2),
                         "total_usd": round(total_usd, 2),
-                        "share_pct": round(share * 100, 1),
+                        "share_pct": round(share_pct, 1),
                         "task_count": len(task_totals),
                     }
                     if is_round_scope:
@@ -2242,7 +2416,7 @@ def _audit_cost_totals(
                         "source": rel_costs,
                         "message": (
                             f"task {tid} took {fmt_usd(t_usd)} of {fmt_usd(total_usd)} "
-                            f"({share * 100:.1f}% > 40% across {len(task_totals)} tasks){cost_note}"
+                            f"({share_pct:.1f}% > 40% across {len(task_totals)} tasks){cost_note}"
                         ),
                         "details": det,
                     })
@@ -2253,8 +2427,8 @@ def _audit_cost_totals(
         logical_outcomes = collect_logical_task_outcomes(watch, facts, resolve_owner)
         unmerged_items: list[tuple[str, str, float]] = []
         for tid, slot in merged_owners.items():
-            tid_usd = slot["total"] if slot["has_total"] else (sum(slot["roles"].values()) if slot["roles"] else 0.0)
-            if tid_usd <= 0:
+            tid_usd = slot["total"] if slot["has_total"] else (_safe_sum(slot["roles"].values()) or 0.0)
+            if not math.isfinite(tid_usd) or tid_usd <= 0:
                 continue
             outcome = logical_outcomes.get(tid)
             if outcome is None:
@@ -2262,9 +2436,12 @@ def _audit_cost_totals(
             if outcome["status"] in UNMERGED_TASK_STATUSES and not outcome["leave_on_branch"]:
                 unmerged_items.append((tid, outcome["status"], tid_usd))
         if unmerged_items:
-            unmerged_usd = sum(u for _, _, u in unmerged_items)
-            unmerged_share = unmerged_usd / total_usd
-            if unmerged_share >= UNMERGED_SPEND_SHARE_THRESHOLD - 1e-9:
+            unmerged_usd = _safe_sum(u for _, _, u in unmerged_items)
+            unmerged_share = _safe_ratio(unmerged_usd, total_usd) if unmerged_usd is not None else None
+            unmerged_pct = _safe_pct(unmerged_usd, total_usd) if unmerged_usd is not None else None
+            if unmerged_usd is None or unmerged_share is None or unmerged_pct is None:
+                coverage_gaps.append((scope_round, f"{rel_costs}{scope_tag}: unmerged task spend ratio overflowed (skipped)"))
+            elif unmerged_share >= UNMERGED_SPEND_SHARE_THRESHOLD - 1e-9:
                 unmerged_items.sort(key=lambda item: (-item[2], item[0]))
                 breakdown_str = ", ".join(f"{tid} {fmt_usd(usd)} ({st})" for tid, st, usd in unmerged_items)
                 t_word = "task" if len(unmerged_items) == 1 else "tasks"
@@ -2280,7 +2457,7 @@ def _audit_cost_totals(
                     "source": rel_costs,
                     "unmerged_usd": round(unmerged_usd, 2),
                     "total_usd": round(total_usd, 2),
-                    "share_pct": round(unmerged_share * 100, 1),
+                    "share_pct": round(unmerged_pct, 1),
                     "threshold_pct": round(UNMERGED_SPEND_SHARE_THRESHOLD * 100, 1),
                     "tasks": [
                         {"task": tid, "status": st, "usd": round(usd, 2)}
@@ -2300,7 +2477,7 @@ def _audit_cost_totals(
                     "source": rel_costs,
                     "message": (
                         f"unmerged/stopped task spend is {fmt_usd(unmerged_usd)} of {fmt_usd(total_usd)} "
-                        f"({unmerged_share * 100:.1f}% >= 25% threshold across {len(unmerged_items)} {t_word}: "
+                        f"({unmerged_pct:.1f}% >= 25% threshold across {len(unmerged_items)} {t_word}: "
                         f"{breakdown_str}){cost_note}"
                     ),
                     "details": det,
@@ -4035,6 +4212,55 @@ def _md_cell(value: object) -> str:
     return one_line(value).replace("|", "/")
 
 
+def _strip_trailing_effort(text: str) -> str:
+    """Strip recognized trailing effort tokens (slash-, space-, or hyphen-separated, e.g.
+    'claude-opus-5-5/high', 'gemini-4-neon-high', 'gemini-4-neon extra high') in strict O(N) time
+    from the right, avoiding regex backtracking on long separator runs."""
+    end = len(text)
+    while end > 0:
+        while end > 0 and text[end - 1] in " ,/-":
+            end -= 1
+        if end == 0:
+            return ""
+        # Extract up to 3 trailing word tokens scanning monotonically leftward.
+        tokens: list[tuple[str, int]] = []  # (word_lower, start_index_of_preceding_separator)
+        pos = end
+        for _ in range(3):
+            w_end = pos
+            while pos > 0 and text[pos - 1] not in EFFORT_SEP_CHARS and text[pos - 1] != ",":
+                pos -= 1
+            if pos == w_end:
+                break
+            word = text[pos:w_end].lower()
+            sep_end = pos
+            while pos > 0 and text[pos - 1] in EFFORT_SEP_CHARS:
+                pos -= 1
+            if pos == sep_end:
+                # Word reached index 0 (or a comma with no separator): cannot be a separated suffix.
+                tokens.append((word, -1))
+                break
+            tokens.append((word, pos))
+
+        # Match longest recognized phrase first (3-word, 2-word, 1-word) requiring a preceding separator.
+        matched_cut: int | None = None
+        if len(tokens) >= 3 and tokens[2][1] >= 0:
+            phrase3 = (tokens[2][0], tokens[1][0], tokens[0][0])
+            if phrase3 in EFFORT_MULTI_TOKENS:
+                matched_cut = tokens[2][1]
+        if matched_cut is None and len(tokens) >= 2 and tokens[1][1] >= 0:
+            phrase2 = (tokens[1][0], tokens[0][0])
+            if phrase2 in EFFORT_MULTI_TOKENS:
+                matched_cut = tokens[1][1]
+        if matched_cut is None and len(tokens) >= 1 and tokens[0][1] >= 0:
+            if tokens[0][0] in EFFORT_SINGLE_TOKENS:
+                matched_cut = tokens[0][1]
+
+        if matched_cut is None:
+            return text[:end]
+        end = matched_cut
+    return ""
+
+
 def normalize_author_model(raw: object) -> str | None:
     """Normalize a task author or model label across facts.json, watch.json, review.json, and
     costs.json into a canonical model display key, or None if the input names only a bare harness."""
@@ -4064,13 +4290,8 @@ def normalize_author_model(raw: object) -> str | None:
     text = re.sub(r"\([^)]*\)", "", text)
     text = AUTHOR_COMMA_EFFORT_RE.sub("", text)
     text = AUTHOR_HOST_PREFIX_RE.sub("", " ".join(text.split())).strip(" ,")
-    # Strip trailing effort suffix whether slash-, space-, or hyphen-separated (e.g. "claude-opus-5-5/high",
-    # "gemini-4-neon-high", "gemini-4-neon high") before stripping leading provider slash prefixes.
-    while text:
-        stripped = AUTHOR_TRAILING_EFFORT_RE.sub("", text).strip(" ,/-")
-        if stripped == text:
-            break
-        text = stripped
+    # Strip trailing effort suffix in linear time before stripping leading provider slash prefixes.
+    text = _strip_trailing_effort(text)
     if not text or AUTHOR_HARNESS_ONLY_RE.match(text) or AUTHOR_ONLY_EFFORT_RE.match(text):
         return None
 
@@ -4359,9 +4580,14 @@ def _scan_one_run_for_totals(
     elif costs_status != "missing":
         skipped_files.append({"path": f"{run_name}/{'/'.join(costs_rel)}", "why": costs_detail})
 
-    # Completed-run filter: require valid facts.json, valid costs.json, or watch.json with finished.
-    watch_finished = isinstance(watch, dict) and non_empty_text(watch.get("finished"))
-    if facts is None and costs is None and not watch_finished:
+    # Completed-run lifecycle filter: a valid watch.json without a non-empty "finished" timestamp
+    # marks an active or reopened run (finish.md clears watch.finished when starting a new round)
+    # and vetoes prior-round facts.json / costs.json artifacts. Fall back to facts.json / costs.json
+    # only when watch.json is absent.
+    if watch is not None:
+        if not non_empty_text(watch.get("finished")):
+            return None, []
+    elif facts is None and costs is None:
         return None, []
 
     # Discover and read valid finished review.json records.
@@ -4598,6 +4824,7 @@ def _scan_one_run_for_totals(
     costs_usable, _, _ = check_costs_completeness(totals_obj) if costs is not None else (False, [], 0)
     uncounted_total = 0
     uncounted_by_role: dict[str, int] = {}
+    qualified_total = 0
     total_usd: float | None = None
     review_usd: float | None = None
     unmerged_usd: float | None = None
@@ -4605,23 +4832,36 @@ def _scan_one_run_for_totals(
     review_pct: float | None = None
 
     if costs_usable and isinstance(totals_obj, dict):
-        uncounted_total, uncounted_by_role = extract_uncounted_breakdown(totals_obj, costs.get("lines") if costs else None)
+        uncounted_total, uncounted_by_role, qualified_total = extract_uncounted_breakdown(
+            totals_obj, costs.get("lines") if costs else None
+        )
         total_usd = float(totals_obj["total"])
         rev_raw = totals_obj["by_role"].get("reviewer", 0.0)
         if is_number(rev_raw) and float(rev_raw) >= 0:
-            review_usd = float(rev_raw)
-            review_pct = round((review_usd / total_usd) * 100.0, 1)
+            rev_cand = float(rev_raw)
+            rpct = _safe_pct(rev_cand, total_usd)
+            if rpct is not None:
+                review_usd = rev_cand
+                review_pct = round(rpct, 1)
         if logical_outcomes:
-            u_sum = 0.0
+            u_vals: list[float] = []
+            u_overflow = False
             for tid, c_slot in merged_costs.items():
-                tid_usd = c_slot["total"] if c_slot["has_total"] else (sum(c_slot["roles"].values()) if c_slot["roles"] else 0.0)
+                tid_usd = c_slot["total"] if c_slot["has_total"] else (_safe_sum(c_slot["roles"].values()) or 0.0)
+                if not math.isfinite(tid_usd):
+                    u_overflow = True
+                    break
                 if tid_usd <= 0:
                     continue
                 outcome = logical_outcomes.get(tid)
                 if outcome and outcome["status"] in UNMERGED_TASK_STATUSES and not outcome["leave_on_branch"]:
-                    u_sum += tid_usd
-            unmerged_usd = round(u_sum, 2)
-            unmerged_pct = round((u_sum / total_usd) * 100.0, 1)
+                    u_vals.append(tid_usd)
+            if not u_overflow:
+                u_sum = _safe_sum(u_vals)
+                upct = _safe_pct(u_sum, total_usd) if u_sum is not None else None
+                if u_sum is not None and upct is not None:
+                    unmerged_usd = round(u_sum, 2)
+                    unmerged_pct = round(upct, 1)
 
     all_gate_rounds = [_gate_numbered_rounds(rec) for _, rec in valid_gates]
     avg_rounds = round(sum(all_gate_rounds) / len(all_gate_rounds), 2) if all_gate_rounds else None
@@ -4640,6 +4880,7 @@ def _scan_one_run_for_totals(
         "review_spend_pct": review_pct,
         "uncounted_threads": uncounted_total,
         "uncounted_by_role": dict(uncounted_by_role),
+        "partial_threads": qualified_total,
         "gates": len(all_gate_rounds),
         "total_gate_rounds": sum(all_gate_rounds),
         "avg_rounds": avg_rounds,
@@ -4656,10 +4897,12 @@ def collect_totals(runs_dir: Path, since: str | None = None, *, explicit_runs_di
     all_task_rows: list[dict] = []
 
     try:
-        base_fd = os.open(runs_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        base_fd = _open_dir_nofollow_leaf(runs_dir)
     except OSError as err:
         if not explicit_runs_dir and err.errno == errno.ENOENT:
             base_fd = -1
+        elif err.errno == errno.ELOOP:
+            raise AuditUsageError(f"{str(runs_dir)!r} is a symlink (symlinks are not followed)")
         elif err.errno == errno.ENOTDIR:
             raise AuditUsageError(f"{str(runs_dir)!r} is not a directory")
         else:
@@ -4709,8 +4952,16 @@ def collect_totals(runs_dir: Path, since: str | None = None, *, explicit_runs_di
         first_pass_cnt = sum(1 for x in reviewed if x["first_pass"] is True)
         merged_cnt = sum(1 for x in items if x["merged"])
         gate_rounds = [r for x in items for r in x["gate_rounds"]]
-        merged_usds = [x["task_review_usd"] for x in items if x["merged"] and x["task_review_usd"] is not None]
-        worked_mins = [x["worked_minutes"] for x in items if x["worked_minutes"] is not None]
+        merged_usds = [
+            x["task_review_usd"] for x in items
+            if x["merged"] and x["task_review_usd"] is not None and math.isfinite(x["task_review_usd"])
+        ]
+        worked_mins = [
+            x["worked_minutes"] for x in items
+            if x["worked_minutes"] is not None and math.isfinite(x["worked_minutes"])
+        ]
+        med_usd = float(statistics.median(merged_usds)) if merged_usds else None
+        med_min = float(statistics.median(worked_mins)) if worked_mins else None
 
         by_model_level.append({
             "model": model,
@@ -4723,9 +4974,9 @@ def collect_totals(runs_dir: Path, since: str | None = None, *, explicit_runs_di
             "merge_pct": round((merged_cnt / n_tasks) * 100.0, 1) if n_tasks else None,
             "gates": len(gate_rounds),
             "avg_rounds": round(sum(gate_rounds) / len(gate_rounds), 2) if gate_rounds else None,
-            "median_usd_per_merged": round(float(statistics.median(merged_usds)), 2) if merged_usds else None,
+            "median_usd_per_merged": round(med_usd, 2) if med_usd is not None and math.isfinite(med_usd) else None,
             "costed_merged_tasks": len(merged_usds),
-            "median_worked_minutes": round(float(statistics.median(worked_mins)), 1) if worked_mins else None,
+            "median_worked_minutes": round(med_min, 1) if med_min is not None and math.isfinite(med_min) else None,
             "timed_tasks": len(worked_mins),
         })
 
@@ -4741,11 +4992,27 @@ def collect_totals(runs_dir: Path, since: str | None = None, *, explicit_runs_di
 
     unmerged_costed = [r for r in run_rows if r["unmerged_usd"] is not None and r["total_usd"] is not None and r["total_usd"] > 0]
     review_costed = [r for r in run_rows if r["review_usd"] is not None and r["total_usd"] is not None and r["total_usd"] > 0]
-    overall_unmerged_usd = round(sum(r["unmerged_usd"] for r in unmerged_costed), 2) if unmerged_costed else None
-    overall_unmerged_denom = sum(r["total_usd"] for r in unmerged_costed) if unmerged_costed else 0.0
-    overall_review_usd = round(sum(r["review_usd"] for r in review_costed), 2) if review_costed else None
-    overall_review_denom = sum(r["total_usd"] for r in review_costed) if review_costed else 0.0
-    overall_total_usd = round(sum(r["total_usd"] for r in run_rows if r["total_usd"] is not None), 2) if any(r["total_usd"] is not None for r in run_rows) else None
+    raw_ov_unmerged = _safe_sum(r["unmerged_usd"] for r in unmerged_costed) if unmerged_costed else None
+    raw_ov_unmerged_den = _safe_sum(r["total_usd"] for r in unmerged_costed) if unmerged_costed else None
+    raw_ov_review = _safe_sum(r["review_usd"] for r in review_costed) if review_costed else None
+    raw_ov_review_den = _safe_sum(r["total_usd"] for r in review_costed) if review_costed else None
+    total_vals = [r["total_usd"] for r in run_rows if r["total_usd"] is not None]
+    raw_ov_total = _safe_sum(total_vals) if total_vals else None
+
+    overall_unmerged_pct = (
+        round(p, 1)
+        if raw_ov_unmerged is not None and raw_ov_unmerged_den is not None
+        and (p := _safe_pct(raw_ov_unmerged, raw_ov_unmerged_den)) is not None
+        else None
+    )
+    overall_review_pct = (
+        round(p, 1)
+        if raw_ov_review is not None and raw_ov_review_den is not None
+        and (p := _safe_pct(raw_ov_review, raw_ov_review_den)) is not None
+        else None
+    )
+    overall_unmerged_partial = any((r["uncounted_threads"] > 0 or r["partial_threads"] > 0) for r in unmerged_costed)
+    overall_review_partial = any((r["uncounted_threads"] > 0 or r["partial_threads"] > 0) for r in review_costed)
 
     # Clean internal-only accumulator keys from emitted run rows.
     emitted_runs = [
@@ -4759,15 +5026,15 @@ def collect_totals(runs_dir: Path, since: str | None = None, *, explicit_runs_di
         "last_date": max(dates_present) if dates_present else None,
         "merged_tasks": sum_merged,
         "total_tasks": sum_total_tasks,
-        "unmerged_usd": overall_unmerged_usd,
-        "review_usd": overall_review_usd,
-        "total_usd": overall_total_usd,
-        "unmerged_spend_pct": round((overall_unmerged_usd / overall_unmerged_denom) * 100.0, 1)
-        if overall_unmerged_usd is not None and overall_unmerged_denom > 0
-        else None,
-        "review_spend_pct": round((overall_review_usd / overall_review_denom) * 100.0, 1)
-        if overall_review_usd is not None and overall_review_denom > 0
-        else None,
+        "unmerged_usd": round(raw_ov_unmerged, 2) if raw_ov_unmerged is not None else None,
+        "review_usd": round(raw_ov_review, 2) if raw_ov_review is not None else None,
+        "total_usd": round(raw_ov_total, 2) if raw_ov_total is not None else None,
+        "unmerged_spend_pct": overall_unmerged_pct,
+        "review_spend_pct": overall_review_pct,
+        "unmerged_partial": overall_unmerged_partial,
+        "review_partial": overall_review_partial,
+        "uncounted_threads": sum(r["uncounted_threads"] for r in run_rows),
+        "partial_threads": sum(r["partial_threads"] for r in run_rows),
         "gates": sum_gates,
         "avg_rounds": round(sum_gate_rounds / sum_gates, 2) if sum_gates else None,
         "fable_opinions": sum_fable,
@@ -4786,9 +5053,11 @@ def collect_totals(runs_dir: Path, since: str | None = None, *, explicit_runs_di
 
 
 def _fmt_pct_cell(val: float | None) -> str:
-    if val is None:
+    if val is None or not is_number(val):
         return "–"
     rounded = round(float(val), 1)
+    if not math.isfinite(rounded):
+        return "–"
     if rounded == int(rounded):
         return f"{int(rounded)}%"
     return f"{rounded:.1f}%"
@@ -4839,18 +5108,19 @@ def format_totals_markdown(data: dict) -> str:
         lines.append("")
         lines.append("| Run | Date | Tasks (merged/total) | Unmerged spend % | Review spend % | Avg rounds/gate | Fable opinions |")
         lines.append("|---|---|---:|---:|---:|---:|---:|")
-        any_partial_run = False
+        any_partial_cell = False
         for r in data["runs"]:
             dt_str = r["date"] or "–"
             tasks_str = f"{r['merged_tasks']}/{r['total_tasks']}" if r["total_tasks"] > 0 else "–"
             u_str = _fmt_pct_cell(r["unmerged_spend_pct"])
             rev_str = _fmt_pct_cell(r["review_spend_pct"])
-            if r["uncounted_threads"] > 0:
-                any_partial_run = True
+            if r["uncounted_threads"] > 0 or r.get("partial_threads", 0) > 0:
                 if u_str != "–":
                     u_str += "*"
+                    any_partial_cell = True
                 if rev_str != "–":
                     rev_str += "*"
+                    any_partial_cell = True
             ar_str = f"{r['avg_rounds']:.1f}" if r["avg_rounds"] is not None else "–"
             fab_str = str(r["fable_opinions"])
             lines.append(
@@ -4863,14 +5133,20 @@ def format_totals_markdown(data: dict) -> str:
         ov_tasks = f"{ov['merged_tasks']}/{ov['total_tasks']}" if ov["total_tasks"] > 0 else "–"
         ov_u = _fmt_pct_cell(ov["unmerged_spend_pct"])
         ov_rev = _fmt_pct_cell(ov["review_spend_pct"])
+        if ov.get("unmerged_partial") and ov_u != "–":
+            ov_u += "*"
+            any_partial_cell = True
+        if ov.get("review_partial") and ov_rev != "–":
+            ov_rev += "*"
+            any_partial_cell = True
         ov_ar = f"{ov['avg_rounds']:.1f}" if ov["avg_rounds"] is not None else "–"
         lines.append(
             f"| **Overall ({n_runs} {run_word})** | **{ov_span}** | **{ov_tasks}** | "
             f"**{ov_u}** | **{ov_rev}** | **{ov_ar}** | **{ov['fable_opinions']}** |"
         )
-        if any_partial_run:
+        if any_partial_cell:
             lines.append("")
-            lines.append("*\\* Spend percentages marked with `*` were evaluated on counted spend with partial uncounted threads.*")
+            lines.append("*\\* Spend percentages marked with `*` include runs with uncounted or partial-coverage threads.*")
 
     skipped = data.get("skipped_files") or []
     if skipped:
@@ -4934,7 +5210,7 @@ def main(argv: list[str]) -> int:
             print(f"audit-run: {err}", file=sys.stderr)
             return 2
         if args.as_json:
-            print(json.dumps(totals_data, indent=2, ensure_ascii=False))
+            print(json.dumps(totals_data, indent=2, ensure_ascii=False, allow_nan=False))
         else:
             print(format_totals_markdown(totals_data), end="")
         return 0
@@ -4954,9 +5230,11 @@ def main(argv: list[str]) -> int:
 
     run_dir = Path(args.run_dir)
     try:
-        root_fd = os.open(run_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        root_fd = _open_dir_nofollow_leaf(run_dir)
     except OSError as err:
-        if err.errno == errno.ENOTDIR:
+        if err.errno == errno.ELOOP:
+            print(f"audit-run: {args.run_dir!r} is a symlink (symlinks are not followed)", file=sys.stderr)
+        elif err.errno == errno.ENOTDIR:
             print(f"audit-run: {args.run_dir!r} is not a directory", file=sys.stderr)
         else:
             print(f"audit-run: cannot access run directory {args.run_dir!r}: {err.strerror or err}", file=sys.stderr)
@@ -4971,7 +5249,7 @@ def main(argv: list[str]) -> int:
         os.close(root_fd)
 
     if args.as_json:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(format_human(report), end="")
     return 0

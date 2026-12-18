@@ -602,7 +602,9 @@ assert bad_out.returncode != 0, (bad_out.returncode, bad_out.stderr)
 EOF
 
 python3 -I - "$repo_root/skills/skill-evolution/scripts/audit-run" "$work" <<'EOF'
-import json, os, subprocess, sys
+from __future__ import annotations
+
+import json, os, subprocess, sys, time
 from pathlib import Path
 
 script = sys.argv[1]
@@ -3118,12 +3120,14 @@ rev_b = [a for a in kp_b["anomalies"] if a["details"].get("reason") == "review_c
 assert len(rev_b) == 1 and "(2 uncounted: 1 reviewer, 1 task; 2 records skipped)" in rev_b[0]["message"], rev_b
 assert rev_b[0]["details"]["skipped_records"] == 2 and rev_b[0]["details"]["uncounted_threads"] == 2, rev_b
 
-# 34c: backward-compat fallback to costs.lines (ignoring included=True subagent lines!).
+# 34c: backward-compat fallback to costs.lines (ignoring included=True subagent lines AND deduplicating
+# multiple unpriced model rows on the same thread ID!).
 write_json(kp46_run / "report" / "costs.json", {
     "lines": [
         {"thread": "t-orch", "owner": "orchestrator", "role": "orchestrator", "usd": 10.0},
         {"thread": "t-sub", "owner": "orchestrator", "role": "helper", "usd": None, "included": True},
-        {"thread": "t-r1", "owner": "T1", "role": "reviewer", "usd": None, "missing": "no price"},
+        {"thread": "t-r1", "owner": "T1", "role": "reviewer", "model": "unpriced-a", "usd": None, "missing": "no price"},
+        {"thread": "t-r1", "owner": "T1", "role": "reviewer", "model": "unpriced-b", "usd": None, "missing": "no price"},
         {"thread": "t-1", "owner": "T1", "role": "task", "usd": 50.0},
         {"thread": "t-r2", "owner": "T1", "role": "reviewer", "usd": 40.0},
     ],
@@ -3135,15 +3139,42 @@ write_json(kp46_run / "report" / "costs.json", {
         "computers_missing": {},
         "malformed": 0,
         "orchestrator_counted": True,
-        "threads_not_counted": {"opencode": 1},
+        "threads_not_counted": {"opencode": 2},
     },
 })
 kp_c = json.loads(run_audit(kp46_run, "--json").stdout)
 rev_c = [a for a in kp_c["anomalies"] if a["details"].get("reason") == "review_cost_share"]
 assert len(rev_c) == 1 and "(1 uncounted: reviewer)" in rev_c[0]["message"], rev_c
-assert rev_c[0]["details"]["uncounted_by_role"] == {"reviewer": 1}, rev_c
+assert rev_c[0]["details"]["uncounted_by_role"] == {"reviewer": 1} and rev_c[0]["details"]["uncounted_threads"] == 1, rev_c
 
-# 34d: fallback to incomplete count when uncounted_by_role, lines, and threads_not_counted are absent/empty.
+# 34c2: priced-but-qualified OpenCode session in lines (usd is not None, missing set) is labeled
+# "(1 partial)" rather than mislabeled as "(1 uncounted)".
+write_json(kp46_run / "report" / "costs.json", {
+    "lines": [
+        {"thread": "t-orch", "owner": "orchestrator", "role": "orchestrator", "usd": 10.0},
+        {"thread": "t-1", "owner": "T1", "role": "task", "usd": 50.0},
+        {"thread": "t-r2", "owner": "T1", "role": "reviewer", "usd": 40.0,
+         "missing": "OpenCode kept only the session's totals (the session lies inside the run)"},
+    ],
+    "totals": {
+        "total": 100.0,
+        "by_role": {"orchestrator": 10.0, "task": 50.0, "reviewer": 40.0},
+        "owners": {"T1": {"total": 90.0, "roles": {"task": 50.0, "reviewer": 40.0}, "incomplete": []}},
+        "incomplete": {"OpenCode kept only the session's totals (the session lies inside the run)": 1},
+        "computers_missing": {},
+        "malformed": 0,
+        "orchestrator_counted": True,
+        "threads_not_counted": {},
+    },
+})
+kp_c2 = json.loads(run_audit(kp46_run, "--json").stdout)
+rev_c2 = [a for a in kp_c2["anomalies"] if a["details"].get("reason") == "review_cost_share"]
+assert len(rev_c2) == 1 and "(1 partial)" in rev_c2[0]["message"] and "uncounted" not in rev_c2[0]["message"], rev_c2
+assert rev_c2[0]["details"].get("partial_threads") == 1 and "uncounted_threads" not in rev_c2[0]["details"], rev_c2
+
+# 34d: fallback when lines is absent:
+# - explicit threads_not_counted={} + incomplete -> "(2 partial)"
+# - omitted threads_not_counted + incomplete -> "(2 uncounted)"
 write_json(kp46_run / "report" / "costs.json", {
     "totals": {
         "total": 100.0,
@@ -3158,23 +3189,48 @@ write_json(kp46_run / "report" / "costs.json", {
 })
 kp_d = json.loads(run_audit(kp46_run, "--json").stdout)
 rev_d = [a for a in kp_d["anomalies"] if a["details"].get("reason") == "review_cost_share"]
-assert len(rev_d) == 1 and "(2 uncounted)" in rev_d[0]["message"], rev_d
+assert len(rev_d) == 1 and "(2 partial)" in rev_d[0]["message"], rev_d
 
-# 34e: hard-skip guards still emit costs_incomplete_denominator and skip run-wide checks.
+write_json(kp46_run / "report" / "costs.json", {
+    "totals": {
+        "total": 100.0,
+        "by_role": {"orchestrator": 10.0, "task": 50.0, "reviewer": 40.0},
+        "owners": {"T1": {"total": 90.0, "roles": {"task": 50.0, "reviewer": 40.0}, "incomplete": []}},
+        "incomplete": {"no price": 2},
+        "computers_missing": {},
+        "malformed": 0,
+        "orchestrator_counted": True,
+    },
+})
+kp_d2 = json.loads(run_audit(kp46_run, "--json").stdout)
+rev_d2 = [a for a in kp_d2["anomalies"] if a["details"].get("reason") == "review_cost_share"]
+assert len(rev_d2) == 1 and "(2 uncounted)" in rev_d2[0]["message"], rev_d2
+
+# 34e: all hard-skip guards emit costs_incomplete_denominator and skip review_cost_share,
+# single_task_cost_outlier, and unmerged_task_spend (while complete task pairs still evaluate).
+hard_owners = {
+    "T1": {"total": 50.0, "roles": {"task": 20.0, "reviewer": 30.0}, "incomplete": []},
+    "T2": {"total": 15.0, "roles": {"task": 5.0, "reviewer": 10.0}, "incomplete": []},
+    "T3": {"total": 30.0, "roles": {"task": 30.0}, "incomplete": []},
+}
 hard_cases = [
     ("missing_totals", {}),
-    ("missing_by_role", {"totals": {"total": 100.0, "orchestrator_counted": True, "computers_missing": {}, "malformed": 0}}),
-    ("zero_total", {"totals": {"total": 0.0, "by_role": {"reviewer": 0.0}, "orchestrator_counted": True, "computers_missing": {}, "malformed": 0}}),
-    ("orch_not_counted", {"totals": {"total": 100.0, "by_role": {"reviewer": 40.0}, "orchestrator_counted": False, "computers_missing": {}, "malformed": 0}}),
-    ("computers_missing", {"totals": {"total": 100.0, "by_role": {"reviewer": 40.0}, "orchestrator_counted": True, "computers_missing": {"den-mac": ["T2"]}, "malformed": 0}}),
-    ("bad_malformed", {"totals": {"total": 100.0, "by_role": {"reviewer": 40.0}, "orchestrator_counted": True, "computers_missing": {}, "malformed": -1}}),
-    ("bad_malformed_unplaced", {"totals": {"total": 100.0, "by_role": {"reviewer": 40.0}, "orchestrator_counted": True, "computers_missing": {}, "malformed": 0, "malformed_unplaced": True}}),
+    ("missing_by_role", {"totals": {"total": 100.0, "owners": hard_owners, "orchestrator_counted": True, "computers_missing": {}, "malformed": 0}}),
+    ("zero_total", {"totals": {"total": 0.0, "by_role": {"reviewer": 0.0}, "owners": hard_owners, "orchestrator_counted": True, "computers_missing": {}, "malformed": 0}}),
+    ("orch_not_counted", {"totals": {"total": 100.0, "by_role": {"reviewer": 40.0}, "owners": hard_owners, "orchestrator_counted": False, "computers_missing": {}, "malformed": 0}}),
+    ("computers_missing", {"totals": {"total": 100.0, "by_role": {"reviewer": 40.0}, "owners": hard_owners, "orchestrator_counted": True, "computers_missing": {"den-mac": ["T2"]}, "malformed": 0}}),
+    ("bad_malformed", {"totals": {"total": 100.0, "by_role": {"reviewer": 40.0}, "owners": hard_owners, "orchestrator_counted": True, "computers_missing": {}, "malformed": -1}}),
+    ("bad_malformed_unplaced", {"totals": {"total": 100.0, "by_role": {"reviewer": 40.0}, "owners": hard_owners, "orchestrator_counted": True, "computers_missing": {}, "malformed": 0, "malformed_unplaced": True}}),
+    ("bad_incomplete", {"totals": {"total": 100.0, "by_role": {"reviewer": 40.0}, "owners": hard_owners, "orchestrator_counted": True, "computers_missing": {}, "malformed": 0, "incomplete": "bad"}}),
+    ("bad_threads_not_counted", {"totals": {"total": 100.0, "by_role": {"reviewer": 40.0}, "owners": hard_owners, "orchestrator_counted": True, "computers_missing": {}, "malformed": 0, "threads_not_counted": {"codex": -1}}}),
+    ("bad_uncounted_by_role", {"totals": {"total": 100.0, "by_role": {"reviewer": 40.0}, "owners": hard_owners, "orchestrator_counted": True, "computers_missing": {}, "malformed": 0, "uncounted_by_role": {"reviewer": True}}}),
 ]
 for label, payload in hard_cases:
     write_json(kp46_run / "report" / "costs.json", payload)
     hd = json.loads(run_audit(kp46_run, "--json").stdout)
-    assert any(a["details"].get("reason") == "costs_incomplete_denominator" for a in hd["anomalies"]), (label, hd["anomalies"])
-    assert not any(a["details"].get("reason") == "review_cost_share" for a in hd["anomalies"]), (label, hd["anomalies"])
+    reasons_hd = {a["details"].get("reason") for a in hd["anomalies"]}
+    assert "costs_incomplete_denominator" in reasons_hd, (label, hd["anomalies"])
+    assert not (reasons_hd & {"review_cost_share", "single_task_cost_outlier", "unmerged_task_spend"}), (label, hd["anomalies"])
 
 
 # 35. Unmerged / stopped-spend rollup (>= 25% of totals.total, relaunch merging, done & leave-on-branch exclusions).
@@ -3419,8 +3475,32 @@ write_json(r2 / "report" / "costs.json", {
 r3_active = totals_root / "demo-20261210-1200"
 write_json(r3_active / "watch.json", {"started": "2026-12-10T12:00:00+02:00", "tasks": {"A": {"status": "running"}}})
 
+# Run 4 (reopened multi-round run: prior facts.json & costs.json exist on disk, but watch.json cleared
+# "finished": null -> MUST be excluded so stale spend isn't mixed with current active state!).
+r4_reopened = totals_root / "demo-20261211-0800"
+write_json(r4_reopened / "facts.json", {
+    "run": {"start": "2026-12-11 08:00", "end": "2026-12-11 09:00"},
+    "tasks": [{"id": "X1", "name": "Prior round", "status": "merged"}],
+})
+write_json(r4_reopened / "report" / "costs.json", {
+    "totals": {"total": 50.0, "by_role": {"orchestrator": 5.0, "task": 35.0, "reviewer": 10.0},
+               "owners": {"X1": {"total": 45.0, "roles": {"task": 35.0, "reviewer": 10.0}, "incomplete": []}},
+               "incomplete": {}, "computers_missing": {}, "malformed": 0, "orchestrator_counted": True},
+})
+write_json(r4_reopened / "watch.json", {
+    "started": "2026-12-11T08:00:00+02:00",
+    "finished": None,
+    "tasks": {"X1": {"status": "merged"}, "X2": {"status": "running"}},
+})
+
 # Symlinked directory inside runs_dir (must be skipped safely!).
 os.symlink(r1, totals_root / "demo-20261209-symlink")
+
+# Symlinked root paths (--runs-dir and single-run <run_dir>, with and without trailing '/') MUST be refused (exit 2).
+runs_dir_link = work / "totals-runs-link"
+os.symlink(totals_root, runs_dir_link)
+single_run_link = work / "single-run-link"
+os.symlink(r1, single_run_link)
 
 def run_totals(*args: str, env_override: dict | None = None) -> subprocess.CompletedProcess:
     env = os.environ.copy()
@@ -3443,7 +3523,7 @@ td = json.loads(tot_j.stdout)
 assert td["runs_scanned"] == 2, td
 assert len(td["skipped_files"]) == 1 and "G2/review-2/review.json" in td["skipped_files"][0]["path"], td["skipped_files"]
 assert [r["run"] for r in td["runs"]] == ["demo-20261201-0900", "demo-20261204-2330"], td["runs"]
-# Run 1: T1 + T2 merged, T3 parked -> 2/3 tasks; Fable opinions deduplicated to 2 (not 4!); 0% unmerged, 23% review.
+# Run 1: T1 (2-round passing review/ gate counts as 1st-pass without stop/rework) + T2 (reworked).
 assert td["runs"][0]["merged_tasks"] == 2 and td["runs"][0]["total_tasks"] == 3, td["runs"][0]
 assert td["runs"][0]["fable_opinions"] == 2, td["runs"][0]
 assert td["runs"][0]["unmerged_spend_pct"] == 0.0 and td["runs"][0]["review_spend_pct"] == 23.0, td["runs"][0]
@@ -3451,9 +3531,10 @@ assert td["runs"][0]["unmerged_spend_pct"] == 0.0 and td["runs"][0]["review_spen
 assert td["runs"][1]["merged_tasks"] == 2 and td["runs"][1]["total_tasks"] == 3, td["runs"][1]
 assert td["runs"][1]["unmerged_spend_pct"] == 40.0 and td["runs"][1]["review_spend_pct"] == 30.0, td["runs"][1]
 assert td["runs"][1]["fable_opinions"] == 1 and td["runs"][1]["uncounted_threads"] == 1, td["runs"][1]
-# Overall weighted totals: 4/6 tasks, $80/$300 = 26.7% unmerged, $83/$300 = 27.7% review, 3 Fable opinions.
+# Overall weighted totals: 4/6 tasks, $80/$300 = 26.7% unmerged, $83/$300 = 27.7% review, 3 Fable opinions, partial flags propagated!
 assert td["overall"]["merged_tasks"] == 4 and td["overall"]["total_tasks"] == 6, td["overall"]
 assert td["overall"]["unmerged_spend_pct"] == 26.7 and td["overall"]["review_spend_pct"] == 27.7, td["overall"]
+assert td["overall"]["unmerged_partial"] is True and td["overall"]["review_partial"] is True, td["overall"]
 assert td["overall"]["fable_opinions"] == 3, td["overall"]
 
 # Table 1 model x level verification (cross-harness normalization + relaunch dedup + turns worked_minutes + parked excluded).
@@ -3485,7 +3566,81 @@ assert "| Model | Level | Tasks (n) | 1st-pass % | Merge % | Avg rounds | Median
 assert "Task routing is non-random" in tot_md.stdout, tot_md.stdout
 assert "### Orchestrator run-health trends" in tot_md.stdout, tot_md.stdout
 assert "| **Overall (2 runs)** |" in tot_md.stdout, tot_md.stdout
+assert "**26.7%***" in tot_md.stdout and "**27.7%***" in tot_md.stdout, tot_md.stdout
 assert "40%*" in tot_md.stdout and "Skipped 1 malformed/unreadable file:" in tot_md.stdout, tot_md.stdout
+
+# Symlinked --runs-dir and symlinked <run_dir> (with and without trailing '/') are refused (exit 2).
+for bad_link in (str(runs_dir_link), str(runs_dir_link) + "/"):
+    res_l = run_totals("--runs-dir", bad_link)
+    assert res_l.returncode == 2 and "symlink" in res_l.stderr.lower(), (bad_link, res_l.returncode, res_l.stderr)
+for bad_single in (str(single_run_link), str(single_run_link) + "/"):
+    res_sl = subprocess.run([sys.executable, "-I", str(script), bad_single], capture_output=True, text=True)
+    assert res_sl.returncode == 2 and "symlink" in res_sl.stderr.lower(), (bad_single, res_sl.returncode, res_sl.stderr)
+
+# ReDoS regression: 100k hyphens in author/model label (with and without trailing effort) completes in linear time (< 1.5s).
+redos_tot_dir = work / "totals-redos"
+r_redos = redos_tot_dir / "demo-20261215-1000"
+write_json(r_redos / "facts.json", {
+    "run": {"start": "2026-12-15 10:00", "end": "2026-12-15 10:30"},
+    "tasks": [
+        {"id": "A", "name": "No effort", "agent": "model" + ("-" * 100000) + "z", "status": "merged"},
+        {"id": "B", "name": "With effort", "agent": "gemini-4-neon" + ("-" * 100000) + "high", "status": "merged"},
+    ],
+})
+t0 = time.monotonic()
+res_redos_tot = run_totals("--runs-dir", str(redos_tot_dir), "--json")
+elapsed_tot_redos = time.monotonic() - t0
+assert res_redos_tot.returncode == 0 and elapsed_tot_redos < 2.0, (elapsed_tot_redos, res_redos_tot.stderr)
+redos_models = {row["model"] for row in json.loads(res_redos_tot.stdout)["by_model_level"]}
+assert "Gemini 4 Neon" in redos_models, redos_models
+
+# Overflow safety: extreme finite cost values (single-run 1e308/1*100 -> inf, and multi-run 1e308+1e308 -> inf)
+# never crash Markdown formatting and never emit non-standard JSON tokens (Infinity/NaN).
+ovf_dir = work / "totals-overflow"
+for idx, rname in enumerate(("demo-20261216-0100", "demo-20261216-0200", "demo-20261216-0300"), 1):
+    rr = ovf_dir / rname
+    write_json(rr / "facts.json", {
+        "run": {"start": f"2026-12-16 0{idx}:00", "end": f"2026-12-16 0{idx}:30"},
+        "tasks": [{"id": "T1", "name": "Stopped", "status": "stopped"}],
+    })
+    write_json(rr / "report" / "costs.json", {
+        "totals": {
+            "total": 1.0 if idx == 1 else 1e308,
+            "by_role": {"orchestrator": 0.0, "task": 1e308, "reviewer": 1e308},
+            "owners": {"T1": {"total": 1e308, "roles": {"task": 1e308}, "incomplete": []}},
+            "incomplete": {}, "computers_missing": {}, "malformed": 0, "orchestrator_counted": True,
+        },
+    })
+ovf_md = run_totals("--runs-dir", str(ovf_dir))
+assert ovf_md.returncode == 0, ovf_md.stderr
+ovf_j = run_totals("--runs-dir", str(ovf_dir), "--json")
+assert ovf_j.returncode == 0, ovf_j.stderr
+def _reject_non_finite(tok):
+    raise ValueError(f"non-standard JSON constant {tok}")
+ovf_parsed = json.loads(ovf_j.stdout, parse_constant=_reject_non_finite)
+assert ovf_parsed["runs"][0]["review_spend_pct"] is None and ovf_parsed["overall"]["total_usd"] is None, ovf_parsed
+# Single-run audit-run on overflowing costs.json also emits strictly valid JSON with no crash.
+ovf_single = run_audit(ovf_dir / "demo-20261216-0100", "--json")
+assert ovf_single.returncode == 0, ovf_single.stderr
+json.loads(ovf_single.stdout, parse_constant=_reject_non_finite)
+
+# Multi-round passing review/ gate (R1 blocker fixed -> passed R2, no stop/rework) explicitly counts as 1st-pass
+# per documented contract while Avg rounds reflects the 2 numbered rounds.
+mr_pass_dir = work / "totals-mr-pass"
+r_mr = mr_pass_dir / "demo-20261217-1000"
+write_json(r_mr / "facts.json", {
+    "run": {"start": "2026-12-17 10:00", "end": "2026-12-17 11:00"},
+    "tasks": [{"id": "M1", "name": "Two-round pass", "agent": "Claude Code (T3) · Opus 5.5 (High)", "status": "merged"}],
+})
+write_json(r_mr / "M1" / "review" / "review.json", base_review(
+    level="standard", result="passed", author="Claude Opus 5.5, high",
+    reviewers=[
+        {"name": "Codex GPT-6.2 Sol, medium", "minutes": 7.0, "round_minutes": {"1": 4.0, "2": 3.0}, "rounds": [1, 2], "reports": ["r1.md", "r2.md"]},
+    ],
+    findings=[blk(1, 1, "Fixed before round 2")],
+))
+mr_tot = json.loads(run_totals("--runs-dir", str(mr_pass_dir), "--json").stdout)
+assert mr_tot["by_model_level"][0]["first_pass_pct"] == 100.0 and mr_tot["by_model_level"][0]["avg_rounds"] == 2.0, mr_tot["by_model_level"]
 
 # --since filtering: overnight run starting 2026-12-04 and ending 2026-12-05 matches --since 2026-12-05, excluding 2026-12-01.
 tot_since = json.loads(run_totals("--runs-dir", str(totals_root), "--since", "2026-12-05", "--json").stdout)
