@@ -300,6 +300,7 @@ Rules that are the owner's choice, with when they made it:
   design rather than adding another special case beside earlier ones when one cause keeps producing new
   cases (making one classifier, one owner, or one rule per class, with reviewers flagging another special
   case added to a family as a follow-up at least unless named a stopgap).
+- **2026-12-18:** Gemini Helium (`gemini-helium`, `high`) replaces Gemini 4 Hydrogen (`gemini-4-hydrogen`, `high`) as Antigravity's fast helper. Published standard-tier API rates for `gemini-helium` in `scripts/run-costs`'s `FALLBACK_PRICES` (used only when absent from LiteLLM's cached price table) come from [Google Cloud Vertex AI Generative AI pricing](https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing) (checked 2026-12-18, standard tier, 1M-token context window, matching LiteLLM's `vertex_ai/gemini-helium` listing): $1.50 / 1M input tokens, $0.075 / 1M cached-read input tokens, and $7.50 / 1M output tokens (including reasoning tokens) — the same API rates as `gemini-4-hydrogen`.
 
 ### Ultra $200 calibration observations and dual-primary routing (2026-11-22)
 
