@@ -160,14 +160,16 @@ RUN_NAME_DATE_RE = re.compile(r"(?<!\d)(\d{4})-?(\d{2})-?(\d{2})(?!\d)")
 FABLE_RE = re.compile(r"\bfable\b", re.I)
 HELPER_COUNT_RE = re.compile(r"[×x]\s*(\d+)\b", re.I)
 OPINION_HASH_RE = re.compile(r"#(\d+)\b")
-AUTHOR_HARNESS_ONLY_RE = re.compile(
-    r"^(?:claude\s+code|codex|antigravity|opencode|copilot|cursor|t3)(?:\s*\([^)]*\))?$",
-    re.I,
-)
-AUTHOR_HOST_PREFIX_RE = re.compile(
-    r"^(?:(?:claude\s+code|antigravity|codex|opencode|copilot|cursor|t3)(?:\s*\(T3\))?)\s+",
-    re.I,
-)
+# The harnesses that run a model: one list for the host prefix a label opens with, a label that names
+# only a harness, and a '(...)' part that names one (an annotation, never the model).
+HARNESS_NAMES = r"(?:claude\s+code|antigravity|codex|opencode|copilot|cursor|t3)"
+AUTHOR_HARNESS_ONLY_RE = re.compile(r"^" + HARNESS_NAMES + r"$", re.I)
+# Leading host prefixes, each with an optional '(T3)': 'Antigravity (T3) ', 'T3 Codex ', or a bare
+# 'Antigravity' before its '(...)' parts. Each step consumes a harness name, so the match is linear.
+HOST_PREFIX_RE = re.compile(r"^\s*(?:" + HARNESS_NAMES + r"(?:\s*\(T3\))?(?:\s+|(?=\()|$))+", re.I)
+HOST_NAME_RE = re.compile(HARNESS_NAMES, re.I)
+# A one-word '(...)' part that annotates rather than names: a harness or a gate level.
+LABEL_ANNOTATION_RE = re.compile(r"^(?:" + HARNESS_NAMES + r"|" + "|".join(REVIEW_LEVELS) + r")$", re.I)
 AUTHOR_ONLY_EFFORT_RE = re.compile(
     r"^(?:extra[- ]high|above[- ]extra[- ]high|xhigh|high|medium|low|max|ultra(?:code|think)?|default)$",
     re.I,
@@ -197,10 +199,9 @@ GPT_SLUG_RE = re.compile(r"^gpt[- ](\d+(?:\.\d+)?)[- ]([a-z][a-z0-9]*(?:[- ][a-z
 DEEPSEEK_SLUG_RE = re.compile(r"^deepseek[- ]v?(\d+(?:\.\d+)?)(?:[- ]([a-z][a-z0-9-]*))?$", re.I)
 KIMI_SLUG_RE = re.compile(r"^kimi[- ]k?(\d+(?:\.\d+)?)(?:[- ]([a-z][a-z0-9-]*))?$", re.I)
 GLM_SLUG_RE = re.compile(r"^glm[- ](\d+(?:\.\d+)?)(?:[- ]([a-z][a-z0-9-]*))?$", re.I)
-# Model names whose family word and version alone name one model ('Opus 5.5', 'GLM-5.3'), unlike
-# 'Gemini 4' or 'GPT-6.2', which still need a name; a '(...)' part after one is a note (_names_model).
-VERSIONED_MODEL_NAME_RES = (CLAUDE_SLUG_RE, DEEPSEEK_SLUG_RE, KIMI_SLUG_RE, GLM_SLUG_RE)
-MODEL_NAME_CHECK_MAX = 64
+# The model words classify_reviewer keys on: a '(...)' part holding one is always model identity, so
+# no note or prefix before it can cost a reviewer its class (_part_is_identity).
+CLASSIFIER_MODEL_RES = (HELIUM_RE, HYDROGEN_RE, PAID_MODEL_RE, FREE_MODEL_RE)
 # Gemini models the gate names without a generation, though a host's slug may carry one
 # ('gemini-4-helium' in Antigravity's database is the gate's 'Gemini Helium').
 GENERATIONLESS_GEMINI_NAMES = frozenset({"helium"})
@@ -4424,65 +4425,65 @@ def _label_head(raw: object) -> str:
 
 
 def _count_name_words(text: str, cap: int) -> int:
-    """Count the name words in text, up to cap: tokens between whitespace, '-', '/' and '_' that start
-    with a letter ('Gemini', 'Sol', 'K3.1'; never a version such as '4' or '6.2')."""
+    """Count the name words in text, up to cap: tokens between whitespace, '-', '/' and '_' made of
+    letters only ('Gemini', 'Sol', 'Flash'; never a version such as '4', '6.2', 'V4.1' or 'K3.1')."""
     count = 0
-    at_start = True
-    for ch in text:
+    in_token = letters = False
+    for ch in text + " ":
         if ch.isspace() or ch in "-/_":
-            at_start = True
-        elif at_start:
-            at_start = False
-            if ch.isalpha():
+            if in_token and letters:
                 count += 1
                 if count >= cap:
                     return count
+            in_token = False
+        elif not in_token:
+            in_token, letters = True, ch.isalpha()
+        elif letters and not ch.isalpha():
+            letters = False
     return count
 
 
-def _names_model(before: list[str], name_words: int, before_len: int) -> bool:
-    """Whether the kept text before a '(...)' part already names a concrete model: two name words
-    ('Claude Sonnet 5.5', 'GPT-6.2 Sol', 'Gemini Helium'), or one that is a versioned model name by
-    the script's own model grammar ('Opus 5.5', 'GLM-5.3'). A lone family or role word with or without
-    a generation ('Gemini', 'Gemini 4', 'GPT-6.2', 'Orchestrator') names none. A versioned model name
-    is short, so text longer than MODEL_NAME_CHECK_MAX names none, which bounds the check."""
-    if name_words >= 2:
-        return True
-    if name_words == 0 or before_len > MODEL_NAME_CHECK_MAX:
+def _part_is_identity(word: str, low: str, name_words: int) -> bool:
+    """Whether a one-word '(...)' part that states no effort or tier is model identity. A harness or
+    gate level ('T3', 'Codex', 'Light') annotates and never is; a version ('5.5', 'K3.1') or a word
+    the reviewer classifier keys on ('Helium', 'Neon', 'Sol', 'Kimi', 'Flash' is not one) always is,
+    wherever it stands; any other word is identity only after a lone family or role word, while the
+    text before names no model yet (one name word: 'Gemini (Carbon)', 'Orchestrator (Carbon)',
+    'GLM-5.3 (Flash)'), and a note otherwise ('Claude Sonnet 5.5 (fresh)', or a bare harness's
+    'Antigravity (fresh)')."""
+    if any(ch.isspace() for ch in word) or LABEL_ANNOTATION_RE.match(low):
         return False
-    text = " ".join("".join(before).split())
-    return any(rx.match(text) for rx in VERSIONED_MODEL_NAME_RES)
+    if any(ch.isdigit() for ch in low) or any(rx.search(low) for rx in CLASSIFIER_MODEL_RES):
+        return True
+    return name_words == 1
 
 
-def _scan_label(text: str, named: bool = False) -> tuple[str, str, object]:
+def _scan_label(text: str) -> tuple[str, str, object]:
     """Scan a model label once, left to right, in O(N) time and return (kept text, tier, effort).
 
     Each '(...)' group (up to its first ')') is classified by content, one comma-separated part at a
     time: 'free' / 'go' set the tier suffix, effort-only parts ('xhigh', 'high → xhigh', 'xhigh > high',
-    'extra-high effort', 'default') state the effort, and any other one-word part is model identity
-    only while the text before it names no concrete model yet (_names_model): 'Gemini (Helium)' and
-    'Orchestrator (Neon)' keep it inline, 'Claude Sonnet 5.5 (fresh)' drops it as a note, as it drops
-    every multi-word part. named=True says the label already names its model (a bare harness), so no
-    part is kept. A '(' after the last ')' is literal. A comma whose clause opens with an effort phrase
+    'extra-high effort', 'default') state the effort, and any other one-word part is model identity or
+    a note by _part_is_identity: 'Gemini (Helium)' and 'Orchestrator (Carbon)' keep it inline, 'Claude
+    Sonnet 5.5 (fresh)' and 'Gemini (T3)' drop it, as every multi-word part is dropped. A '(' after the
+    last ')' is literal. A comma whose clause opens with an effort phrase
     ends the kept text there and states the clause's final effort, however long its chain of
     transitions; the rest is still read for tier and effort only. Effort is the last one stated, in text
     order (_EFFORT_UNSET when none; None after 'default'). The index only rises, every '(...)' group is
     skipped past as a whole, each comma clause read stops before the next delimiter, each kept slice is
-    appended and counted once, and the model-name check is bounded, so the work is linear in len(text)."""
+    appended and counted once, and each part is classified once, so the work is linear in len(text)."""
     n = len(text)
     last_close = text.rfind(")")
     out: list[str] = []
-    out_len = 0
-    name_words = 2 if named else 0
+    name_words = 0
     free = go = False
     final: object = _EFFORT_UNSET
     keep_from = 0  # start of the literal slice not yet appended
     dropping = False  # True once a ', <effort>' clause ended the kept text
 
     def keep(piece: str) -> None:
-        nonlocal out_len, name_words
+        nonlocal name_words
         out.append(piece)
-        out_len += len(piece)
         if name_words < 2:
             name_words += _count_name_words(piece, 2 - name_words)
 
@@ -4525,8 +4526,7 @@ def _scan_label(text: str, named: bool = False) -> tuple[str, str, object]:
             if seen and clean:
                 if lvl is not _EFFORT_UNSET:
                     final = lvl
-            elif (not dropping and not any(ch.isspace() for ch in word)
-                  and not _names_model(out, name_words, out_len)):
+            elif not dropping and _part_is_identity(word, low, name_words):
                 keep(word)
                 keep(" ")
         i = keep_from = close + 1
@@ -4549,24 +4549,48 @@ class LabelParse:
         self.harness_only = harness_only  # the label names only a bare harness ('Antigravity (high)')
 
 
+def _strip_provider_path(text: str) -> str:
+    """Drop a provider path from the label's first word ('antigravity/gemini-4-helium' ->
+    'gemini-4-helium', 'google/gemini-4 (Neon)' -> 'gemini-4 (Neon)'), keeping the model's own effort
+    segments ('gemini-helium/xhigh', 'antigravity/gemini-4-helium/high' -> 'gemini-4-helium/high')."""
+    end = 0
+    while end < len(text) and not text[end].isspace() and text[end] not in "(,":
+        end += 1
+    if "/" not in text[:end]:
+        return text
+    segments = text[:end].split("/")
+    model = len(segments) - 1
+    while model > 0:
+        seg = segments[model].lower()
+        seen, clean = _read_effort_run(seg, 0, len(seg))[1::2]
+        if not (seen and clean):
+            break
+        model -= 1
+    return "/".join(segments[model:]) + text[end:]
+
+
 def parse_label(raw: object) -> LabelParse:
     """Parse an author, model or reviewer label in one O(N) pass: the single parser behind
     reviewer_key, _reviewer_effort, classify_reviewer and normalize_author_model.
 
     The label is cut before trailing commentary (' — ', ' – ', ';'); a 'Harness (T3) · Model' label
-    keeps the model side; a leading host prefix ('Antigravity (T3) ', 'Codex ') is dropped; then
-    _scan_label reads '(...)' groups and ', <effort>' clauses once. The effort is the last one stated
-    in a group or clause, else a trailing slug effort ('gemini-helium-xhigh'); 'default' is unstated."""
+    keeps the model side; leading host prefixes ('Antigravity (T3) ', 'T3 Codex ') and a provider path
+    ('antigravity/', 'google/') are dropped; then _scan_label reads '(...)' groups and ', <effort>'
+    clauses once. A label whose host is followed by no model ('Antigravity (high)', 'Antigravity (T3)')
+    names only its harness. The effort is the last one stated in a group or clause, else a trailing
+    slug effort ('gemini-helium-xhigh'); 'default' is unstated."""
     text = _label_head(raw) if non_empty_text(raw) else ""
-    harness_only = False
     if " · " in text:
         text = text.rsplit(" · ", 1)[1].strip()
-    elif AUTHOR_HARNESS_ONLY_RE.match(text):
-        harness_only = True
-    if not harness_only:
-        text = AUTHOR_HOST_PREFIX_RE.sub("", text)
-    kept, tier, final = _scan_label(text, named=harness_only)
+    host = HOST_PREFIX_RE.match(text)
+    if host:
+        text = text[host.end():]
+    text = _strip_provider_path(text)
+    kept, tier, final = _scan_label(text)
     kept = " ".join(kept.split()).strip(" ,")
+    harness_only = bool(host) and not kept
+    if harness_only:
+        kept = " ".join(HOST_NAME_RE.search(host.group(0)).group(0).split())
     model, trailing = _strip_trailing_effort_level(kept)
     if final is _EFFORT_UNSET:
         final = trailing
@@ -4584,12 +4608,6 @@ def normalize_author_model(raw: object) -> str | None:
     text, tier = parsed.model, parsed.tier
     if not text or AUTHOR_HARNESS_ONLY_RE.match(text) or AUTHOR_ONLY_EFFORT_RE.match(text):
         return None
-
-    # Strip provider path prefixes on slug-style model IDs (e.g. "anthropic/claude-opus-5-5").
-    if " " not in text and "/" in text:
-        text = text.rsplit("/", 1)[-1].strip()
-        if not text or AUTHOR_ONLY_EFFORT_RE.match(text):
-            return None
 
     m = CLAUDE_SLUG_RE.match(text)
     if m:
