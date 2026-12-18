@@ -2,7 +2,7 @@
 
 The skill states its rules without their reasons, to keep the model's context for the work. The reasons are here.
 
-Last checked: new work 2026-11-29; sources 2026-10-30.
+Last checked: new work 2026-12-18; sources 2026-10-30.
 
 ## Our own runs (study of 2026-10-30)
 
@@ -906,6 +906,24 @@ Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers
 - **Version-gated `8.27.0` record completeness and rework folder discovery:** widening `RECORD_FOLDER` to include named rework folders (`review-fix*`, `review-fixup*`, `review-split*`) aligns `totals` and `hotspots` with how fix-up and split gates are recorded, and gating required record-level `round_minutes` (when finalized with timing), multi-pass per-reviewer `round_minutes`, and blocker `area` to `gate >= 8.27.0` closes audit coverage gaps on new gates while keeping every historical `< 8.27.0` record readable.
 
 → *review-gate 8.27.0 (owner, 2026-12-12, `L-ETYL` and `L-597R`).*
+
+## Gemini Helium replaces Hydrogen and takes Neon's Standard and later looks (2026-12-18, L-NALZ)
+
+`reviewer-benchmark` Set 1.12 measured `Gemini Helium` at `high` and at `xhigh` beside the Gemini reviewers the gate already used, on the same past changes, the same brief and blind scoring (28 known blockers):
+
+| Reviewer | Recall | Blockers found (of 28) | False share | Minutes a review |
+|---|---|---|---|---|
+| Gemini Helium, high | 41.6% | 13.5 | 1.5% | 2.6 |
+| Gemini 4 Hydrogen, high | 25.8% | 6 | 1.4% | 4.4 |
+| Gemini Helium, xhigh | 53.2% | 16.5 | 5.1% | 4.4 |
+| Gemini 4 Neon, xhigh | 45.9% | 18.5 | 0% | 9.8 |
+
+- **Light: Helium at `high` replaces Hydrogen.** It finds more than twice Hydrogen's blockers (13.5 against 6) and 15.8 points more of the known defects, at the same false share and in less time, so it keeps Hydrogen's place and its free reviewer's deadline, brief cap and pace check unchanged.
+- **Standard and every later look: Helium at `xhigh` replaces Neon.** Against Neon at `xhigh` it has higher recall (53.2% against 45.9%) in under half the time (4.4 against 9.8 minutes); against Neon at `high`, which took about 10.2 minutes on the later looks it held since 8.16.0, it is both faster and the stronger first reader. Later rounds wait on their slowest re-reviewer (`L-NALZ`: Neon's later looks were the gate's long pole), so Helium at `xhigh` takes round 2+ re-reviews, scoped fix-up looks, rebase looks and standalone tag replies at every level, Deep's re-reviews of Neon's round-1 findings included, with a paid reviewer's deadline.
+- **Deep's round 1 keeps Neon at `xhigh`.** Neon finds more blockers (18.5 against 16.5) with no false findings, which matters most where Deep's single open look or focused role has no second Gemini read; fresh Neon also stays the only Gemini reviewer of a Gemini-authored change, as Deep's round-1 open look.
+- **One Gemini slot.** Both models share Antigravity's `gemini_models` windows, so the 85% cutoff, Antigravity not opening, or a usage limit on either takes both out; a stall, a timeout or a 2-stall demotion takes out only the model that stalled, and Neon then fills Helium's places (at `xhigh` on first reads, `high` later). Light's chain reaches its cross reviewer only after Light's Helium failed that round, so a Gemini cross reviewer there is Neon: a model never comes back in a round it failed in.
+
+→ *review-gate 8.31.0 (owner, 2026-12-18, after `reviewer-benchmark` Set 1.12; `L-NALZ`).*
 
 ## Left out
 
