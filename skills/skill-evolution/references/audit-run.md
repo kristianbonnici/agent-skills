@@ -15,8 +15,8 @@ Inspects `facts.json`, `watch.json`, `report/costs.json` (or `facts.costs.file` 
 `audit-run` classifies each reviewer and `skipped` entry once via `classify_reviewer` (used across `reviewer-tail`, paid-reviewer skew, `zero-yield-slot`, and `free_reviewer_tail_allowance`):
 
 - **Paid (`"paid"`):** `Opus`, `Sonnet`, `Sol`, `Terra`, `Neon`, `GPT-*`, Codex entries, **`Gemini Helium, xhigh`** (and any explicit `extra high` / `xhigh` Helium pass, including Light cross-reviewer fallbacks, or effort-omitted `Gemini Helium` on Standard/Deep gates), plus historical `Gemini 4 Hydrogen` on `< 8.5.0` Deep gates. Never governed by the 3-minute post-paid free-slot cap.
-- **Free (`"free"`):** OpenCode entries, `(free)` / `(Go)` tagged entries, `DeepSeek`, `GLM`, `Haiku`, and `Kimi`. Optional free-timed models (OpenCode flash free/Go, Haiku, etc.) share the 3.5-minute round-1 post-paid allowance on Standard/Deep; `Kimi K3.1 Pro (Go)` is paid-timed and stays on the 2.0-minute threshold.
-- **Other / Light (`"other"`):** **`Gemini Helium, high`** (and effort-omitted `Gemini Helium` on Light gates, or any non-`xhigh` Helium effort) alongside historical **`Gemini 4 Hydrogen`** (`>= 8.5.0` or non-Deep). Neither paid nor free-timed (not governed by the 3-minute post-paid cap).
+- **Free (`"free"`):** non-Helium/non-Hydrogen OpenCode entries, `(free)` / `(Go)` tagged entries, `DeepSeek`, `GLM`, `Haiku`, and `Kimi`. Optional free-timed models (OpenCode flash free/Go, Haiku, etc.) share the 3.5-minute round-1 post-paid allowance on Standard/Deep; `Kimi K3.1 Pro (Go)` is paid-timed and stays on the 2.0-minute threshold.
+- **Other / Light (`"other"`):** **`Gemini Helium, high`** (and effort-omitted `Gemini Helium` on Light gates, or any non-`xhigh` Helium effort) alongside historical **`Gemini 4 Hydrogen`** (`>= 8.5.0` or non-Deep). Resolved before generic `(free)` / `(Go)` / `opencode` rules so neither Helium nor Hydrogen is ever treated as free-timed or granted the 3-minute post-paid cap.
 
 ### Annotated counted-spend cost checks (`L-KP46`)
 
