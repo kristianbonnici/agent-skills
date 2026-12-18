@@ -169,10 +169,6 @@ AUTHOR_HOST_PREFIX_RE = re.compile(
     r"^(?:(?:claude\s+code|antigravity|codex|opencode|copilot|cursor|t3)(?:\s*\(T3\))?)\s+",
     re.I,
 )
-AUTHOR_COMMA_EFFORT_RE = re.compile(
-    r",\s*(?:low|medium|high|extra[- ]high|xhigh|max|above|ultra(?:code|think)?|default)\b.*$",
-    re.I,
-)
 AUTHOR_ONLY_EFFORT_RE = re.compile(
     r"^(?:extra[- ]high|above[- ]extra[- ]high|xhigh|high|medium|low|max|ultra(?:code|think)?|default)$",
     re.I,
@@ -494,9 +490,16 @@ def _strip_trailing_slashes(raw: str) -> str:
 
 
 def _open_dir_nofollow_leaf(path: Path) -> int:
-    """Open a caller-supplied directory path without following a symlinked leaf or crossing a
-    symlink before '..'. Ancestor symlinks without a following '..' (e.g. /var -> /private/var
-    on macOS) remain allowed as the caller's own path. Raises OSError (ELOOP on symlink)."""
+    """Open a caller-supplied directory path without following a symlinked leaf or crossing any
+    symlink before '..'.
+
+    - When '..' appears anywhere in the path, walks every component step by step with
+      descriptor-relative O_DIRECTORY | O_NOFOLLOW opens so an intervening real directory
+      (e.g. 'alias/child/../runs') can never hide an earlier symlink.
+    - When no '..' appears (ordinary paths), ancestor aliases supplied by the caller
+      (e.g. /var -> /private/var on macOS) stay allowed while the leaf itself is strictly
+      opened with O_DIRECTORY | O_NOFOLLOW (with trailing '/' and '/.' stripped first).
+    Raises OSError (ELOOP on symlink, ENOTDIR on non-directory)."""
     raw = str(path)
     if not raw or "\x00" in raw:
         raise OSError(errno.ENOENT, "empty or invalid path")
@@ -504,25 +507,36 @@ def _open_dir_nofollow_leaf(path: Path) -> int:
     if cleaned == "/":
         return os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
 
-    # Reject any '..' component that would climb out across a symlinked directory.
     parts = cleaned.split("/")
     if ".." in parts:
-        cur = "/" if cleaned.startswith("/") else os.getcwd()
-        for part in parts:
-            if not part or part == ".":
-                continue
-            if part == "..":
-                st = os.lstat(cur)
+        is_abs = cleaned.startswith("/")
+        stack: list[int] = [os.open("/" if is_abs else ".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))]
+        try:
+            for part in parts:
+                if not part or part == ".":
+                    continue
+                if part == "..":
+                    if len(stack) > 1:
+                        os.close(stack.pop())
+                    elif not is_abs:
+                        up_fd = os.open("..", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=stack[-1])
+                        os.close(stack.pop())
+                        stack.append(up_fd)
+                    continue
+                st = os.lstat(part, dir_fd=stack[-1])
                 if stat.S_ISLNK(st.st_mode):
                     raise OSError(errno.ELOOP, "symlinked directory refused")
                 if not stat.S_ISDIR(st.st_mode):
                     raise OSError(errno.ENOTDIR, "not a directory")
-                cur = os.path.dirname(cur)
-            else:
-                cur = os.path.join(cur, part)
-        cleaned = _strip_trailing_slashes(cur)
-        if cleaned == "/":
-            return os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                nxt = os.open(part, DIR_NOFOLLOW_FLAGS, dir_fd=stack[-1])
+                stack.append(nxt)
+            return stack.pop()
+        finally:
+            while stack:
+                try:
+                    os.close(stack.pop())
+                except OSError:
+                    pass
 
     leaf = os.path.basename(cleaned)
     parent = os.path.dirname(cleaned) or "."
@@ -534,10 +548,7 @@ def _open_dir_nofollow_leaf(path: Path) -> int:
 
     parent_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
-        try:
-            st = os.lstat(leaf, dir_fd=parent_fd)
-        except OSError:
-            raise
+        st = os.lstat(leaf, dir_fd=parent_fd)
         if stat.S_ISLNK(st.st_mode):
             raise OSError(errno.ELOOP, "symlinked directory refused")
         if not stat.S_ISDIR(st.st_mode):
@@ -2491,12 +2502,19 @@ def _audit_cost_totals(
         roles = slot["roles"]
         t_usd = roles.get("task")
         r_usd = roles.get("reviewer")
-        if t_usd is not None and r_usd is not None and t_usd >= 0 and r_usd > t_usd:
-            exceeded.append({
-                "task": tid,
-                "reviewer_usd": round(r_usd, 2),
-                "task_usd": round(t_usd, 2),
-            })
+        if t_usd is not None and r_usd is not None:
+            if not (math.isfinite(t_usd) and math.isfinite(r_usd)):
+                coverage_gaps.append((
+                    scope_round,
+                    f"{rel_costs}{scope_tag}: task {tid} accumulated role cost overflowed (skipped)",
+                ))
+                continue
+            if t_usd >= 0 and r_usd > t_usd:
+                exceeded.append({
+                    "task": tid,
+                    "reviewer_usd": round(r_usd, 2),
+                    "task_usd": round(t_usd, 2),
+                })
     if len(exceeded) >= 2:
         ex_key = tuple(x["task"] for x in exceeded)
         if ex_key in seen_exceeded:
@@ -4261,14 +4279,81 @@ def _strip_trailing_effort(text: str) -> str:
     return ""
 
 
+def _strip_parens_linear(text: str) -> tuple[str, list[str]]:
+    """Strip parenthetical groups in strict O(N) linear time (safe on 100k unclosed '(' or
+    malformed delimiters), preserving 'Orchestrator (<codename>)' as 'Orchestrator <codename>'
+    and returning (cleaned_text, lowercase_note_tokens)."""
+    out: list[str] = []
+    notes: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        pos = text.find("(", i)
+        if pos == -1:
+            out.append(text[i:])
+            break
+        close = text.find(")", pos + 1)
+        if close == -1:
+            # No closing parenthesis anywhere left in text: keep remainder literal and stop in O(1).
+            out.append(text[i:])
+            break
+        out.append(text[i:pos])
+        inner = text[pos + 1:close]
+        # Check in O(1) whether the output so far ends with standalone word "Orchestrator".
+        tail = ""
+        for chunk in reversed(out):
+            tail = chunk + tail
+            if len(tail.rstrip()) >= 14:
+                break
+        tail_stripped = tail.rstrip()
+        if tail_stripped.endswith("Orchestrator") and (
+            len(tail_stripped) == 12 or not tail_stripped[-13].isalnum()
+        ):
+            while out and not out[-1].strip():
+                out.pop()
+            if out:
+                out[-1] = out[-1].rstrip()
+            out.append(" ")
+            out.append(inner)
+        else:
+            for part in inner.split(","):
+                tok = part.strip().lower()
+                if tok:
+                    notes.append(tok)
+        i = close + 1
+    return "".join(out), notes
+
+
+def _strip_comma_effort_linear(text: str) -> str:
+    """Strip a trailing ', <effort>...' suffix in strict O(N) time without regex backtracking."""
+    i = 0
+    n = len(text)
+    while i < n:
+        pos = text.find(",", i)
+        if pos == -1:
+            return text
+        rest = text[pos + 1:].lstrip()
+        if rest:
+            end = 0
+            while end < len(rest) and (rest[end].isalnum() or rest[end] == "-"):
+                end += 1
+            first = rest[:end].lower()
+            if first in EFFORT_SINGLE_TOKENS or first in ("extra", "extra-high"):
+                return text[:pos]
+        i = pos + 1
+    return text
+
+
 def normalize_author_model(raw: object) -> str | None:
     """Normalize a task author or model label across facts.json, watch.json, review.json, and
     costs.json into a canonical model display key, or None if the input names only a bare harness."""
     if not non_empty_text(raw):
         return None
     text = one_line(raw)
-    # Strip trailing commentary or fix-up annotations separated by em/en-dash or semicolon.
-    text = re.split(r"\s+[—–]\s+|;\s*", text, maxsplit=1)[0].strip()
+    # Strip trailing commentary or fix-up annotations separated by em/en-dash or semicolon in O(N).
+    cut_positions = [p for sep in (" — ", " – ", ";") if (p := text.find(sep)) != -1]
+    if cut_positions:
+        text = text[:min(cut_positions)].strip()
     if not text:
         return None
 
@@ -4278,17 +4363,11 @@ def normalize_author_model(raw: object) -> str | None:
     elif AUTHOR_HARNESS_ONLY_RE.match(text):
         return None
 
-    # Preserve "Orchestrator (Neon)" -> "Orchestrator Neon" before stripping other parentheticals.
-    text = NAMED_RE.sub(r"\1 \2", text)
-    notes = [
-        part.strip().lower()
-        for group in re.findall(r"\(([^)]*)\)", text)
-        for part in group.split(",")
-    ]
+    # Single-pass O(N) parenthetical extraction (preserves 'Orchestrator (<name>)' and tier notes).
+    text, notes = _strip_parens_linear(text)
     tier = " (free)" if "free" in notes else " (Go)" if "go" in notes else ""
 
-    text = re.sub(r"\([^)]*\)", "", text)
-    text = AUTHOR_COMMA_EFFORT_RE.sub("", text)
+    text = _strip_comma_effort_linear(text)
     text = AUTHOR_HOST_PREFIX_RE.sub("", " ".join(text.split())).strip(" ,")
     # Strip trailing effort suffix in linear time before stripping leading provider slash prefixes.
     text = _strip_trailing_effort(text)
@@ -4797,13 +4876,15 @@ def _scan_one_run_for_totals(
         if not model:
             model = "unknown"
 
-        # Counted task+review USD for Median $/merged.
+        # Counted task+review USD for Median $/merged (guarded against float overflow).
         task_review_usd: float | None = None
         if c_slot is not None and not c_slot["incomplete"]:
             roles = c_slot["roles"]
             if "task" in roles or "reviewer" in roles:
-                task_review_usd = float(roles.get("task", 0.0)) + float(roles.get("reviewer", 0.0))
-            elif c_slot["has_total"]:
+                cand_tr = _safe_sum((roles.get("task", 0.0), roles.get("reviewer", 0.0)))
+                if cand_tr is not None:
+                    task_review_usd = cand_tr
+            elif c_slot["has_total"] and math.isfinite(c_slot["total"]):
                 task_review_usd = float(c_slot["total"])
 
         task_rows.append({

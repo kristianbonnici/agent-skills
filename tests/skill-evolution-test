@@ -3231,6 +3231,8 @@ for label, payload in hard_cases:
     reasons_hd = {a["details"].get("reason") for a in hd["anomalies"]}
     assert "costs_incomplete_denominator" in reasons_hd, (label, hd["anomalies"])
     assert not (reasons_hd & {"review_cost_share", "single_task_cost_outlier", "unmerged_task_spend"}), (label, hd["anomalies"])
+    if label != "missing_totals":
+        assert "review_exceeds_task_cost" in reasons_hd, (label, hd["anomalies"])
 
 
 # 35. Unmerged / stopped-spend rollup (>= 25% of totals.total, relaunch merging, done & leave-on-branch exclusions).
@@ -3569,7 +3571,8 @@ assert "| **Overall (2 runs)** |" in tot_md.stdout, tot_md.stdout
 assert "**26.7%***" in tot_md.stdout and "**27.7%***" in tot_md.stdout, tot_md.stdout
 assert "40%*" in tot_md.stdout and "Skipped 1 malformed/unreadable file:" in tot_md.stdout, tot_md.stdout
 
-# Symlinked --runs-dir and symlinked <run_dir> (with and without trailing '/') are refused (exit 2).
+# Symlinked --runs-dir and symlinked <run_dir> (with and without trailing '/'), AND symlink before '..'
+# even with an intervening real directory ('alias/child/../runs'), are refused (exit 2).
 for bad_link in (str(runs_dir_link), str(runs_dir_link) + "/"):
     res_l = run_totals("--runs-dir", bad_link)
     assert res_l.returncode == 2 and "symlink" in res_l.stderr.lower(), (bad_link, res_l.returncode, res_l.stderr)
@@ -3577,7 +3580,25 @@ for bad_single in (str(single_run_link), str(single_run_link) + "/"):
     res_sl = subprocess.run([sys.executable, "-I", str(script), bad_single], capture_output=True, text=True)
     assert res_sl.returncode == 2 and "symlink" in res_sl.stderr.lower(), (bad_single, res_sl.returncode, res_sl.stderr)
 
-# ReDoS regression: 100k hyphens in author/model label (with and without trailing effort) completes in linear time (< 1.5s).
+# Intervening directory after a symlink before '..': alias/child/../runs must be refused in BOTH modes,
+# while a genuine symlink-free dir/child/../runs (on resolved base) succeeds!
+alias_target = work.resolve() / "alias-target"
+(alias_target / "child").mkdir(parents=True)
+(alias_target / "runs").mkdir(parents=True)
+alias_link = work.resolve() / "alias"
+os.symlink(alias_target, alias_link)
+res_dotdot_tot = run_totals("--runs-dir", str(alias_link / "child" / ".." / "runs"))
+assert res_dotdot_tot.returncode == 2 and "symlink" in res_dotdot_tot.stderr.lower(), (res_dotdot_tot.returncode, res_dotdot_tot.stderr)
+res_dotdot_single = subprocess.run(
+    [sys.executable, "-I", str(script), str(alias_link / "child" / ".." / "runs")],
+    capture_output=True, text=True,
+)
+assert res_dotdot_single.returncode == 2 and "symlink" in res_dotdot_single.stderr.lower(), (res_dotdot_single.returncode, res_dotdot_single.stderr)
+res_dotdot_real = run_totals("--runs-dir", str(alias_target / "child" / ".." / "runs"))
+assert res_dotdot_real.returncode == 0, res_dotdot_real.stderr
+
+# ReDoS regression: 100k hyphens, 100k unclosed '(', repeated 'Orchestrator ()', and repeated ', '
+# in author/model labels all complete in linear time (< 2.0s) under a strict subprocess timeout.
 redos_tot_dir = work / "totals-redos"
 r_redos = redos_tot_dir / "demo-20261215-1000"
 write_json(r_redos / "facts.json", {
@@ -3585,17 +3606,25 @@ write_json(r_redos / "facts.json", {
     "tasks": [
         {"id": "A", "name": "No effort", "agent": "model" + ("-" * 100000) + "z", "status": "merged"},
         {"id": "B", "name": "With effort", "agent": "gemini-4-neon" + ("-" * 100000) + "high", "status": "merged"},
+        {"id": "C", "name": "Unclosed parens", "agent": "(" * 100000, "status": "merged"},
+        {"id": "D", "name": "Unclosed orch", "agent": "Orchestrator (" * 10000, "status": "merged"},
+        {"id": "E", "name": "Repeated orch", "agent": "Orchestrator ()" * 15000, "status": "merged"},
+        {"id": "F", "name": "Repeated commas", "agent": "Claude Opus 5.5" + (", " * 40000), "status": "merged"},
     ],
 })
 t0 = time.monotonic()
-res_redos_tot = run_totals("--runs-dir", str(redos_tot_dir), "--json")
+res_redos_tot = subprocess.run(
+    [sys.executable, str(script), "--totals", "--runs-dir", str(redos_tot_dir), "--json"],
+    capture_output=True, text=True, timeout=10,
+)
 elapsed_tot_redos = time.monotonic() - t0
 assert res_redos_tot.returncode == 0 and elapsed_tot_redos < 2.0, (elapsed_tot_redos, res_redos_tot.stderr)
 redos_models = {row["model"] for row in json.loads(res_redos_tot.stdout)["by_model_level"]}
 assert "Gemini 4 Neon" in redos_models, redos_models
 
-# Overflow safety: extreme finite cost values (single-run 1e308/1*100 -> inf, and multi-run 1e308+1e308 -> inf)
-# never crash Markdown formatting and never emit non-standard JSON tokens (Infinity/NaN).
+# Overflow safety: extreme finite cost values (single-run 1e308/1*100 -> inf, multi-run 1e308+1e308 -> inf,
+# AND relaunched logical-task role-cost overflow in review_exceeds_task_cost) never crash Markdown
+# formatting and never emit non-standard JSON tokens (Infinity/NaN).
 ovf_dir = work / "totals-overflow"
 for idx, rname in enumerate(("demo-20261216-0100", "demo-20261216-0200", "demo-20261216-0300"), 1):
     rr = ovf_dir / rname
@@ -3623,6 +3652,37 @@ assert ovf_parsed["runs"][0]["review_spend_pct"] is None and ovf_parsed["overall
 ovf_single = run_audit(ovf_dir / "demo-20261216-0100", "--json")
 assert ovf_single.returncode == 0, ovf_single.stderr
 json.loads(ovf_single.stdout, parse_constant=_reject_non_finite)
+
+# Relaunched logical task whose two attempts each have reviewer=1e308 (summing to inf) alongside
+# another task with reviewer > task MUST emit valid JSON (no allow_nan ValueError) and record a coverage gap.
+ovf_pair_run = work / "overflow-pair-run"
+write_json(ovf_pair_run / "facts.json", {
+    "run": {"start": "2026-12-16 04:00", "end": "2026-12-16 04:30"},
+    "tasks": [
+        {"id": "P1-prev", "name": "Attempt 1", "status": "replaced"},
+        {"id": "P1", "name": "Attempt 2", "status": "merged", "replaces": "P1-prev"},
+        {"id": "P2", "name": "Normal pair", "status": "merged"},
+    ],
+})
+write_json(ovf_pair_run / "P1" / "review" / "review.json", base_review())
+write_json(ovf_pair_run / "P2" / "review" / "review.json", base_review())
+write_json(ovf_pair_run / "report" / "costs.json", {
+    "totals": {
+        "total": 1e308,
+        "by_role": {"orchestrator": 1.0, "task": 15.0, "reviewer": 1e308},
+        "owners": {
+            "P1-prev": {"total": 1e308, "roles": {"task": 5.0, "reviewer": 1e308}, "incomplete": []},
+            "P1": {"total": 1e308, "roles": {"task": 5.0, "reviewer": 1e308}, "incomplete": []},
+            "P2": {"total": 15.0, "roles": {"task": 5.0, "reviewer": 10.0}, "incomplete": []},
+        },
+        "incomplete": {}, "computers_missing": {}, "malformed": 0, "orchestrator_counted": True,
+    },
+})
+ovf_pair_res = run_audit(ovf_pair_run, "--json")
+assert ovf_pair_res.returncode == 0, ovf_pair_res.stderr
+ovf_pair_data = json.loads(ovf_pair_res.stdout, parse_constant=_reject_non_finite)
+assert any("P1 accumulated role cost overflowed" in g for g in ovf_pair_data["coverage_gaps"]), ovf_pair_data["coverage_gaps"]
+assert not any(a["details"].get("reason") == "review_exceeds_task_cost" for a in ovf_pair_data["anomalies"]), ovf_pair_data["anomalies"]
 
 # Multi-round passing review/ gate (R1 blocker fixed -> passed R2, no stop/rework) explicitly counts as 1st-pass
 # per documented contract while Avg rounds reflects the 2 numbered rounds.
