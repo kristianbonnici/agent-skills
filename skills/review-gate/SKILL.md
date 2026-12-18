@@ -2,7 +2,7 @@
 name: review-gate
 description: Review a finished code change with independent reviewer agents before it merges. Pick a level (light, standard or deep) from what the diff touches, choose reviewers from other model families with fallbacks when a subscription is short, brief them neutrally, verify and tag every finding, fix what is real, and re-review only logic fixes while the review converges (five rounds at most). Use before an agent merges its own change, whenever a brief says to run the review gate, and when the user asks for an independent review of a change by other models.
 metadata:
-  version: 8.31.0
+  version: 8.32.0
 ---
 
 # Review Gate
@@ -31,7 +31,7 @@ Get each round's lineup from the script in this skill's folder:
 
 ```sh
 scripts/choose-reviewers --author-family <claude|codex|gemini|other> --level <level> [--author-model <m>] \
-  [--round <n>] [--diff-size <size>] [<state flags>] [--forbid-instance <id>]... [--json]
+  [--round <n>] [--look-kind <kind>] [--diff-size <size>] [<state flags>] [--forbid-instance <id>]... [--json]
 ```
 
 It prints reviewers (target, focus, freshness, deadline), fallbacks, free order, cross reviewer and visual-look order; exit 3 is `no reviewer available`. Set state flags (`--help`) only from your brief, common file, `provider-usage` ([references/launching.md](references/launching.md#before-a-go-model-or-an-antigravity-reviewer)) and gate failures; rerun on changes. [references/lineup.md](references/lineup.md) states the matrix; follow it if they differ and note that in your handoff. Every lineup keeps:
