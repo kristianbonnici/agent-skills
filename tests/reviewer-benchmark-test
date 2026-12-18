@@ -1648,3 +1648,87 @@ put(os.path.join(data, "set.json"), json.dumps({"version": "1.0", "changes": [".
 assert bench("setup").returncode == 64
 print("reviewer-benchmark-test: ok")
 EOF
+
+# chart_meta.py's ACTIVE_GATE_MODELS (the recall chart's `gate` badge) is exactly the set of benchmark IDs
+# that review-gate's choose-reviewers names across every level, author family and availability state, so
+# the charts can't drift from the gate: a model the gate adds, drops or re-levels fails here until
+# chart_meta.py says the same.
+python3 -I - "$repo_root/skills/review-gate/scripts/choose-reviewers" "$repo_root/skills/reviewer-benchmark/scripts/chart_meta.py" <<'EOF'
+import json, re, runpy, subprocess, sys
+choose, meta_path = sys.argv[1], sys.argv[2]
+meta = runpy.run_path(meta_path)
+MODELS, ACTIVE = meta["MODELS"], meta["ACTIVE_GATE_MODELS"]
+HOSTS = re.compile(r"^(?:Antigravity|Codex|OpenCode)\s+", re.I)
+PLACEHOLDER = re.compile(r"^one free reviewer\b", re.I)
+
+def words(text):
+    return set(text.lower().split())
+
+def split_name(name):
+    """('Antigravity Claude Opus 5.5, high') -> ('Claude Opus 5.5', 'high'); tier tags and host dropped."""
+    base, _, effort = HOSTS.sub("", name).partition(",")
+    base = re.sub(r"\s*\((?:free|go)\)", "", base, flags=re.I).strip()
+    return base, (effort.strip().lower() or None)
+
+def benchmark_ids(base):
+    """The MODELS IDs whose base name is the longest one whose words all appear in the gate's name
+    ('Neon' in 'Gemini 4 Neon', 'DeepSeek Flash' in 'DeepSeek V4.1 Flash', never 'GLM-5.3' over
+    'GLM-5.3 Flash')."""
+    have = words(base)
+    fits = [(len(words(b)), mid) for mid, (b, *_rest) in MODELS.items() if words(b) <= have]
+    if not fits:
+        return []
+    best = max(n for n, _ in fits)
+    return [mid for n, mid in fits if n == best]
+
+seen = {}  # gate name without effort -> {effort, ...} from the reviewers the gate gives a target
+named = set()  # (base, effort or None) for every model the gate names
+def collect(node):
+    if isinstance(node, dict):
+        if isinstance(node.get("name"), str) and isinstance(node.get("target"), dict):
+            base, effort = split_name(node["name"])
+            effort = effort or (node.get("effort") or "").lower() or None
+            named.add((base, effort))
+            if effort:
+                seen.setdefault(base, set()).add(effort)
+        for key, value in node.items():
+            if key in ("free_order", "visual_look_order", "lineup") and isinstance(value, list):
+                for item in value:
+                    if isinstance(item, str) and not PLACEHOLDER.match(item):
+                        named.add(split_name(item))
+            else:
+                collect(value)
+    elif isinstance(node, list):
+        for value in node:
+            collect(value)
+
+runs = 0
+for level in ("light", "standard", "deep"):
+    for family in ("claude", "codex", "gemini"):
+        for state in ([], ["--codex-short"], ["--claude-short"], ["--antigravity-claude-available"]):
+            done = subprocess.run([sys.executable, "-I", choose, "--author-family", family, "--level", level, *state, "--json"],
+                                  capture_output=True, text=True, timeout=60)
+            assert done.returncode == 0, (level, family, state, done.stderr)
+            collect(json.loads(done.stdout))
+            runs += 1
+assert runs == 36 and named, (runs, named)
+
+gate_ids = set()
+for base, effort in sorted(named, key=lambda pair: (pair[0], pair[1] or "")):
+    ids = benchmark_ids(base)
+    assert ids, f"review-gate names {base!r}, which chart_meta.py's MODELS doesn't have"
+    if len(ids) > 1:
+        efforts = {effort} if effort else seen.get(base, set())
+        assert efforts, f"review-gate names {base!r} without a reasoning level the benchmark can place"
+        for one in efforts:
+            match = [mid for mid in ids if MODELS[mid][1] == one]
+            assert len(match) == 1, f"review-gate's {base!r} at {one!r} has no single benchmark ID in {ids}"
+            gate_ids.add(match[0])
+    else:
+        gate_ids.add(ids[0])
+assert gate_ids == set(ACTIVE), (
+    f"ACTIVE_GATE_MODELS drifted from review-gate: missing {sorted(gate_ids - set(ACTIVE))}, "
+    f"not in the gate {sorted(set(ACTIVE) - gate_ids)}"
+)
+print("reviewer-benchmark-test: ACTIVE_GATE_MODELS matches review-gate")
+EOF

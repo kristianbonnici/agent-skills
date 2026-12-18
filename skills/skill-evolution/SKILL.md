@@ -2,7 +2,7 @@
 name: skill-evolution
 description: Evolve agent skills from what runs teach them, with the owner deciding every change. Turn what went wrong with a skill into proposed changes the owner accepts or declines. Collect incidents (from a long-horizon-orchestrator run's ledger and finished metrics, what the user or you just saw, or outside evidence skill-evidence found), check each against the skill's current text and the record of earlier proposals, and propose the top concrete rule changes worth making (at most three new proposals per single run, ranked by real prevented cost, recording the rest as seen), with their evidence and version bump. Never changes a skill without the owner's yes; an accepted proposal is applied with a version bump and the review gate. Use at the finish of an orchestrator run, whenever the user says a skill misbehaved or to "note this for the skill", when the owner moves to a newer model generation or asks whether the skills still fit one, and when they ask to see, apply or decline proposed skill changes.
 metadata:
-  version: 1.19.0
+  version: 1.20.0
 ---
 
 # Skill Evolution
