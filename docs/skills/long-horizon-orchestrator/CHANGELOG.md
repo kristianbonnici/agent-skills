@@ -1,5 +1,14 @@
 # long-horizon-orchestrator changelog
 
+## 5.57.0 (2026-12-18)
+
+- **Brief-authoring contract, metadata-ownership, and exact-format rules (`references/task-brief.md`, `L-SZXN`):**
+  - Added three pre-send rules under `## Before sending` requiring briefs to settle cross-skill and cross-task contracts up front (no open `"either X or document Y"` forks), respect metadata owned by other skills (such as `skill-evidence`'s `Last checked` dates in `evidence.md` or another skill's release tags/state), and prefer canonical verbatim lines or structured data over free-form prose parsing when specifying automated checks or guards.
+- **Align `routing.md` Gemini look-kind wording with `review-gate 8.31.0+` / `8.32.0+` (`references/routing.md`):**
+  - Updated both review-role summaries in `references/routing.md` (`Fast helpers` and `Reviews: the review gate`) so `Gemini Helium` (`xhigh`) explicitly covers Standard (including Standard whole-diff fresh looks), Light and Standard visual looks, Light/Standard cross-reviews, and every Round 2+ re-review, scoped fix-up look, rebase look, and standalone tag-question reply at any level, while `Gemini 4 Neon` (`xhigh`) is scoped to Deep Round 1, Deep whole-diff fresh looks, Deep visual looks, Deep second opinions, and Helium's fallback when Helium is limited (`xhigh` on first full-diff reads and visual looks, `high` on Round 2+ re-reviews, scoped fix-up looks, rebase looks, and standalone tag-question replies).
+  - Documented passing `--look-kind whole-diff-fresh` (or `visual`, `scoped-fixup`, `rebase`, `tag-reply`) to `choose-reviewers` on `review-gate 8.32.0+` when running a whole-diff fresh look on round 2+ or another named look so Deep stays on Neon while Standard stays on Helium, while preserving the `< 8.31.0` fallback wording.
+- Why: briefs with open forks, cross-skill metadata edits, or prose-parsing guards caused rework and metadata drift across skills; and unqualified `"whole-diff fresh looks, visual looks"` phrasing in `routing.md` misattributed Standard whole-diff fresh looks and Light/Standard visual looks to Neon instead of Helium under `review-gate 8.31.0+`.
+
 ## 5.56.0 (2026-12-18)
 
 - **Gemini Helium fast helpers, routing references, model recognition, and pricing (`SKILL.md`, `references/{routing,quota-recovery,provider-profile,contract,task-brief,final-report}.md`, `scripts/{run-watch,run-costs}`, `assets/marks/marks.json`, `docs/skills/long-horizon-orchestrator/evidence.md`, `tests/{run-watch-test,orchestrator-scripts-test}`):**
