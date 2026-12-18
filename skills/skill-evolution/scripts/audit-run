@@ -72,7 +72,9 @@ import re
 import runpy
 import stat
 import sys
+from collections import deque
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 
 MAX_BYTES = 10 * 1024 * 1024
@@ -106,7 +108,6 @@ _ASCII_LOWER_TRANS = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmn
 _PREV_SUFFIX_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
 POS_INT_KEY = re.compile(r"\A[1-9][0-9]{0,5}\Z")
 VERSION_RE = re.compile(r"^\s*v?(\d{1,4})\.(\d{1,4})(?:\.(\d{1,4}))?", re.I)
-HOST_RE = re.compile(r"^(Codex|OpenCode|Antigravity)\s+", re.I)
 FREE_MODEL_RE = re.compile(r"\b(deepseek|glm|kimi|haiku)\b", re.I)
 KIMI_RE = re.compile(r"\bkimi\b", re.I)
 PAID_MODEL_RE = re.compile(r"\b(opus|sonnet|sol|terra|neon|gpt-\d)\b", re.I)
@@ -184,13 +185,9 @@ LABEL_DELIM_RE = re.compile(r"[(,]")
 # Effort ranks for role classification: Helium is the paid Standard/Deep role at xhigh or above.
 EFFORT_RANK = {"low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5, "ultra": 6, "ultracode": 6, "ultrathink": 6}
 PAID_HELIUM_MIN_RANK = EFFORT_RANK["xhigh"]
-# A ', <effort>' clause may chain transitions ('high → xhigh', 'high -> xhigh'); read at most this many
-# words after each comma, so every comma's clause read is bounded and the regions never overlap.
-COMMA_CLAUSE_SEP_CHARS = EFFORT_SEP_CHARS | frozenset(">\u2192")
-COMMA_CLAUSE_MAX_WORDS = 8
-# One-word '(...)' parts that are gate or harness vocabulary, never a model codename.
-LABEL_NOTE_WORDS = frozenset(REVIEW_LEVELS) | frozenset({"t3", "codex", "antigravity", "opencode", "copilot", "cursor"})
-PAREN_PART_SPLIT_RE = re.compile(r"(?:->|\u2192|[\s/-])+")
+# Effort transitions ('high → xhigh', 'high -> xhigh', 'xhigh > high') separate their words by
+# whitespace or these characters, in '(...)' parts and ', <effort>' clauses alike (_is_transition_sep).
+EFFORT_TRANSITION_SEP_CHARS = frozenset("/->\u2192")
 CLAUDE_SLUG_RE = re.compile(r"^(?:claude[- ])?(opus|sonnet|haiku|fable)[- ](\d+)[.-](\d+)(?:[- ].*)?$", re.I)
 GEMINI_SLUG_RE = re.compile(
     r"^gemini[- ](?:(\d+(?:\.\d+)?)[- ])?([a-z][a-z0-9]*(?:[- ][a-z0-9]+)*)$",
@@ -200,6 +197,13 @@ GPT_SLUG_RE = re.compile(r"^gpt[- ](\d+(?:\.\d+)?)[- ]([a-z][a-z0-9]*(?:[- ][a-z
 DEEPSEEK_SLUG_RE = re.compile(r"^deepseek[- ]v?(\d+(?:\.\d+)?)(?:[- ]([a-z][a-z0-9-]*))?$", re.I)
 KIMI_SLUG_RE = re.compile(r"^kimi[- ]k?(\d+(?:\.\d+)?)(?:[- ]([a-z][a-z0-9-]*))?$", re.I)
 GLM_SLUG_RE = re.compile(r"^glm[- ](\d+(?:\.\d+)?)(?:[- ]([a-z][a-z0-9-]*))?$", re.I)
+# Model names whose family word and version alone name one model ('Opus 5.5', 'GLM-5.3'), unlike
+# 'Gemini 4' or 'GPT-6.2', which still need a name; a '(...)' part after one is a note (_names_model).
+VERSIONED_MODEL_NAME_RES = (CLAUDE_SLUG_RE, DEEPSEEK_SLUG_RE, KIMI_SLUG_RE, GLM_SLUG_RE)
+MODEL_NAME_CHECK_MAX = 64
+# Gemini models the gate names without a generation, though a host's slug may carry one
+# ('gemini-4-helium' in Antigravity's database is the gate's 'Gemini Helium').
+GENERATIONLESS_GEMINI_NAMES = frozenset({"helium"})
 OBSERVATIONAL_CAVEAT = (
     "Note: Task routing is non-random (harder or riskier tasks may be routed to specific models), "
     "so these metrics are observational signals rather than controlled A/B scores."
@@ -365,10 +369,11 @@ def format_earlier_label(earlier_rounds: list[int]) -> str:
 
 def reviewer_key(name: str) -> str:
     """Canonical model and tier of a reviewer label, from the one O(N) label scan (parse_label):
-    host prefix, reasoning effort and multi-word notes dropped, one-word '(...)' codenames such as
-    'Orchestrator (Neon)' or 'Gemini (Helium)' kept inline, and '(free)' / '(Go)' as the tier."""
+    host prefix, reasoning effort and notes dropped, a one-word '(...)' part kept inline only while the
+    text before it names no model yet ('Gemini (Helium)', 'Orchestrator (Neon)'; never the '(fresh)' of
+    'Claude Sonnet 5.5 (fresh)'), and '(free)' / '(Go)' as the tier."""
     parsed = parse_label(name)
-    return (HOST_RE.sub("", parsed.text) or "?") + parsed.tier
+    return (parsed.text or "?") + parsed.tier
 
 
 def gate_version(record: dict) -> tuple[int, int, int] | None:
@@ -390,7 +395,7 @@ def classify_reviewer(name: str, provider_instance=None,
                       level: str | None = None) -> str:
     """Classify a reviewer/skipped entry as 'paid', 'free', or 'other'."""
     parsed = parse_label(name)
-    low_key = ((HOST_RE.sub("", parsed.text) or "?") + parsed.tier).lower()
+    low_key = ((parsed.text or "?") + parsed.tier).lower()
     inst = provider_instance.strip().lower() if isinstance(provider_instance, str) else ""
     lvl = level.strip().lower() if isinstance(level, str) else ""
     if HELIUM_RE.search(low_key):
@@ -4307,10 +4312,12 @@ def _strip_trailing_effort_level(text: str) -> tuple[str, str | None]:
     """Strip recognized trailing effort tokens (slash-, space-, or hyphen-separated, e.g.
     'claude-opus-5-5/high', 'gemini-4-neon-high', 'gemini-helium-xhigh', 'gemini-4-neon extra high')
     in strict O(N) time from the right, avoiding regex backtracking on long separator runs. Returns
-    (stripped text, the rightmost stripped effort level or None; 'default' and bare 'above' are None)."""
+    (stripped text, the rightmost stated effort level or None): a bare 'above' states no level, so the
+    level before it counts ('gemini-helium-xhigh-above' states 'xhigh'), and a rightmost 'default'
+    states an unstated effort (None)."""
     end = len(text)
     last: str | None = None
-    first = True
+    decided = False
     while end > 0:
         while end > 0 and text[end - 1] in " ,/-":
             end -= 1
@@ -4319,36 +4326,11 @@ def _strip_trailing_effort_level(text: str) -> tuple[str, str | None]:
         hit = _match_trailing_effort(text, end)
         if hit is None:
             return text[:end], last
-        if first:
+        if not decided and hit[1] is not None:
             last = None if hit[1] == "default" else hit[1]
-            first = False
+            decided = True
         end = hit[0]
     return "", last
-
-
-def _strip_trailing_effort(text: str) -> str:
-    """Strip recognized trailing effort tokens (see _strip_trailing_effort_level)."""
-    return _strip_trailing_effort_level(text)[0]
-
-
-def _effort_phrase_len(words: list[str], start: int) -> int:
-    """Return how many words of the recognized effort phrase begin at words[start] (longest
-    phrase first, from EFFORT_MULTI_TOKENS then EFFORT_SINGLE_TOKENS), or 0 if none does."""
-    for size in (3, 2):
-        if start + size <= len(words) and tuple(words[start:start + size]) in EFFORT_MULTI_TOKENS:
-            return size
-    return 1 if start < len(words) and words[start] in EFFORT_SINGLE_TOKENS else 0
-
-
-def _normalize_effort_phrase(words: list[str], start: int, size: int) -> str | None:
-    """Normalize a matched effort phrase to 'xhigh' (for xhigh / extra-high / above-extra-high)
-    or the single effort token, returning None for bare 'above'."""
-    if size >= 2:
-        return "xhigh"
-    if size == 1:
-        tok = words[start]
-        return None if tok == "above" else tok
-    return None
 
 
 _EFFORT_UNSET = object()  # no effort stated yet (distinct from None, which 'default' sets)
@@ -4359,52 +4341,77 @@ def effort_rank(effort: str | None) -> int:
     return EFFORT_RANK.get(effort, 0) if effort else 0
 
 
-def _walk_effort_words(words: list[str]) -> tuple[int, bool, object]:
-    """Walk words from the start while they form effort phrases (longest first), transitions already
-    split out ('high → xhigh' is ['high', 'xhigh']) and the filler word 'effort' allowed. Returns
-    (end, seen, final): end is the index of the first word that is not part of an effort phrase, seen
-    whether any phrase matched, and final the last stated level: a normalized level, None after
-    'default' (unstated), or _EFFORT_UNSET when none was stated (only 'above' or filler)."""
-    idx = 0
-    seen = False
+def _is_transition_sep(ch: str) -> bool:
+    """The one separator definition between effort words, in '(...)' parts and ', <effort>' clauses
+    alike: whitespace, '/', '-' and the transition arrows '->', '>' and '→'."""
+    return ch.isspace() or ch in EFFORT_TRANSITION_SEP_CHARS
+
+
+def _next_effort_word(text: str, pos: int, end: int) -> tuple[str | None, int]:
+    """Skip transition separators from text[pos], then read one whole word (letters, digits, '_')
+    before end. Returns (lowercased word, index after it), or (None, index where reading stopped)
+    when the next character is neither a separator nor a word character, or end is reached."""
+    while pos < end and _is_transition_sep(text[pos]):
+        pos += 1
+    k = pos
+    while k < end and (text[k].isalnum() or text[k] == "_"):
+        k += 1
+    if k == pos:
+        return None, pos
+    return text[pos:k].lower(), k
+
+
+def _read_effort_run(text: str, start: int, end: int) -> tuple[bool, bool, object, bool]:
+    """Read the effort phrases at the start of text[start:end] in one pass, however many transitions
+    follow ('low → medium → high → extra high → above extra high'), longest phrase first with a
+    lookahead of at most three words, the filler word 'effort' allowed between phrases.
+
+    Returns (opens, seen, final, clean): opens is whether the text opens with an effort phrase, seen
+    whether any phrase matched, final the last stated level (a normalized level, None after 'default',
+    _EFFORT_UNSET when none was stated: only 'above' or filler), and clean whether effort phrases,
+    filler and separators fill all of text[start:end]. Reading stops at the first word that is not part
+    of a phrase, or the first character that is neither a word character nor a separator (a ',', '('
+    or ')' never is), so each character is read at most once and the read is linear in its length."""
+    ahead: deque[str] = deque()
+    pos = start
+    stopped = False
+    opens = seen = False
     final: object = _EFFORT_UNSET
-    while idx < len(words):
-        size = _effort_phrase_len(words, idx)
-        if size:
-            seen = True
-            if size == 1 and words[idx] == "default":
-                final = None
+    first = True
+    while True:
+        while len(ahead) < 3 and not stopped:
+            word, pos = _next_effort_word(text, pos, end)
+            if word is None:
+                stopped = True
             else:
-                lvl = _normalize_effort_phrase(words, idx, size)
-                if lvl is not None:
-                    final = lvl
-            idx += size
-        elif words[idx] in EFFORT_FILLER_TOKENS:
-            idx += 1
+                ahead.append(word)
+        if not ahead:
+            break
+        size = 0
+        for want in (3, 2):
+            if len(ahead) >= want and tuple(islice(ahead, want)) in EFFORT_MULTI_TOKENS:
+                size = want
+                break
+        if not size and ahead[0] in EFFORT_SINGLE_TOKENS:
+            size = 1
+        if size:
+            opens = opens or first
+            seen = True
+            if size > 1:
+                final = "xhigh"
+            elif ahead[0] == "default":
+                final = None
+            elif ahead[0] != "above":
+                final = ahead[0]
+            for _ in range(size):
+                ahead.popleft()
+        elif ahead[0] in EFFORT_FILLER_TOKENS:
+            ahead.popleft()
         else:
             break
-    return idx, seen, final
-
-
-def _comma_clause_words(text: str, j: int, n: int) -> list[str]:
-    """Read up to COMMA_CLAUSE_MAX_WORDS whole-word tokens opening the clause after a comma (text[j:]),
-    skipping separators and transition arrows ('->', '→') between them, without slicing the remainder.
-    Reading stops at the first character that is neither a word character nor such a separator, so
-    the regions read after successive commas never overlap (no comma is a word or separator)."""
-    while j < n and text[j].isspace():
-        j += 1
-    words: list[str] = []
-    while len(words) < COMMA_CLAUSE_MAX_WORDS:
-        k = j
-        while k < n and (text[k].isalnum() or text[k] == "_"):
-            k += 1
-        if k == j:
-            break
-        words.append(text[j:k].lower())
-        j = k
-        while j < n and text[j] in COMMA_CLAUSE_SEP_CHARS:
-            j += 1
-    return words
+        first = False
+    clean = not ahead and pos >= end
+    return opens, seen, final, clean
 
 
 def _label_head(raw: object) -> str:
@@ -4416,26 +4423,69 @@ def _label_head(raw: object) -> str:
     return text.strip()
 
 
-def _scan_label(text: str) -> tuple[str, str, object]:
+def _count_name_words(text: str, cap: int) -> int:
+    """Count the name words in text, up to cap: tokens between whitespace, '-', '/' and '_' that start
+    with a letter ('Gemini', 'Sol', 'K3.1'; never a version such as '4' or '6.2')."""
+    count = 0
+    at_start = True
+    for ch in text:
+        if ch.isspace() or ch in "-/_":
+            at_start = True
+        elif at_start:
+            at_start = False
+            if ch.isalpha():
+                count += 1
+                if count >= cap:
+                    return count
+    return count
+
+
+def _names_model(before: list[str], name_words: int, before_len: int) -> bool:
+    """Whether the kept text before a '(...)' part already names a concrete model: two name words
+    ('Claude Sonnet 5.5', 'GPT-6.2 Sol', 'Gemini Helium'), or one that is a versioned model name by
+    the script's own model grammar ('Opus 5.5', 'GLM-5.3'). A lone family or role word with or without
+    a generation ('Gemini', 'Gemini 4', 'GPT-6.2', 'Orchestrator') names none. A versioned model name
+    is short, so text longer than MODEL_NAME_CHECK_MAX names none, which bounds the check."""
+    if name_words >= 2:
+        return True
+    if name_words == 0 or before_len > MODEL_NAME_CHECK_MAX:
+        return False
+    text = " ".join("".join(before).split())
+    return any(rx.match(text) for rx in VERSIONED_MODEL_NAME_RES)
+
+
+def _scan_label(text: str, named: bool = False) -> tuple[str, str, object]:
     """Scan a model label once, left to right, in O(N) time and return (kept text, tier, effort).
 
     Each '(...)' group (up to its first ')') is classified by content, one comma-separated part at a
-    time: 'free' / 'go' set the tier suffix, effort-only parts ('xhigh', 'high → xhigh', 'extra-high
-    effort', 'default') state the effort, a one-word part that is not gate or harness vocabulary is a
-    model codename ('Neon', 'Helium') and stays inline, and any other part is a note and is dropped.
-    A '(' after the last ')' is literal. A comma whose clause opens with an effort phrase ends the kept
-    text there and states the clause's final effort ('high → xhigh' states 'xhigh'); the rest is still
-    read for tier and effort only. Effort is the last one stated, in text order (_EFFORT_UNSET when
-    none; None after 'default'). The index only rises, every '(...)' group is skipped past as a whole,
-    each comma clause read is bounded and stops before the next delimiter, and each kept slice is
-    appended once, so the total work is linear in len(text)."""
+    time: 'free' / 'go' set the tier suffix, effort-only parts ('xhigh', 'high → xhigh', 'xhigh > high',
+    'extra-high effort', 'default') state the effort, and any other one-word part is model identity
+    only while the text before it names no concrete model yet (_names_model): 'Gemini (Helium)' and
+    'Orchestrator (Neon)' keep it inline, 'Claude Sonnet 5.5 (fresh)' drops it as a note, as it drops
+    every multi-word part. named=True says the label already names its model (a bare harness), so no
+    part is kept. A '(' after the last ')' is literal. A comma whose clause opens with an effort phrase
+    ends the kept text there and states the clause's final effort, however long its chain of
+    transitions; the rest is still read for tier and effort only. Effort is the last one stated, in text
+    order (_EFFORT_UNSET when none; None after 'default'). The index only rises, every '(...)' group is
+    skipped past as a whole, each comma clause read stops before the next delimiter, each kept slice is
+    appended and counted once, and the model-name check is bounded, so the work is linear in len(text)."""
     n = len(text)
     last_close = text.rfind(")")
     out: list[str] = []
+    out_len = 0
+    name_words = 2 if named else 0
     free = go = False
     final: object = _EFFORT_UNSET
     keep_from = 0  # start of the literal slice not yet appended
     dropping = False  # True once a ', <effort>' clause ended the kept text
+
+    def keep(piece: str) -> None:
+        nonlocal out_len, name_words
+        out.append(piece)
+        out_len += len(piece)
+        if name_words < 2:
+            name_words += _count_name_words(piece, 2 - name_words)
+
     i = 0
     while i < n:
         m = LABEL_DELIM_RE.search(text, i)
@@ -4443,13 +4493,12 @@ def _scan_label(text: str) -> tuple[str, str, object]:
             break
         pos = m.start()
         if text[pos] == ",":
-            words = _comma_clause_words(text, pos + 1, n)
-            if _effort_phrase_len(words, 0):
-                lvl = _walk_effort_words(words)[2]
+            opens, _seen, lvl, _clean = _read_effort_run(text, pos + 1, n)
+            if opens:
                 if lvl is not _EFFORT_UNSET:
                     final = lvl
                 if not dropping:
-                    out.append(text[keep_from:pos])
+                    keep(text[keep_from:pos])
                     dropping = True
             i = pos + 1
             continue
@@ -4458,7 +4507,9 @@ def _scan_label(text: str) -> tuple[str, str, object]:
             i = pos + 1
             continue
         close = text.find(")", pos + 1)  # found: pos < last_close
-        kept: list[str] = []
+        if not dropping:
+            keep(text[keep_from:pos])
+            keep(" ")
         for part in text[pos + 1:close].split(","):
             word = part.strip()
             low = word.lower()
@@ -4470,22 +4521,17 @@ def _scan_label(text: str) -> tuple[str, str, object]:
             if low == "go":
                 go = True
                 continue
-            part_words = [w for w in PAREN_PART_SPLIT_RE.split(low) if w]
-            end, seen, lvl = _walk_effort_words(part_words)
-            if seen and end == len(part_words):
+            _opens, seen, lvl, clean = _read_effort_run(low, 0, len(low))
+            if seen and clean:
                 if lvl is not _EFFORT_UNSET:
                     final = lvl
-            elif not dropping and " " not in word and low not in LABEL_NOTE_WORDS:
-                kept.append(word)
-        if not dropping:
-            out.append(text[keep_from:pos])
-            out.append(" ")
-            if kept:
-                out.append(" ".join(kept))
-                out.append(" ")
+            elif (not dropping and not any(ch.isspace() for ch in word)
+                  and not _names_model(out, name_words, out_len)):
+                keep(word)
+                keep(" ")
         i = keep_from = close + 1
     if not dropping:
-        out.append(text[keep_from:])
+        keep(text[keep_from:])
     tier = " (free)" if free else " (Go)" if go else ""
     return "".join(out), tier, final
 
@@ -4519,7 +4565,7 @@ def parse_label(raw: object) -> LabelParse:
         harness_only = True
     if not harness_only:
         text = AUTHOR_HOST_PREFIX_RE.sub("", text)
-    kept, tier, final = _scan_label(text)
+    kept, tier, final = _scan_label(text, named=harness_only)
     kept = " ".join(kept.split()).strip(" ,")
     model, trailing = _strip_trailing_effort_level(kept)
     if final is _EFFORT_UNSET:
@@ -4554,6 +4600,8 @@ def normalize_author_model(raw: object) -> str | None:
     if m:
         ver = m.group(1)
         words = [w.capitalize() for w in re.split(r"[- ]+", m.group(2).strip()) if w]
+        if " ".join(words).lower() in GENERATIONLESS_GEMINI_NAMES:
+            ver = None
         prefix = f"Gemini {ver}" if ver else "Gemini"
         return f"{prefix} {' '.join(words)}{tier}"
 
