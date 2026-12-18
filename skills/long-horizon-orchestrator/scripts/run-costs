@@ -131,7 +131,7 @@ FREE = re.compile(r"(^|/)opencode/.*-free$|-free$")
 # see docs/skills/long-horizon-orchestrator/evidence.md.
 GEMINI_EFFORT_SUFFIX = re.compile(r"-(?:extra-low|extra-high|low|medium|high|xhigh|max)$")
 EFFORT_SUFFIX = re.compile(r"-(?:extra-low|extra-high|low|medium|high|xhigh|max|tiered|control|thinking|agent|orchestrator)$")
-GEMINI_VERSIONED_CODENAME = re.compile(r"^gemini-(\d+(?:\.\d+)?)-([a-z][a-z0-9._-]*)$")
+GEMINI_VERSIONED_CODENAME = re.compile(r"^gemini-(\d{1,6}(?:\.\d{1,6})?)-([a-z][a-z0-9._-]*)$")
 GEMINI_UNVERSIONED_CODENAME = re.compile(r"^gemini-([a-z][a-z0-9._-]*)$")
 GEMINI_TIER_NAMES = frozenset({"pro", "flash", "ultra", "nano", "lite", "exp", "experimental", "latest"})
 ANTIGRAVITY_MODEL_ALIASES = {
@@ -410,45 +410,78 @@ def load_prices() -> tuple[dict, str]:
         data = json.loads(path.read_text())
     except (OSError, ValueError):
         return {}, f"no price table ({path} unreadable)"
-    doc = data.get("document", data) if isinstance(data, dict) else {}
+    raw_doc = data.get("document", data) if isinstance(data, dict) else {}
+    doc = raw_doc if isinstance(raw_doc, dict) else {}
     fetched = data.get("fetchedAtMs") if isinstance(data, dict) else None
-    when = datetime.fromtimestamp(fetched / 1000).strftime("%Y-%m-%d") if isinstance(fetched, (int, float)) else "date unknown"
+    when = (datetime.fromtimestamp(fetched / 1000).strftime("%Y-%m-%d")
+            if isinstance(fetched, (int, float)) and not isinstance(fetched, bool) else "date unknown")
     return doc, f"LiteLLM's model price list as T3 Code cached it on {when}"
 
 
+def _is_valid_rate(value) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and value >= 0 and value == value and value != float("inf"))
+
+
+def _valid_price_entry(entry) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    has_any = False
+    for k in ("input_cost_per_token", "output_cost_per_token"):
+        v = entry.get(k)
+        if v is None:
+            continue
+        if not _is_valid_rate(v):
+            return False
+        has_any = True
+    return has_any
+
+
 def _lookup_price(name: str, doc: dict) -> tuple[dict | None, str]:
-    if name in doc:
+    if not isinstance(doc, dict):
+        return None, ""
+    if name in doc and _valid_price_entry(doc[name]):
         return doc[name], name
     for prefix in MAKERS:
-        if prefix + name in doc:
-            return doc[prefix + name], prefix + name
-    if name.startswith("gemini-") and ("vertex_ai/" + name) in doc:
-        return doc["vertex_ai/" + name], "vertex_ai/" + name
-    tails = sorted(k for k in doc if k.split("/")[-1] == name)
+        k = prefix + name
+        if k in doc and _valid_price_entry(doc[k]):
+            return doc[k], k
+    if name.startswith("gemini-"):
+        vk = "vertex_ai/" + name
+        if vk in doc and _valid_price_entry(doc[vk]):
+            return doc[vk], vk
+    tails = sorted(k for k, v in doc.items()
+                   if isinstance(k, str) and k.split("/")[-1] == name and _valid_price_entry(v))
     return (doc[tails[0]], tails[0]) if tails else (None, "")
 
 
-def _gemini_version_key(ver: str) -> tuple[int, int]:
+def _num_str_key(digits: str) -> tuple[int, str]:
+    s = digits.lstrip("0") or "0"
+    return (len(s), s)
+
+
+def _gemini_version_key(ver: str) -> tuple[tuple[int, str], tuple[int, str]]:
     major, _, minor = ver.partition(".")
-    return (int(major), int(minor) if minor else 0)
+    return (_num_str_key(major), _num_str_key(minor or "0"))
 
 
 def _is_gemini_codename(rest: str) -> bool:
     return re.split(r"[-._]", rest, maxsplit=1)[0] not in GEMINI_TIER_NAMES
 
 
-def _best_versioned_gemini(rest: str, keys) -> list[str]:
-    """Versioned gemini-<N>-<rest> model tails present in keys at the highest numeric version."""
-    by_tail: dict[str, tuple[int, int]] = {}
-    for k in keys:
+def _best_versioned_gemini(rest: str, mapping: dict) -> list[str]:
+    """Usable versioned gemini-<N>-<rest> model tails in mapping, highest numeric version first."""
+    if not isinstance(mapping, dict):
+        return []
+    by_tail: dict[str, tuple[tuple[int, str], tuple[int, str]]] = {}
+    for k, v in mapping.items():
+        if not isinstance(k, str) or not _valid_price_entry(v):
+            continue
         tail = k.split("/")[-1]
         m = GEMINI_VERSIONED_CODENAME.match(tail)
         if m and m.group(2) == rest:
             by_tail[tail] = _gemini_version_key(m.group(1))
-    if not by_tail:
-        return []
-    best_ver = max(by_tail.values())
-    return sorted((t for t, v in by_tail.items() if v == best_ver), key=lambda t: (len(t), t))
+    return sorted(by_tail, key=lambda t: (by_tail[t], -len(t), t), reverse=True)
 
 
 def price_of(model: str, doc: dict) -> tuple[dict | None, str]:
@@ -531,7 +564,7 @@ def price_of(model: str, doc: dict) -> tuple[dict | None, str]:
 def priced(tokens: dict, entry: dict) -> float:
     def rate(key, fallback=0.0):
         v = entry.get(key)
-        return float(v) if isinstance(v, (int, float)) else fallback
+        return float(v) if _is_valid_rate(v) else fallback
     inp = rate("input_cost_per_token")
     write = rate("cache_creation_input_token_cost", inp)
     return (tokens["input"] * inp + tokens["cache_read"] * rate("cache_read_input_token_cost", inp)
