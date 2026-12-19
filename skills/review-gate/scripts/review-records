@@ -112,7 +112,9 @@ with or without a trailing "/" (the folders above a name given are the caller's 
 Exit 0: done (check-next: OK to proceed; check-merge: PASS, eligible to merge); 1: check-next STOP or check-merge REFUSE; 64: a mistake in the command, or a record that fails its check.
 """
 
+from collections import deque
 import datetime
+from itertools import islice
 import json
 import math
 import os
@@ -2166,17 +2168,83 @@ def table(folder, forbidden_instances=None):
     return 0
 
 
-# Totals.
+# Shared single-pass O(N) label scanner (owned here and reused by skill-evolution/scripts/audit-run).
 
-HOST = re.compile(r"^(Codex|OpenCode|Antigravity)\s+", re.I)
-# A reasoning level: after a comma it ends the model's name; in brackets it is dropped.
-EFFORT_WORD = r"(?:low|medium|high|extra[- ]high|xhigh|max)"
-EFFORT_AFTER_COMMA = re.compile(r"\s*" + EFFORT_WORD + r"\b", re.I)
-EFFORT_ONLY = re.compile(r"\s*" + EFFORT_WORD + r"\s*", re.I)
+# Harnesses that run a model: used for leading host prefixes, bare-harness detection, and annotations.
+HARNESS_NAMES = r"(?:claude\s+code|antigravity|codex|opencode|copilot|cursor|t3)"
+HOST_ONLY_RE = re.compile(r"^" + HARNESS_NAMES + r"$", re.I)
+HOST_AT_RE = re.compile(r"(" + HARNESS_NAMES + r")(?=$|\s|\(|,)", re.I)
+LABEL_ANNOTATION_RE = re.compile(r"^(?:" + HARNESS_NAMES + r"|" + "|".join(LEVELS) + r")$", re.I)
+EFFORT_ONLY_RE = re.compile(
+    r"^(?:extra[- ]high|above[- ]extra[- ]high|xhigh|high|medium|low|max|ultra(?:code|think)?|default)$",
+    re.I,
+)
+EFFORT_SINGLE_TOKENS = frozenset({
+    "low", "medium", "high", "xhigh", "max", "above", "ultra", "ultracode", "ultrathink", "default",
+})
+EFFORT_MULTI_TOKENS = frozenset({
+    ("extra", "high"),
+    ("above", "extra", "high"),
+})
+EFFORT_SEP_CHARS = frozenset(" \t/-")
+EFFORT_FILLER_TOKENS = frozenset({"effort"})
+EFFORT_TRANSITION_SEP_CHARS = frozenset("/->\u2192")
+EFFORT_RANK = {
+    "low": 1, "medium": 2, "high": 3, "xhigh": 4,
+    "max": 5, "ultra": 6, "ultracode": 6, "ultrathink": 6,
+}
+_EFFORT_UNSET = object()  # no effort stated yet (distinct from None, which 'default' sets)
+
+# Whole-token model words (never matched inside hyphenated notes such as 'helium-backup' or 'kimi-out').
+SPECIFIC_MODEL_WORDS = frozenset({
+    "helium", "hydrogen", "neon", "opus", "sonnet", "haiku", "fable", "sol", "terra",
+})
+FREE_FAMILY_WORDS = frozenset({"deepseek", "glm", "kimi"})
+MODEL_PATH_STOP_WORDS = SPECIFIC_MODEL_WORDS | FREE_FAMILY_WORDS | frozenset({
+    "gemini", "claude", "gpt", "orchestrator",
+})
+PAID_MODEL_WORDS = frozenset({"opus", "sonnet", "sol", "terra", "neon"})
+FREE_MODEL_WORDS = frozenset({"deepseek", "glm", "kimi", "haiku"})
+GPT_TOKEN_RE = re.compile(r"^gpt-\d+(?:\.\d+)*$", re.I)
+GLM_TOKEN_RE = re.compile(r"^glm(?:-\d+(?:\.\d+)*)?$", re.I)
+# Dotted version ('5.5', 'V4.1', 'K3.1') vs bare integer ('4') vs version token in kept text.
+DOTTED_VERSION_RE = re.compile(r"^[A-Za-z]?\d+(?:\.\d+)+$")
+BARE_INT_RE = re.compile(r"^\d+$")
+VERSION_WORD_RE = re.compile(r"^(?:\d+(?:\.\d+)*|[A-Za-z]\d+(?:\.\d+)+|[Vv]\d+)$")
+# Capitalized plain codename/variant ('Carbon', 'Flash', 'Pro', 'Mini', 'Coder'); never hyphenated notes.
+CAP_CODENAME_RE = re.compile(r"^[A-Z][A-Za-z0-9]*$")
 LABEL_DELIM = re.compile(r"[(,]")
 COMMA = re.compile(",")
-# A codename in brackets ("Orchestrator (Neon)", "Gemini (Helium)"): one capitalized word, no spaces.
-CODENAME = re.compile(r"[A-Z][A-Za-z0-9.\-]*")
+
+# Canonical model slug normalizers (disjoint separators and tokens, strictly O(N)).
+CLAUDE_SLUG_RE = re.compile(
+    r"^(?:claude[- ])?(opus|sonnet|haiku|fable)[- ](\d+)[.-](\d+)(?:-[a-z0-9-]+)?$",
+    re.I,
+)
+GEMINI_SLUG_RE = re.compile(
+    r"^gemini[- ](?:(\d+(?:\.\d+)?)[- ])?([a-z][a-z0-9]*(?:[- ][a-z0-9]+)*)$",
+    re.I,
+)
+GPT_SLUG_RE = re.compile(
+    r"^gpt[- ](\d+(?:\.\d+)?)[- ]([a-z][a-z0-9]*(?:[- ][a-z0-9]+)*)$",
+    re.I,
+)
+DEEPSEEK_SLUG_RE = re.compile(
+    r"^deepseek[- ]v?(\d+(?:\.\d+)?)(?:[- ]([a-z][a-z0-9]*(?:[- ][a-z0-9]+)*))?$",
+    re.I,
+)
+KIMI_SLUG_RE = re.compile(
+    r"^kimi[- ]k?(\d+(?:\.\d+)?)(?:[- ]([a-z][a-z0-9]*(?:[- ][a-z0-9]+)*))?$",
+    re.I,
+)
+GLM_SLUG_RE = re.compile(
+    r"^glm[- ](\d+(?:\.\d+)?)(?:[- ]([a-z][a-z0-9]*(?:[- ][a-z0-9]+)*))?$",
+    re.I,
+)
+# Gemini models the gate names without a generation, though a host slug may carry one
+# ('gemini-4-helium' -> 'Gemini Helium').
+GENERATIONLESS_GEMINI_NAMES = frozenset({"helium"})
+
 VERDICT = re.compile(r"^\*\*Review: (Light|Standard|Deep), (no|\d{1,3}) rounds?\b", re.I | re.M)
 TABLE_START = re.compile(r"^\|\s*Reviewer\s*\|")
 RECORD_LINE = re.compile(r"^\*Record: (\S.*?)\.?\*\s*$")
@@ -2184,62 +2252,583 @@ NUMBER = re.compile(r"^\d{1,6}$")
 ROUND = re.compile(r"(?<!\d)\d{1,3}(?!\d)")
 
 
-def reviewer_key(name):
-    """A reviewer's model and tier, without its host, reasoning level and notes, in one O(N) pass.
+def effort_rank(effort):
+    """Rank of a normalized effort level (low 1 ... xhigh 4, max 5, ultra* 6); 0 when unstated."""
+    return EFFORT_RANK.get(effort, 0) if effort else 0
 
-    The label is cut before trailing commentary (" — " or " – ") and its host prefix dropped, then read once, left to
-    right. A comma whose clause opens with a reasoning level ends the model's name (", high", ", high → xhigh").
-    Each "(...)" group, up to its first ")", is read part by comma-separated part: "free" or "Go" sets the tier
-    ("(free)" wins), and a part that is one capitalized word ("Neon") is a codename kept in the name where no model
-    is named before it yet, that is right after a single word ("Orchestrator (Neon)", "Gemini (Helium)"), so a name keeps
-    one codename at most ("Gemini (Helium, Neon)" is "Gemini Helium"); any other
-    part (a reasoning level, "(fresh look)", "(T3)", or brackets after a named model) is a note and is dropped. A "("
-    with no ")" after it is literal. The index only rises and each group and clause is read once, so the work is
-    linear in the label's length, whatever its brackets."""
-    text = HOST.sub("", re.split(r"\s[—–]\s", name, maxsplit=1)[0].strip())
-    n, last_close = len(text), text.rfind(")")
-    out, kept_words = [], 0
-    free = go = ended = False
-    i = keep_from = 0
-    delim = LABEL_DELIM
-    while i < n:
-        match = delim.search(text, i)
-        if match is None:
+
+def _is_transition_sep(ch):
+    """One separator definition between effort words in '(...)' parts and ', <effort>' clauses:
+    whitespace, '/', '-' and the transition arrows '->', '>' and '→'."""
+    return ch.isspace() or ch in EFFORT_TRANSITION_SEP_CHARS
+
+
+def _next_effort_word(text, pos, end):
+    """Skip transition separators from text[pos], then read one whole word (letters, digits, '_')
+    before end. Returns (lowercased word, index after it), or (None, stop_index)."""
+    while pos < end and _is_transition_sep(text[pos]):
+        pos += 1
+    k = pos
+    while k < end and (text[k].isalnum() or text[k] == "_"):
+        k += 1
+    if k == pos:
+        return None, pos
+    return text[pos:k].lower(), k
+
+
+def _read_effort_run(text, start, end):
+    """Read effort phrases at the start of text[start:end] in one linear pass (at most 3-word
+    lookahead), however many transitions follow ('low → medium → high → extra high → above extra high').
+
+    Returns (opens, seen, final, clean): opens is whether text[start:end] opens with an effort
+    phrase, seen whether any phrase matched, final the last stated level (normalized string, None
+    after 'default', or _EFFORT_UNSET when only 'above'/filler matched), and clean whether effort
+    phrases, filler and separators fill all of text[start:end]."""
+    ahead = deque()
+    pos = start
+    stopped = False
+    opens = seen = False
+    final = _EFFORT_UNSET
+    first = True
+    while True:
+        while len(ahead) < 3 and not stopped:
+            word, pos = _next_effort_word(text, pos, end)
+            if word is None:
+                stopped = True
+            else:
+                ahead.append(word)
+        if not ahead:
             break
-        pos = match.start()
-        if text[pos] == ",":
-            if not ended and EFFORT_AFTER_COMMA.match(text, pos + 1):
-                out.append(text[keep_from:pos])
-                ended = True
+        size = 0
+        for want in (3, 2):
+            if len(ahead) >= want and tuple(islice(ahead, want)) in EFFORT_MULTI_TOKENS:
+                size = want
+                break
+        if not size and ahead[0] in EFFORT_SINGLE_TOKENS:
+            size = 1
+        if size:
+            opens = opens or first
+            seen = True
+            if size > 1:
+                final = "xhigh"
+            elif ahead[0] == "default":
+                final = None
+            elif ahead[0] != "above":
+                final = ahead[0]
+            for _ in range(size):
+                ahead.popleft()
+        elif ahead[0] in EFFORT_FILLER_TOKENS:
+            ahead.popleft()
+        else:
+            break
+        first = False
+    clean = not ahead and pos >= end
+    return opens, seen, final, clean
+
+
+def _match_trailing_effort(text, end):
+    """Match one recognized trailing effort phrase ending at text[:end] in O(1) tokens from the
+    right (requiring a preceding separator). Returns (cut_index, normalized_level) or None."""
+    tokens = []
+    pos = end
+    for _ in range(3):
+        w_end = pos
+        while pos > 0 and text[pos - 1] not in EFFORT_SEP_CHARS and text[pos - 1] != ",":
+            pos -= 1
+        if pos == w_end:
+            break
+        word = text[pos:w_end].lower()
+        sep_end = pos
+        while pos > 0 and text[pos - 1] in EFFORT_SEP_CHARS:
+            pos -= 1
+        if pos == sep_end:
+            tokens.append((word, -1))
+            break
+        tokens.append((word, pos))
+    if len(tokens) >= 3 and tokens[2][1] >= 0:
+        if (tokens[2][0], tokens[1][0], tokens[0][0]) in EFFORT_MULTI_TOKENS:
+            return tokens[2][1], "xhigh"
+    if len(tokens) >= 2 and tokens[1][1] >= 0:
+        if (tokens[1][0], tokens[0][0]) in EFFORT_MULTI_TOKENS:
+            return tokens[1][1], "xhigh"
+    if len(tokens) >= 1 and tokens[0][1] >= 0:
+        tok = tokens[0][0]
+        if tok in EFFORT_SINGLE_TOKENS:
+            return tokens[0][1], (_EFFORT_UNSET if tok == "above" else (None if tok == "default" else tok))
+    return None
+
+
+def _strip_trailing_effort_level(text):
+    """Strip recognized trailing effort tokens (slash-, space-, or hyphen-separated) in strict
+    O(N) from the right. Returns (stripped_text, last_effort) where last_effort is _EFFORT_UNSET
+    when no level was stated (or only bare 'above'), None when rightmost was 'default', or the
+    normalized effort string."""
+    end = len(text)
+    last = _EFFORT_UNSET
+    decided = False
+    while end > 0:
+        while end > 0 and text[end - 1] in " ,/-":
+            end -= 1
+        if end == 0:
+            return "", last
+        hit = _match_trailing_effort(text, end)
+        if hit is None:
+            return text[:end], last
+        if not decided and hit[1] is not _EFFORT_UNSET:
+            last = hit[1]
+            decided = True
+        end = hit[0]
+    return "", last
+
+
+def _label_head(raw):
+    """One-line label cut before trailing commentary (' — ', ' – ', ';'), in O(N)."""
+    line = one_line(raw)
+    cut_positions = [p for sep in (" — ", " – ", ";") if (p := line.find(sep)) != -1]
+    if cut_positions:
+        line = line[:min(cut_positions)]
+    return line.strip()
+
+
+def _seg_has_model_word(seg_lower):
+    """Whether a slash-path segment already names a model or family (stopping provider stripping)."""
+    for sub in seg_lower.replace("_", "-").split("-"):
+        if sub in MODEL_PATH_STOP_WORDS:
+            return True
+    return False
+
+
+def _peek_prefix_group(content):
+    """Classify a '(...)' group between leading hosts. Returns (is_prefix_only, free, go, effort)
+    where is_prefix_only is True iff every non-empty comma-separated part is a tier ('free'/'go'),
+    effort phrase, or harness/gate-level annotation (never a model name or arbitrary word)."""
+    g_free = g_go = False
+    g_effort = _EFFORT_UNSET
+    for part in content.split(","):
+        word = part.strip()
+        if not word:
+            continue
+        low = word.lower()
+        if low == "free":
+            g_free = True
+            continue
+        if low == "go":
+            g_go = True
+            continue
+        if LABEL_ANNOTATION_RE.match(low):
+            continue
+        _opens, seen, lvl, clean = _read_effort_run(low, 0, len(low))
+        if seen and clean:
+            if lvl is not _EFFORT_UNSET:
+                g_effort = lvl
+            continue
+        return False, False, False, _EFFORT_UNSET
+    return True, g_free, g_go, g_effort
+
+
+def _consume_leading_prefixes(raw_text):
+    """Consume leading hosts, pure annotation/tier/effort '(...)' groups before or between them,
+    and a leading provider-path prefix ('antigravity/', 'opencode/', 'anthropic/', ...) in one
+    linear O(N) forward pass.
+
+    Returns (remaining_text, hosts, free, go, prefix_effort, path_effort)."""
+    n = len(raw_text)
+    last_close = raw_text.rfind(")")
+    pos = 0
+    hosts = []
+    free = go = False
+    prefix_effort = _EFFORT_UNSET
+    path_effort = _EFFORT_UNSET
+
+    # Pass 1a: consume leading hosts and pure annotation/tier/effort '(...)' groups around them.
+    while pos < n:
+        while pos < n and raw_text[pos].isspace():
+            pos += 1
+        if pos >= n:
+            break
+        m = HOST_AT_RE.match(raw_text, pos)
+        if m:
+            hosts.append(" ".join(m.group(1).split()))
+            pos = m.end()
+            continue
+        if raw_text[pos] == "(" and pos < last_close:
+            close = raw_text.find(")", pos + 1)
+            ok, g_free, g_go, g_effort = _peek_prefix_group(raw_text[pos + 1:close])
+            if ok:
+                free = free or g_free
+                go = go or g_go
+                if g_effort is not _EFFORT_UNSET:
+                    prefix_effort = g_effort
+                pos = close + 1
+                continue
+        break
+
+    while pos < n and raw_text[pos].isspace():
+        pos += 1
+    if pos >= n:
+        return "", hosts, free, go, prefix_effort, path_effort
+
+    # Pass 1b: if the opening token carries a slash ('provider/model/effort', 'opencode/glm-5.3'),
+    # peel trailing empty/tier/effort segments and leading non-model provider segments in O(token).
+    tok_end = pos
+    while tok_end < n and not raw_text[tok_end].isspace() and raw_text[tok_end] not in "(),":
+        tok_end += 1
+    first_tok = raw_text[pos:tok_end]
+    if "/" not in first_tok:
+        return raw_text[pos:], hosts, free, go, prefix_effort, path_effort
+
+    segs = first_tok.split("/")
+    if segs[0].lower() in ("free", "go"):
+        # Preserve tier-word ratios such as 'free/Go models' untouched.
+        return raw_text[pos:], hosts, free, go, prefix_effort, path_effort
+
+    end_idx = len(segs)
+    p_decided = False
+    while end_idx > 1:
+        s = segs[end_idx - 1].lower()
+        if s == "":
+            end_idx -= 1
+        elif s == "free":
+            free = True
+            end_idx -= 1
+        elif s == "go":
+            go = True
+            end_idx -= 1
+        else:
+            _opens, seen, lvl, clean = _read_effort_run(s, 0, len(s))
+            if seen and clean:
+                if not p_decided and lvl is not _EFFORT_UNSET:
+                    path_effort = lvl
+                    p_decided = True
+                end_idx -= 1
+            else:
+                break
+
+    # If the last kept segment is the opening word of a space-separated trailing effort
+    # (e.g. 'antigravity/gemini-4-helium/extra high' or 'antigravity/extra high'), keep it attached
+    # for _strip_trailing_effort_level instead of treating it as the target model name.
+    target_end = end_idx
+    if (target_end > 1 and segs[target_end - 1].lower() in ("extra", "above")
+            and tok_end < n and raw_text[tok_end].isspace()):
+        opens, _seen, _lvl, _clean = _read_effort_run(raw_text, tok_end, n)
+        if opens:
+            target_end -= 1
+
+    start_idx = 0
+    while start_idx < target_end - 1:
+        s = segs[start_idx].lower()
+        if _seg_has_model_word(s) or s in ("free", "go"):
+            break
+        start_idx += 1
+
+    kept_tok = "/".join(segs[start_idx:end_idx])
+    rest = raw_text[tok_end:]
+    if not kept_tok:
+        rest = rest.lstrip()
+    return kept_tok + rest, hosts, free, go, prefix_effort, path_effort
+
+
+def _update_kept_stats(piece, name_words, has_version, has_specific_model):
+    """Scan a kept slice once to update (name_words, has_version, has_specific_model).
+    Tokens split on whitespace, '-', '/', '_': version tokens ('4', '5.5', 'V4.1', 'K3.1', 'V4')
+    set has_version without adding a name word; alphanumeric family/model words ('Gemini', 'GLM',
+    'o3', 'Qwen3') count as name words; specific model words ('helium', 'neon', 'opus', ...) set
+    has_specific_model. Short-circuits in O(1) once saturated."""
+    if name_words >= 2 and has_version and has_specific_model:
+        return name_words, has_version, has_specific_model
+    n = len(piece)
+    i = 0
+    while i < n:
+        while i < n and (piece[i].isspace() or piece[i] in "-/_(),;"):
+            i += 1
+        if i >= n:
+            break
+        j = i
+        while j < n and not piece[j].isspace() and piece[j] not in "-/_(),;":
+            j += 1
+        tok = piece[i:j]
+        i = j
+        if VERSION_WORD_RE.match(tok):
+            has_version = True
+        elif tok[0].isalpha():
+            low = tok.lower()
+            if name_words < 2:
+                name_words += 1
+            if low in SPECIFIC_MODEL_WORDS:
+                has_specific_model = True
+        if name_words >= 2 and has_version and has_specific_model:
+            break
+    return name_words, has_version, has_specific_model
+
+
+def _part_is_identity(word, low, name_words, has_version, has_specific_model):
+    """Classify a single non-empty, non-tier, non-effort '(...)' part as model identity vs note.
+
+    - Multi-word parts and harness/gate-level annotations ('T3', 'Codex', 'Light') are always notes.
+    - Dotted versions ('5.5', 'V4.1', 'K3.1') are identity after any name word ('Claude Sonnet (5.5)',
+      'DeepSeek Flash (V4.1)', 'Kimi Pro (K3.1)').
+    - Whole-token specific model words ('Helium', 'Neon', 'Opus', ...) are identity while no specific
+      model is named yet ('Gemini (Helium)', 'Antigravity (Helium, Go, high)', 'gemini (helium)');
+      never after another specific model ('Gemini Helium (Neon)', 'Claude Opus 5.5 (Neon)') and never
+      inside hyphenated notes ('helium-backup', 'kimi-out').
+    - Whole-token free-family words ('Kimi', 'DeepSeek', 'GLM') or 'GPT-<ver>' are identity when no
+      name word precedes ('OpenCode (Kimi, Go)', 'Codex (GPT-6.2)').
+    - A bare integer generation ('4') is identity only right after a lone unversioned family word
+      ('Gemini (4) (Neon)'), never as a trailing note ('Claude Opus 5.5 (2)', 'Gemini Helium (2)').
+    - Any other capitalized plain word ('Carbon', 'Flash', 'Pro', 'Mini', 'Coder') is identity only
+      after a lone family/role word with no specific model yet ('Orchestrator (Carbon)',
+      'GLM-5.3 (Flash)', 'o3 (Mini)', 'Qwen3 (Coder)'); lowercase or hyphenated words ('fresh',
+      'trial', 'retry', 'r2', '1M', 'helium-backup') are notes."""
+    if any(ch.isspace() for ch in word) or LABEL_ANNOTATION_RE.match(low):
+        return False
+    if DOTTED_VERSION_RE.match(word):
+        return name_words >= 1
+    if low in SPECIFIC_MODEL_WORDS:
+        return not has_specific_model
+    if low in FREE_FAMILY_WORDS or GPT_TOKEN_RE.match(low):
+        return name_words == 0
+    if BARE_INT_RE.match(word):
+        return name_words == 1 and not has_version and not has_specific_model
+    return name_words == 1 and not has_specific_model and bool(CAP_CODENAME_RE.match(word))
+
+
+def _scan_label(scan_text):
+    """Scan a prefix-stripped label once, left to right, in strict O(N) time and return
+    (kept_text, free, go, scan_effort)."""
+    n = len(scan_text)
+    last_close = scan_text.rfind(")")
+    out = []
+    name_words = 0
+    has_version = False
+    has_specific_model = False
+    free = go = False
+    final = _EFFORT_UNSET
+    keep_from = 0
+    dropping = False
+    delim = LABEL_DELIM
+
+    def keep(piece):
+        nonlocal name_words, has_version, has_specific_model
+        if not piece:
+            return
+        out.append(piece)
+        name_words, has_version, has_specific_model = _update_kept_stats(
+            piece, name_words, has_version, has_specific_model
+        )
+
+    i = 0
+    while i < n:
+        m = delim.search(scan_text, i)
+        if m is None:
+            break
+        pos = m.start()
+        if scan_text[pos] == ",":
+            opens, _seen, lvl, _clean = _read_effort_run(scan_text, pos + 1, n)
+            if opens:
+                if lvl is not _EFFORT_UNSET:
+                    final = lvl
+                if not dropping:
+                    keep(scan_text[keep_from:pos])
+                    dropping = True
             i = pos + 1
             continue
         if pos > last_close:
-            delim = COMMA  # no ")" after this "(": it and every later "(" are literal
+            delim = COMMA  # no ')' after this '(': it and every later '(' are literal
             i = pos + 1
             continue
-        close = text.find(")", pos + 1)
-        before = text[keep_from:pos]
-        words_before = kept_words + len(before.split())  # counted once per group, so the scan stays linear
-        kept = []
-        for part in text[pos + 1:close].split(","):
+        close = scan_text.find(")", pos + 1)
+        if not dropping:
+            keep(scan_text[keep_from:pos])
+        kept_group = []
+        for part in scan_text[pos + 1:close].split(","):
             word = part.strip()
+            if not word:
+                continue
             low = word.lower()
             if low == "free":
                 free = True
-            elif low == "go":
+                continue
+            if low == "go":
                 go = True
-            elif (not ended and words_before + len(kept) == 1 and CODENAME.fullmatch(word)
-                  and not EFFORT_ONLY.fullmatch(word)):  # one codename at most: the name has two words after it
-                kept.append(word)
-        if not ended:
-            out += [before, " "] + ([" ".join(kept), " "] if kept else [])
-            kept_words = words_before + len(kept)
+                continue
+            _opens, seen, lvl, clean = _read_effort_run(low, 0, len(low))
+            if seen and clean:
+                if lvl is not _EFFORT_UNSET:
+                    final = lvl
+            elif not dropping and _part_is_identity(word, low, name_words, has_version, has_specific_model):
+                kept_group.append(word)
+                name_words, has_version, has_specific_model = _update_kept_stats(
+                    word, name_words, has_version, has_specific_model
+                )
+        if not dropping:
+            next_ch = scan_text[close + 1] if close + 1 < n else ""
+            if kept_group:
+                out.append(" ")
+                out.append(" ".join(kept_group))
+                if next_ch and not next_ch.isspace() and next_ch != ",":
+                    out.append(" ")
+            elif next_ch == "," and out:
+                out[-1] = out[-1].rstrip()
+            elif next_ch and not next_ch.isspace() and next_ch != "," and out and not out[-1].endswith(" "):
+                out.append(" ")
         i = keep_from = close + 1
-    if not ended:
-        out.append(text[keep_from:])
-    key = HOST.sub("", " ".join("".join(out).split()).strip(" ,"))
+    if not dropping:
+        keep(scan_text[keep_from:])
+    return "".join(out), free, go, final
+
+
+def _canonicalize_model(model):
+    """Normalize known model slug/display variants to one canonical model name (e.g. 'Opus 5.5' ->
+    'Claude Opus 5.5', 'Gemini 4 Helium' / 'gemini-4-helium' -> 'Gemini Helium', 'GLM 5.3 Flash' ->
+    'GLM-5.3 Flash')."""
+    if not model:
+        return ""
+
+    m = CLAUDE_SLUG_RE.match(model)
+    if m:
+        fam = m.group(1).capitalize()
+        return f"Claude {fam} {m.group(2)}.{m.group(3)}"
+
+    m = GEMINI_SLUG_RE.match(model)
+    if m:
+        ver = m.group(1)
+        words = [w.capitalize() for w in re.split(r"[- ]+", m.group(2).strip()) if w]
+        if " ".join(words).lower() in GENERATIONLESS_GEMINI_NAMES:
+            ver = None
+        prefix = f"Gemini {ver}" if ver else "Gemini"
+        return f"{prefix} {' '.join(words)}"
+
+    m = GPT_SLUG_RE.match(model)
+    if m:
+        ver = m.group(1)
+        words = [w.capitalize() for w in re.split(r"[- ]+", m.group(2).strip()) if w]
+        return f"GPT-{ver} {' '.join(words)}"
+
+    m = DEEPSEEK_SLUG_RE.match(model)
+    if m:
+        ver = m.group(1)
+        rest = " ".join(w.capitalize() for w in re.split(r"[- ]+", (m.group(2) or "").strip()) if w)
+        return f"DeepSeek V{ver} {rest}".strip()
+
+    m = KIMI_SLUG_RE.match(model)
+    if m:
+        ver = m.group(1)
+        rest = " ".join(w.capitalize() for w in re.split(r"[- ]+", (m.group(2) or "").strip()) if w)
+        return f"Kimi K{ver} {rest}".strip()
+
+    m = GLM_SLUG_RE.match(model)
+    if m:
+        ver = m.group(1)
+        rest = " ".join(w.capitalize() for w in re.split(r"[- ]+", (m.group(2) or "").strip()) if w)
+        return f"GLM-{ver} {rest}".strip()
+
+    return model
+
+
+class LabelParse:
+    """One parsed author, model or reviewer label (see parse_label)."""
+
+    __slots__ = ("text", "model", "effort", "tier", "harness_only")
+
+    def __init__(self, text, model, effort, tier, harness_only):
+        self.text = text        # canonical model display text, or bare harness name when harness_only
+        self.model = model      # canonical model display text without tier ("" when harness_only)
+        self.effort = effort    # final stated effort, normalized; None when unstated or 'default'
+        self.tier = tier        # ' (free)', ' (Go)' or ''
+        self.harness_only = harness_only  # True when the label names only a bare harness
+
+
+def parse_label(raw):
+    """Parse an author, model or reviewer label in one O(N) pass: the single canonical parser
+    behind reviewer_key, normalize_author_model, and audit-run's reviewer classifier.
+
+    1. Cut trailing commentary (' — ', ' – ', ';'); for 'Harness (T3) · Model', keep the model side.
+    2. Consume leading hosts, pure annotation/tier/effort '(...)' groups around them, and any
+       leading non-model provider-path prefix ('antigravity/', 'opencode/', ...) in one linear pass.
+    3. Scan '(...)' groups and ', <effort>' clauses left to right once, classifying tiers, effort
+       transitions, dotted/bare versions, whole-token model words, and capitalized codenames vs notes.
+    4. Strip trailing slug effort ('gemini-helium-xhigh', 'gemini-helium/extra high', '...-above'),
+       resolve final effort in text order, and canonicalize known model slugs ('Claude Code Opus 5.5'
+       -> 'Claude Opus 5.5', 'Gemini 4 Helium' / 'gemini-4-helium' -> 'Gemini Helium')."""
+    head = _label_head(raw) if text(raw) else ""
+    if " · " in head:
+        left, right = head.rsplit(" · ", 1)
+        head = right.strip() if right.strip() else left.strip()
+
+    rem, hosts, p_free, p_go, prefix_effort, path_effort = _consume_leading_prefixes(head)
+    kept, s_free, s_go, scan_effort = _scan_label(rem)
+    kept = " ".join(kept.split()).strip(" ,")
+    free = p_free or s_free
+    go = p_go or s_go
     tier = " (free)" if free else " (Go)" if go else ""
-    return (key or "?") + tier
+
+    stripped, trailing_effort = _strip_trailing_effort_level(kept)
+
+    # Resolve final effort in text order: body groups/clauses -> trailing slug -> slash path -> prefix groups.
+    if scan_effort is not _EFFORT_UNSET:
+        final_effort = scan_effort
+    elif trailing_effort is not _EFFORT_UNSET:
+        final_effort = trailing_effort
+    elif path_effort is not _EFFORT_UNSET:
+        final_effort = path_effort
+    elif prefix_effort is not _EFFORT_UNSET:
+        final_effort = prefix_effort
+    else:
+        final_effort = None
+
+    # A label whose stripped body is empty (with leading hosts) or itself a lone host ('antigravity/high')
+    # names only its harness, the last one other than T3.
+    if not stripped and hosts:
+        harness = next((h for h in reversed(hosts) if h.lower() != "t3"), hosts[-1])
+        return LabelParse(harness, "", final_effort, tier, True)
+    if stripped and HOST_ONLY_RE.match(stripped):
+        return LabelParse(stripped, "", final_effort, tier, True)
+
+    canonical = _canonicalize_model(stripped)
+    return LabelParse(canonical, canonical, final_effort, tier, False)
+
+
+def label_tokens(value):
+    """Whole whitespace/slash-separated lowercased tokens of a resolved model name, keeping internal
+    hyphens intact so hyphenated notes ('helium-backup', 'kimi-out') never match a bare model word."""
+    if not value:
+        return frozenset()
+    tokens = set()
+    for chunk in value.split():
+        for part in chunk.split("/"):
+            tok = part.strip("(),;").lower()
+            if tok:
+                tokens.add(tok)
+    return frozenset(tokens)
+
+
+def model_token_flags(value):
+    """Whole-token model flags for a resolved model name (used by audit-run classification)."""
+    tokens = label_tokens(value)
+    return {
+        "helium": "helium" in tokens,
+        "hydrogen": "hydrogen" in tokens,
+        "kimi": "kimi" in tokens,
+        "free_model": bool(tokens & FREE_MODEL_WORDS) or any(GLM_TOKEN_RE.match(t) for t in tokens),
+        "paid_model": bool(tokens & PAID_MODEL_WORDS) or any(GPT_TOKEN_RE.match(t) for t in tokens),
+    }
+
+
+def reviewer_key(name):
+    """Canonical model and tier of a reviewer label, from the single O(N) label scanner."""
+    parsed = parse_label(name)
+    return (parsed.text or "?") + parsed.tier
+
+
+def normalize_author_model(raw):
+    """Normalize an author or model label into a canonical display key, or None if it names only
+    a bare harness or effort word."""
+    if not text(raw):
+        return None
+    parsed = parse_label(raw)
+    if parsed.harness_only or not parsed.model or EFFORT_ONLY_RE.match(parsed.model):
+        return None
+    return parsed.model + parsed.tier
 
 
 def state_root():

@@ -21,7 +21,7 @@ Add each finding as you settle it, and finish the file before you write the Revi
 
 ```json
 {
-  "gate": "8.32.1",
+  "gate": "8.33.0",
   "date": "2026-11-14",
   "repository": "notes-app",
   "base": "3f2a91c",
@@ -139,7 +139,7 @@ A gate in which no reviewer reported prints `no round` and a table without rows.
 
 The handoff's (or reply's) Review section starts with the lines `table` prints (SKILL.md, section 6), the verdict line finished by hand:
 
-- Name each model in plain words, with its reasoning level: `Codex GPT-6.2 Sol, medium`, `Gemini Helium, high` (Light), `Gemini Helium, xhigh`, `Gemini 4 Neon, xhigh`, `Gemini 4 Neon, high` (in Helium's place on round 2+ re-reviews, rebase looks and standalone tag replies; the `review.json` section above has how to record and group them). Prefix Antigravity Claude reviewers with `Antigravity` (`Antigravity Claude Opus 5.5, high`) so subscription attribution stays visible, and mark OpenCode's with `(free)` or `(Go)`, so the two tiers stay apart. `review-records` keeps one capitalized one-word codename in brackets right after a single word as part of the model (`Orchestrator (Neon)` groups as `Orchestrator Neon`, `Gemini (Helium) (Go)` as `Gemini Helium (Go)`) and drops other notes in brackets (`(fresh look)`). The table takes the names from `review.json`.
+- Name each model in plain words, with its reasoning level: `Codex GPT-6.2 Sol, medium`, `Gemini Helium, high` (Light), `Gemini Helium, xhigh`, `Gemini 4 Neon, xhigh`, `Gemini 4 Neon, high` (in Helium's place on round 2+ re-reviews, rebase looks and standalone tag replies; the `review.json` section above has how to record and group them). Prefix Antigravity Claude reviewers with `Antigravity` (`Antigravity Claude Opus 5.5, high`) so subscription attribution stays visible, and mark OpenCode's with `(free)` or `(Go)`, so the two tiers stay apart. `review-records` runs one single-pass O(N) label scanner (`parse_label`, reused by `skill-evolution`'s `audit-run`) that drops leading host/group/provider-path prefixes, reasoning levels and notes (`(fresh look)`, `(T3)`, `(Light)`, `(r2)`, `(2)` after a model, hyphenated notes such as `(helium-backup)`), keeps `(free)` / `(Go)` as the tier, keeps dotted versions (`(5.5)`, `(V4.1)`, `(K3.1)`), whole-token codenames (`Orchestrator (Neon)` → `Orchestrator Neon`, `Gemini (T3, Helium)` / `Antigravity (T3) · Gemini (Helium) (xhigh)` → `Gemini Helium`, `Gemini (Helium) (Go)` → `Gemini Helium (Go)`), and capitalized variants after a lone family word (`GLM-5.3 (Flash)` → `GLM-5.3 Flash`), and canonicalizes model slugs (`Claude Code Opus 5.5` → `Claude Opus 5.5`, `Gemini 4 Helium` / `gemini-4-helium` → `Gemini Helium`). The table takes the names from `review.json`.
 - A zero is `–`, and a blocker count above zero is bold.
 - "Unique defects" counts the blockers and follow-ups no other reviewer raised.
 - The "Tagged lower" line counts the findings a reviewer called a blocker or follow-up that you tagged lower or rejected. It is left out when there are none.
