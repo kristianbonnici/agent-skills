@@ -2189,7 +2189,9 @@ EFFORT_MULTI_TOKENS = frozenset({
 EFFORT_SEP_CHARS = frozenset(" \t/-")
 EFFORT_FILLER_TOKENS = frozenset({"effort"})
 EFFORT_TRANSITION_SEP_CHARS = frozenset("/->\u2192")
-UNAMBIGUOUS_SPACE_EFFORTS = frozenset({"xhigh", "ultracode", "ultrathink", "default"})
+# Ambiguous model-tier words that stay part of display names after a space ('Qwen3 Max',
+# 'GPT-5.1 Codex Max', 'GPT-5.1-Codex Max', 'Gemini Ultra') while still stripping after ',', '(', '/' or '-'.
+MODEL_NAME_SPACE_EFFORTS = frozenset({"max", "ultra"})
 EFFORT_RANK = {
     "low": 1, "medium": 2, "high": 3, "xhigh": 4,
     "max": 5, "ultra": 6, "ultracode": 6, "ultrathink": 6,
@@ -2206,7 +2208,7 @@ MODEL_PATH_STOP_WORDS = SPECIFIC_MODEL_WORDS | FREE_FAMILY_WORDS | frozenset({
 })
 KNOWN_PROVIDER_PREFIXES = frozenset({
     "antigravity", "anthropic", "google", "openai", "opencode", "opencode-go", "openrouter",
-    "codex", "claude", "bedrock", "vertex", "azure", "together", "fireworks", "groq",
+    "codex", "bedrock", "vertex", "azure", "together", "fireworks", "groq",
     "ollama", "omlx", "deepseek", "deepseek-ai", "moonshot", "moonshotai",
     "kimi-for-coding", "zhipu", "zai",
 })
@@ -2342,15 +2344,15 @@ def _read_effort_run(text, start, end):
     return opens, seen, final, clean
 
 
-def _match_trailing_effort(text, end, first_hyphen, first_ws):
+def _match_trailing_effort(text, end):
     """Match one recognized trailing effort phrase ending at text[:end] in O(1) tokens from the
     right (requiring a preceding separator). Returns (cut_index, normalized_level) or None.
 
-    Hyphen- and slash-separated efforts ('-high', '/high', '/default', '/extra high') and
-    multi-word space-separated efforts ('extra high', 'above extra high') always strip; a bare
-    space-separated single effort word strips only when unambiguous ('xhigh', 'ultracode',
-    'ultrathink', 'default') or directly after a single hyphenated slug ('gemini-4-neon high'),
-    preserving real model names such as 'Qwen3 Max', 'GPT-5.1 Codex Max', and 'Gemini Ultra'."""
+    Hyphen- and slash-separated efforts ('-high', '/high', '/default', '/extra high'), multi-word
+    space-separated efforts ('extra high', 'above extra high'), and unambiguous space-separated
+    efforts ('low', 'medium', 'high', 'xhigh', 'ultracode', 'ultrathink', 'default', 'above')
+    always strip; bare space-separated 'max' and 'ultra' stay part of model names ('Qwen3 Max',
+    'GPT-5.1 Codex Max', 'GPT-5.1-Codex Max', 'Gemini Ultra')."""
     tokens = []  # (word_lower, cut_pos_or_-1, sep_has_punct)
     pos = end
     for _ in range(3):
@@ -2379,42 +2381,35 @@ def _match_trailing_effort(text, end, first_hyphen, first_ws):
     if len(tokens) >= 1 and tokens[0][1] >= 0:
         tok, cut_pos, sep_has_punct = tokens[0]
         if tok in EFFORT_SINGLE_TOKENS:
-            if not sep_has_punct and tok not in UNAMBIGUOUS_SPACE_EFFORTS:
-                is_single_slug = (first_hyphen != -1 and first_hyphen < cut_pos
-                                  and (first_ws == -1 or first_ws >= cut_pos))
-                if not is_single_slug:
-                    return None
+            if not sep_has_punct and tok in MODEL_NAME_SPACE_EFFORTS:
+                return None
             return cut_pos, (_EFFORT_UNSET if tok == "above" else (None if tok == "default" else tok))
     return None
 
 
 def _strip_trailing_effort_level(text):
-    """Strip recognized trailing effort tokens (slash-, hyphen-, or eligible space-separated) in
-    strict O(N) from the right, owning all suffix effort precedence in exact textual order.
-    Returns (stripped_text, last_effort) where last_effort is _EFFORT_UNSET when no level was
-    stated (or only bare 'above'), None when rightmost was 'default', or the normalized effort."""
+    """Strip recognized trailing effort tokens in strict O(N) from the right.
+    Returns (stripped_text, last_effort, decided_pos) where last_effort is _EFFORT_UNSET when no
+    level was stated (or only bare 'above'), None when rightmost was 'default', or the normalized
+    effort string, and decided_pos is the start index of the winning suffix effort (or -1)."""
     end = len(text)
-    first_hyphen = text.find("-")
-    first_ws = -1
-    for idx, ch in enumerate(text):
-        if ch.isspace():
-            first_ws = idx
-            break
     last = _EFFORT_UNSET
     decided = False
+    decided_pos = -1
     while end > 0:
         while end > 0 and text[end - 1] in " ,/-":
             end -= 1
         if end == 0:
-            return "", last
-        hit = _match_trailing_effort(text, end, first_hyphen, first_ws)
+            return "", last, decided_pos
+        hit = _match_trailing_effort(text, end)
         if hit is None:
-            return text[:end], last
+            return text[:end], last, decided_pos
         if not decided and hit[1] is not _EFFORT_UNSET:
             last = hit[1]
             decided = True
+            decided_pos = hit[0]
         end = hit[0]
-    return "", last
+    return "", last, decided_pos
 
 
 def _label_head(raw):
@@ -2476,20 +2471,23 @@ def _peek_prefix_group(content):
 def _consume_leading_prefixes(raw_text):
     """Consume leading hosts, pure annotation/tier/effort '(...)' groups before or between them,
     and a leading provider/maker path prefix ('antigravity/', 'opencode/', 'deepseek/',
-    'openrouter/deepseek/', ...) plus trailing slash/colon tier markers in one linear O(N) pass.
+    'openrouter/deepseek/', ...) plus trailing slash/colon tier and slash effort-run segments
+    in one linear O(N) pass.
 
-    Suffix effort segments stay attached in textual order so _strip_trailing_effort_level is the
-    sole owner of suffix effort precedence ('gemini-helium-xhigh/high' -> 'high',
-    'gemini-helium-xhigh/default' -> None). Arbitrary slash display names ('Qwen3/Coder',
-    'foo/bar', 'Helium/Neon', 'free/Go models') are preserved untouched.
+    Slash effort segments (including arrow transitions such as 'gemini-helium/xhigh->high' and
+    'gemini-helium/xhigh->default') are parsed with the same _read_effort_run grammar as '(...)'
+    groups and ', <effort>' clauses, and resolved in exact textual span order against slug and
+    post-token efforts. Multi-model slash labels ('gemini-helium/gemini-neon', 'deepseek-r1/deepseek-v4',
+    'Helium/Neon') and arbitrary display names ('Qwen3/Coder', 'foo/bar', 'free/Go models') stay intact.
 
-    Returns (remaining_text, hosts, free, go, prefix_effort)."""
+    Returns (remaining_text, kept_tok_len, hosts, free, go, prefix_effort, slash_effort)."""
     n = len(raw_text)
     last_close = raw_text.rfind(")")
     pos = 0
     hosts = []
     free = go = False
     prefix_effort = _EFFORT_UNSET
+    slash_effort = _EFFORT_UNSET
 
     # Pass 1a: consume leading hosts and pure annotation/tier/effort '(...)' groups around them.
     while pos < n:
@@ -2517,7 +2515,7 @@ def _consume_leading_prefixes(raw_text):
     while pos < n and raw_text[pos].isspace():
         pos += 1
     if pos >= n:
-        return "", hosts, free, go, prefix_effort
+        return "", 0, hosts, free, go, prefix_effort, slash_effort
 
     # Pass 1b: inspect the opening token for ':free'/':go' tiers and provider/maker slash paths.
     tok_end = pos
@@ -2527,16 +2525,16 @@ def _consume_leading_prefixes(raw_text):
     free = free or c_free
     go = go or c_go
     if "/" not in first_tok:
-        return first_tok + raw_text[tok_end:], hosts, free, go, prefix_effort
+        return first_tok + raw_text[tok_end:], len(first_tok), hosts, free, go, prefix_effort, slash_effort
 
     segs = first_tok.split("/")
     if segs[0].lower() in ("free", "go"):
         # Preserve tier-word ratios such as 'free/Go models' untouched.
-        return first_tok + raw_text[tok_end:], hosts, free, go, prefix_effort
+        return first_tok + raw_text[tok_end:], len(first_tok), hosts, free, go, prefix_effort, slash_effort
 
-    # Peel trailing empty and tier segments while preserving trailing effort segments in text order.
-    suffix_efforts = []
+    # Peel trailing empty, tier, and slash effort/transition segments right-to-left using _read_effort_run.
     end_idx = len(segs)
+    slash_decided = False
     while end_idx > 1:
         s = segs[end_idx - 1].lower()
         if s == "":
@@ -2548,13 +2546,14 @@ def _consume_leading_prefixes(raw_text):
             go = True
             end_idx -= 1
         else:
-            _opens, seen, _lvl, clean = _read_effort_run(s, 0, len(s))
+            _opens, seen, lvl, clean = _read_effort_run(s, 0, len(s))
             if seen and clean:
-                suffix_efforts.append(segs[end_idx - 1])
+                if not slash_decided and lvl is not _EFFORT_UNSET:
+                    slash_effort = lvl
+                    slash_decided = True
                 end_idx -= 1
             else:
                 break
-    suffix_efforts.reverse()
 
     # Also handle ':free'/':go' on the segment right before a trailing effort ('glm-5.3:free/high').
     segs[end_idx - 1], s_free, s_go = _strip_colon_tier(segs[end_idx - 1])
@@ -2575,18 +2574,21 @@ def _consume_leading_prefixes(raw_text):
     while start_idx < target_end - 1:
         seg = segs[start_idx]
         low = seg.lower()
-        if low in SPECIFIC_MODEL_WORDS or low in ("free", "go"):
+        if low in ("free", "go"):
             break
-        if low in KNOWN_PROVIDER_PREFIXES or (target_is_model and seg == low):
+        if _seg_has_model_word(low) and low not in KNOWN_PROVIDER_PREFIXES:
+            # Never strip a model segment (e.g. 'gemini-helium/gemini-neon', 'deepseek-r1/deepseek-v4').
+            break
+        if low in KNOWN_PROVIDER_PREFIXES or (target_is_model and seg == low and not any(ch.isdigit() for ch in seg)):
             start_idx += 1
         else:
             break
 
-    kept_tok = "/".join(segs[start_idx:end_idx] + suffix_efforts)
+    kept_tok = "/".join(segs[start_idx:end_idx])
     rest = raw_text[tok_end:]
     if not kept_tok:
         rest = rest.lstrip()
-    return kept_tok + rest, hosts, free, go, prefix_effort
+    return kept_tok + rest, len(kept_tok), hosts, free, go, prefix_effort, slash_effort
 
 
 def _update_kept_stats(piece, name_words, has_version, has_specific_model):
@@ -2826,18 +2828,24 @@ def parse_label(raw):
         left, right = head.rsplit(" · ", 1)
         head = right.strip() if right.strip() else left.strip()
 
-    rem, hosts, p_free, p_go, prefix_effort = _consume_leading_prefixes(head)
+    rem, kept_tok_len, hosts, p_free, p_go, prefix_effort, slash_effort = _consume_leading_prefixes(head)
     kept, s_free, s_go, scan_effort = _scan_label(rem)
     kept = " ".join(kept.split()).strip(" ,")
     free = p_free or s_free
     go = p_go or s_go
     tier = " (free)" if free else " (Go)" if go else ""
 
-    stripped, trailing_effort = _strip_trailing_effort_level(kept)
+    stripped, trailing_effort, trailing_pos = _strip_trailing_effort_level(kept)
 
-    # Resolve final effort in text order: body groups/clauses -> suffix slug/path -> prefix groups.
+    # Resolve final effort in exact textual span order:
+    # body groups/clauses -> post-token trailing effort -> slash effort/transition ->
+    # in-token slug effort -> prefix groups.
     if scan_effort is not _EFFORT_UNSET:
         final_effort = scan_effort
+    elif trailing_effort is not _EFFORT_UNSET and trailing_pos >= kept_tok_len:
+        final_effort = trailing_effort
+    elif slash_effort is not _EFFORT_UNSET:
+        final_effort = slash_effort
     elif trailing_effort is not _EFFORT_UNSET:
         final_effort = trailing_effort
     elif prefix_effort is not _EFFORT_UNSET:
