@@ -7,6 +7,7 @@
   - Documented the omitted-`--minutes` inheritance rule in `scripts/lease` usage help, `references/machine.md`, and `references/task-brief.md`.
   - Added unit tests in `tests/orchestrator-scripts-test` covering `turn_minutes <= max_minutes`, `turn_minutes > max_minutes` (capped quietly), `turn_minutes`-only (both below and above the 30-minute default `max_minutes`), `max_minutes`-only, neither set (20-minute fallback), actual `lease run` timeout enforcement under inherited `turn_minutes`, and explicit `--minutes` overrides.
 - Why: `scripts/lease` previously defaulted omitted `--minutes` unconditionally to `20.0`, ignoring `leases.json`'s `turn_minutes` and `max_minutes` and killing longer verification runs at 20 minutes even when no other task was waiting.
+- **Review (Standard, 1 round, blockers 0; Codex GPT-6.2 Sol at medium, Claude Sonnet 5.5 at high; 1.2m total):** no blockers; documented the implicit 30-minute `max_minutes` cap on `turn_minutes`-only resources in `scripts/lease`, `references/machine.md`, and `references/task-brief.md`. Open follow-up: make `lease run` refuse to start the subprocess if an inherited or explicit ultra-short lease already expired before `start_command` (plus a queued-second-owner regression test).
 
 ## 5.57.1 (2026-12-18)
 
