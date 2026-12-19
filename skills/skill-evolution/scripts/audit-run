@@ -331,40 +331,40 @@ class _FallbackLabelParse:
         self.harness_only = harness_only
 
 
-def _fallback_model_token_flags(value: str) -> dict[str, bool]:
-    tokens = {part.strip("(),;").lower() for chunk in value.split() for part in chunk.split("/") if part.strip("(),;")}
-    return {
-        "helium": "helium" in tokens,
-        "hydrogen": "hydrogen" in tokens,
-        "kimi": "kimi" in tokens,
-        "free_model": bool(tokens & {"deepseek", "glm", "kimi", "haiku"}) or any(t.startswith("glm-") for t in tokens),
-        "paid_model": bool(tokens & {"opus", "sonnet", "sol", "terra", "neon"}) or any(t.startswith("gpt-") for t in tokens),
-    }
+_EMPTY_TOKEN_FLAGS: dict[str, bool] = {
+    "helium": False,
+    "hydrogen": False,
+    "kimi": False,
+    "free_model": False,
+    "paid_model": False,
+}
 
 
 def parse_label(raw: object):
-    """Delegate label parsing to the single shared O(N) scanner owned by sibling review-records."""
+    """Delegate label parsing to the single shared O(N) scanner owned by sibling review-records.
+    When sibling review-records is absent (standalone copy), returns an unparsed placeholder
+    instead of guessing."""
     rr = load_review_records()
     if rr is not None:
         return rr["parse_label"](raw)
     cleaned = one_line(raw) if non_empty_text(raw) else ""
-    return _FallbackLabelParse(cleaned, cleaned, None, "", False)
+    return _FallbackLabelParse(cleaned, "", None, "", False)
 
 
 def effort_rank(effort: str | None) -> int:
-    """Delegate effort ranking to sibling review-records."""
+    """Delegate effort ranking to sibling review-records (0 when standalone/unavailable)."""
     rr = load_review_records()
     if rr is not None:
         return rr["effort_rank"](effort)
-    return {"low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5, "ultra": 6, "ultracode": 6, "ultrathink": 6}.get(effort or "", 0)
+    return 0
 
 
 def model_token_flags(value: str) -> dict[str, bool]:
-    """Delegate whole-token model matching to sibling review-records."""
+    """Delegate whole-token model matching to sibling review-records (all-False when unavailable)."""
     rr = load_review_records()
     if rr is not None:
         return rr["model_token_flags"](value)
-    return _fallback_model_token_flags(value)
+    return dict(_EMPTY_TOKEN_FLAGS)
 
 
 def reviewer_key(name: str) -> str:
@@ -377,11 +377,12 @@ def reviewer_key(name: str) -> str:
 
 
 def normalize_author_model(raw: object) -> str | None:
-    """Canonical author/model key for --totals, delegated to sibling review-records."""
+    """Canonical author/model key for --totals, delegated to sibling review-records.
+    Returns None when sibling review-records is unavailable rather than fabricating raw harness keys."""
     rr = load_review_records()
     if rr is not None:
         return rr["normalize_author_model"](raw)
-    return one_line(raw) if non_empty_text(raw) else None
+    return None
 
 
 def gate_version(record: dict) -> tuple[int, int, int] | None:
@@ -401,7 +402,10 @@ def classify_reviewer(name: str, provider_instance=None,
                       gate_tuple: tuple[int, int, int] | None = None,
                       level: str | None = None) -> str:
     """Classify a reviewer/skipped entry as 'paid', 'free', or 'other' using whole-token matching
-    on the single resolved model identity from review-records' parse_label."""
+    on the single resolved model identity from review-records' parse_label. When sibling
+    review-records is unavailable (standalone copy), returns 'other' rather than misclassifying."""
+    if load_review_records() is None:
+        return "other"
     parsed = parse_label(name)
     flags = model_token_flags(parsed.model)
     inst = provider_instance.strip().lower() if isinstance(provider_instance, str) else ""
@@ -427,6 +431,8 @@ def is_free_timed_reviewer(entry: dict, tier_fn) -> bool:
     """Whether a reviewer or skipped entry is an optional free-timed model governed by
     review-gate's 3-minute post-paid-finish cap (OpenCode flash free/Go, Haiku, etc.;
     never paid reviewers, Hydrogen, Light Gemini Helium, or paid-timed Kimi K3.1 Pro (Go))."""
+    if load_review_records() is None:
+        return False
     if tier_fn(entry) != "free":
         return False
     flags = model_token_flags(parse_label(entry["name"]).model)
@@ -4033,10 +4039,10 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
             entry, rec, anomalies, raw_coverage_gaps, run_round=entry_round, review_records=review_records
         )  # type: ignore[arg-type]
 
-    if valid_gate_rounds and review_records is None:
+    if review_records is None:
         raw_coverage_gaps.append((
             None,
-            "sibling review-gate/scripts/review-records unavailable; non-blocker cap checks skipped",
+            "sibling review-gate/scripts/review-records unavailable; non-blocker cap checks and label-based reviewer classification/grouping skipped",
         ))
 
     # Flag post-gate rework folders (review-fix*, review-fixup*, review-split*) per task.
@@ -4888,11 +4894,20 @@ def collect_totals(runs_dir: Path, since: str | None = None, *, explicit_runs_di
         finally:
             os.close(base_fd)
 
-    # Aggregate Table 1: by model x level.
+    # Aggregate Table 1: by model x level (skipped when sibling review-records is unavailable so
+    # standalone runs never fabricate rows from unparsed harness strings).
+    rr_available = load_review_records() is not None
+    totals_gaps: list[str] = []
+    if not rr_available:
+        totals_gaps.append(
+            "sibling review-gate/scripts/review-records unavailable; label normalization skipped (model x level table unavailable)"
+        )
+
     level_order = {"Deep": 0, "Standard": 1, "Light": 2, "unreviewed": 3, "unknown": 4}
     grouped: dict[tuple[str, str], list[dict]] = {}
-    for row in all_task_rows:
-        grouped.setdefault((row["model"], row["level"]), []).append(row)
+    if rr_available:
+        for row in all_task_rows:
+            grouped.setdefault((row["model"], row["level"]), []).append(row)
 
     by_model_level: list[dict] = []
     for (model, level), items in sorted(
@@ -4997,6 +5012,7 @@ def collect_totals(runs_dir: Path, since: str | None = None, *, explicit_runs_di
         "since": since,
         "runs_scanned": len(run_rows),
         "skipped_files": skipped_files,
+        "coverage_gaps": totals_gaps,
         "by_model_level": by_model_level,
         "observational_caveat": OBSERVATIONAL_CAVEAT,
         "runs": emitted_runs,
@@ -5099,6 +5115,13 @@ def format_totals_markdown(data: dict) -> str:
         if any_partial_cell:
             lines.append("")
             lines.append("*\\* Spend percentages marked with `*` include runs with uncounted or partial-coverage threads.*")
+
+    gaps = data.get("coverage_gaps") or []
+    if gaps:
+        lines.append("")
+        lines.append("Coverage gaps:")
+        for gap in gaps:
+            lines.append(f"  - {gap}")
 
     skipped = data.get("skipped_files") or []
     if skipped:
