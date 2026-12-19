@@ -1,5 +1,13 @@
 # long-horizon-orchestrator changelog
 
+## 5.58.0 (2026-12-19)
+
+- **Inherit configured `turn_minutes` (or `max_minutes`) when `--minutes` is omitted in `scripts/lease` (`L-CXG8`):**
+  - Added `Leases.default_minutes` in `skills/long-horizon-orchestrator/scripts/lease` so omitting `--minutes` on `lease acquire` or `lease run` defaults to the resource's configured `turn_minutes` (or `max_minutes` when only `max_minutes` is configured), capped at `max_minutes` without a clamp warning, and falls back to `DEFAULT_MINUTES` (`20.0`) only when neither is configured. Explicit `--minutes` overrides keep the existing behavior (including clamping to `max_minutes` with a `stderr` notice when exceeded), and `"holds <resource> for up to ... min"` reports the effective length.
+  - Documented the omitted-`--minutes` inheritance rule in `scripts/lease` usage help, `references/machine.md`, and `references/task-brief.md`.
+  - Added unit tests in `tests/orchestrator-scripts-test` covering `turn_minutes <= max_minutes`, `turn_minutes > max_minutes` (capped quietly), `turn_minutes`-only (both below and above the 30-minute default `max_minutes`), `max_minutes`-only, neither set (20-minute fallback), actual `lease run` timeout enforcement under inherited `turn_minutes`, and explicit `--minutes` overrides.
+- Why: `scripts/lease` previously defaulted omitted `--minutes` unconditionally to `20.0`, ignoring `leases.json`'s `turn_minutes` and `max_minutes` and killing longer verification runs at 20 minutes even when no other task was waiting.
+
 ## 5.57.1 (2026-12-18)
 
 - **Symmetric versioned/unversioned Gemini codename pricing in `scripts/run-costs` (`L-8ZKM`):**
