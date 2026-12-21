@@ -337,17 +337,34 @@ class Clock:
         self.dated = bool(values) and all(dated)
         self.format = "%Y-%m-%d %H:%M" if self.dated else "%H:%M"
         self.mermaid = "YYYY-MM-DD HH:mm" if self.dated else "HH:mm"
+        self.zoned = self.dated and RUN_TZ is not None   # L-J4JR: facts times are instants on the run's clock
+        self.first = min(datetime.strptime(v, self.format) for v in values) if self.zoned else None
+
+    def key(self, value: str, after: str | None = None):
+        """The one ordering of facts times, which every reader of the facts compares and subtracts by: on a dated run
+        with a time zone (L-J4JR), the instant (an aware UTC time), a wall time in a repeated hour being its first
+        pass unless that comes before after (the start of the span it ends), then its second, and one in a
+        spring-forward gap the gap's end; otherwise the wall clock itself, as before 5.59.0."""
+        wall = datetime.strptime(value, self.format)
+        if not self.zoned:
+            return wall
+        anchor = RTZ.resolve_wall_epoch(datetime.strptime(after, self.format), RUN_TZ, exact=True) if after else None
+        return datetime.fromtimestamp(RTZ.resolve_wall_epoch(wall, RUN_TZ, anchor, exact=True), timezone.utc)
+
+    def fixed(self, value: str, after: str | None = None) -> str:
+        """A facts time as timeline.mmd writes it: on a dated run with a time zone, the instant (key) on the offset the
+        run's first day began with, so a bar across a daylight-saving change keeps its length and order in a chart
+        that knows no zones (labels after the change read that offset); otherwise the time as given."""
+        if not self.zoned:
+            return value
+        base = datetime.fromtimestamp(axis_origin(self.first), RUN_TZ).utcoffset()
+        return self.key(value, after).astimezone(timezone(base)).strftime(self.format)
 
     def minutes(self, start: str, end: str) -> int:
-        """Minutes from start to end. Dated times on a run with a time zone (watch.json's "timezone") are the time
-        that passed in it: a daylight-saving change between them counts, and an end in a repeated hour after its
-        start is the later pass (L-J4JR); otherwise the wall clock's difference, as before 5.59.0."""
-        if self.dated and RUN_TZ is not None:
-            a = RTZ.resolve_wall_epoch(datetime.strptime(start, self.format), RUN_TZ)
-            b = RTZ.resolve_wall_epoch(datetime.strptime(end, self.format), RUN_TZ, a)
-            delta = timedelta(seconds=b - a)
-        else:
-            delta = datetime.strptime(end, self.format) - datetime.strptime(start, self.format)
+        """Minutes from start to end by key: on a dated run with a time zone the time that passed, a daylight-saving
+        change between them counted and an end in a repeated hour after its start the later pass; otherwise the
+        wall clock's difference, as before 5.59.0."""
+        delta = self.key(end, start) - self.key(start)
         if delta.total_seconds() < 0:
             raise SystemExit(f"run-charts: {end} is before {start}; give dates for a run past midnight")
         return int(delta.total_seconds() // 60)
@@ -484,7 +501,7 @@ def timeline(facts: dict, scope: str = "whole run") -> str:
         lines.append("  section Quota pauses")
         for n, p in enumerate(pauses, 1):
             text = f"Paused {span(clock.minutes(p['start'], p['end']))}" + (f" · {p['which']}" if p.get("which") else "")
-            lines.append(f"    {text.replace(':', '')} :crit, p{n}, {p['start']}, {p['end']}")
+            lines.append(f"    {text.replace(':', '')} :crit, p{n}, {clock.fixed(p['start'])}, {clock.fixed(p['end'], p['start'])}")
     used: set[str] = set()
     for title_, first in (("First wave", True), ("Launched later", False)):
         rows = [t for t in timed(tasks) if bool(t.get("first_wave")) == first]
@@ -516,7 +533,7 @@ def timeline(facts: dict, scope: str = "whole run") -> str:
                 gid += "_"
             used.add(gid)
             text = " · ".join(parts).replace(":", "").replace("#", "")
-            lines.append(f"    {text} :{tag}{gid}, {t['launched']}, {t['ended']}")
+            lines.append(f"    {text} :{tag}{gid}, {clock.fixed(t['launched'])}, {clock.fixed(t['ended'], t['launched'])}")
     if run.get("start") and run.get("end"):
         total = clock.minutes(run["start"], run["end"])
         text = f"Orchestrator · {span(total)}"
@@ -526,7 +543,8 @@ def timeline(facts: dict, scope: str = "whole run") -> str:
         gid = "whole_run"
         while gid in used:
             gid += "_"
-        lines += [f"  section {scope[:1].upper() + scope[1:]}", f"    {text.replace(':', '')} :{tag}{gid}, {run['start']}, {run['end']}"]
+        lines += [f"  section {scope[:1].upper() + scope[1:]}",
+                  f"    {text.replace(':', '')} :{tag}{gid}, {clock.fixed(run['start'])}, {clock.fixed(run['end'], run['start'])}"]
     return "\n".join(lines) + "\n"
 
 
@@ -538,7 +556,8 @@ def summary(facts: dict, label: str = "Run time") -> str:
     if run.get("start") and run.get("end"):
         start, end = run["start"], run["end"]
     elif tasks:
-        start, end = min(t["launched"] for t in tasks), max(t["ended"] for t in tasks)
+        start = min((t["launched"] for t in tasks), key=clock.key)
+        end = max(tasks, key=lambda t: clock.key(t["ended"], t["launched"]))["ended"]
     else:
         return ""
     short = (lambda v: v.split(" ")[1]) if clock.dated else (lambda v: v)
@@ -590,7 +609,7 @@ def task_rounds(facts: dict) -> dict[str, int]:
     if not rounds:
         return {}
     clock = facts_clock(facts)
-    at = lambda v: datetime.strptime(v, clock.format) if v else None
+    at = lambda v: clock.key(v) if v else None
     starts = [(int(rd.get("n") or i), at(rd.get("start"))) for i, rd in enumerate(rounds, 1)]
 
     def launched_in(value) -> int:
@@ -604,7 +623,7 @@ def round_end(facts: dict, rd: dict) -> str | None:
     """A round's end as every view of it counts it: its own "end", else the next round's start, else the run's end;
     None while the last round is still open and the run gave no end."""
     clock = facts_clock(facts)
-    at = lambda v: datetime.strptime(v, clock.format)
+    at = clock.key
     later = [r["start"] for r in facts.get("rounds") or [] if r.get("start") and at(r["start"]) > at(rd["start"])]
     return rd.get("end") or (min(later, key=at) if later else None) or (facts.get("run") or {}).get("end")
 
@@ -619,17 +638,19 @@ def round_merges(facts: dict) -> dict:
     if not rounds:
         return {"round_of": {}, "later": {}, "merged": {}}
     clock = facts_clock(facts)
-    at = lambda v: datetime.strptime(v, clock.format)
+    at = clock.key
     numbered = [(int(rd.get("n") or i), rd) for i, rd in enumerate(rounds, 1)]
     ends = {n: round_end(facts, rd) for n, rd in numbered}
+    begins = {n: rd.get("start") for n, rd in numbered}
     round_of = task_rounds(facts)
     later, merged = {}, {}
     for t in facts["tasks"]:
         if t.get("status", "merged") != "merged":
             continue
         end = ends.get(round_of.get(t["id"]))
-        if t.get("ended") and end and at(t["ended"]) > at(end) + timedelta(minutes=5):
-            started = [n for n, rd in numbered if at(t["ended"]) >= at(rd["start"]) - timedelta(minutes=15)]
+        finished = at(t["ended"], t.get("launched")) if t.get("ended") else None
+        if finished is not None and end and finished > at(end, begins.get(round_of.get(t["id"]))) + timedelta(minutes=5):
+            started = [n for n, rd in numbered if finished >= at(rd["start"]) - timedelta(minutes=15)]
             later[t["id"]] = max(started) if started else numbered[0][0]
         into = later.get(t["id"], round_of.get(t["id"]))
         merged[into] = merged.get(into, 0) + 1
@@ -665,17 +686,23 @@ def round_view(facts: dict, rd: dict) -> tuple[dict, set[str], bool]:
     ended on as the integration head; a link to another round's task is dropped, except "built_on", which names
     an earlier round's task without drawing it."""
     clock = facts_clock(facts)
-    at = lambda v: datetime.strptime(v, clock.format)
+    at = clock.key   # (time, the start of the span it ends): every comparison below is by it
     run = facts.get("run") or {}
     rounds = facts["rounds"]
     start = rd["start"]
     later = [r["start"] for r in rounds if r.get("start") and at(r["start"]) > at(start)]
     known = times_of(facts) + [v for item in [run, *facts["tasks"]] for turn in item.get("turns") or [] for v in turn]
     given = round_end(facts, rd)
-    end = max(start, given or max(known, key=at), key=at)
-    closing = not any(at(v) == at(end) for v in later)   # a turn on the last minute is this round's only when none starts then
-    inside_turn = lambda a, b: at(start) <= at(a) < at(end) or (closing and at(a) == at(end)) or at(a) < at(start) < at(b)
-    clip = lambda v: min(max(v, start, key=at), end, key=at)
+    end = given or max(known, key=at)
+    if at(end, start) < at(start):
+        end = start
+    S, E = at(start), at(end, start)
+    closing = not any(at(v) == E for v in later)   # a turn on the last minute is this round's only when none starts then
+    inside_turn = lambda a, b: S <= at(a) < E or (closing and at(a) == E) or at(a) < S < at(b, a)
+
+    def clip(v, after=None):
+        k = at(v, after)
+        return start if k < S else end if k > E else v
     round_of = task_rounds(facts)
     ids = {i for i, n in round_of.items() if n == rd["n"]}
     every = {t["id"] for t in facts["tasks"]}
@@ -686,14 +713,15 @@ def round_view(facts: dict, rd: dict) -> tuple[dict, set[str], bool]:
         out = []
         for item in items or []:
             a, b = item["start"], item.get("end") or end
-            if at(b) <= at(start) or at(a) >= at(end):
+            bk = at(b, a) if item.get("end") else E
+            if bk <= S or at(a) >= E:
                 continue
             named = {i for i in re.findall(r"[A-Za-z0-9_-]+", item.get("which", ""))} & every if clip else set()
             if named and not named & ids:
                 continue   # a pause that stopped only other rounds' tasks
-            out.append(dict(item, start=max(a, start, key=at), end=min(b, end, key=at)) if clip else item)
+            out.append(dict(item, start=a if at(a) >= S else start, end=b if bk <= E else end) if clip else item)
         return out
-    turns = [[clip(a), clip(b)] for a, b in run.get("turns") or [] if inside_turn(a, b)]
+    turns = [[clip(a), clip(b, a)] for a, b in run.get("turns") or [] if inside_turn(a, b)]
     view_run = {k: v for k, v in run.items() if k not in ("start", "end", "turns", "worked_minutes", "wakes")}
     view_run.update(start=start, end=end)
     if run.get("turns"):
@@ -707,11 +735,12 @@ def round_view(facts: dict, rd: dict) -> tuple[dict, set[str], bool]:
             continue
         needs = t.get("needs") or []
         t = dict(t, round=rd["n"])
+        launched0 = t.get("launched")
         for key in ("launched", "ended"):
             if t.get(key):
-                t[key] = clip(t[key])
+                t[key] = clip(t[key], launched0 if key == "ended" else None)
         if t.get("turns"):   # clipping only ever takes worked time away
-            t["turns"] = [[clip(a), clip(b)] for a, b in t["turns"] if inside_turn(a, b)]
+            t["turns"] = [[clip(a), clip(b, a)] for a, b in t["turns"] if inside_turn(a, b)]
             in_span = sum(clock.minutes(a, b) for a, b in t["turns"])
             t["worked_minutes"] = min(t["worked_minutes"], in_span) if is_number(t.get("worked_minutes")) else in_span
         elif t.get("launched") and t.get("ended") and is_number(t.get("worked_minutes")):
@@ -727,7 +756,7 @@ def round_view(facts: dict, rd: dict) -> tuple[dict, set[str], bool]:
     view.update(run=view_run, tasks=tasks, pauses=inside(facts.get("pauses")), asleep=inside(facts.get("asleep"), clip=False),
                 rounds=[dict({k: v for k, v in rd.items() if k != "last"}, last=not later)])
     if clock.dated and facts.get("date"):   # the map's date is the round's first day, as its axes are
-        day = at(start)
+        day = datetime.strptime(start, clock.format)
         view["date"] = f"{day:%a} {day.day} {day:%b}"
     if rd.get("head") and rd["head"] != (facts.get("integration") or {}).get("head"):
         view["integration"] = {k: v for k, v in (facts.get("integration") or {}).items() if k != "ci"} | {"head": rd["head"]}
@@ -763,8 +792,8 @@ def all_rounds_line(facts: dict, costs: dict | None, eff: dict | None) -> str:
     run = facts.get("run") or {}
     rounds = facts.get("rounds") or []
     tasks = timed(facts["tasks"])
-    start = run.get("start") or (rounds[0].get("start") if rounds else None) or min((t["launched"] for t in tasks), default=None)
-    end = run.get("end") or max((t["ended"] for t in tasks), default=None)
+    start = run.get("start") or (rounds[0].get("start") if rounds else None) or min((t["launched"] for t in tasks), key=clock.key, default=None)
+    end = run.get("end") or max(((t["ended"], t["launched"]) for t in tasks), key=lambda e: clock.key(*e), default=(None,))[0]
     if clock.dated:
         show = lambda v: datetime.strptime(v, clock.format).strftime("%a %H:%M")
     else:
@@ -2770,13 +2799,14 @@ def longest_wait_metrics(facts: dict, run_dir: Path, only_round: int | None = No
         known = values + [t[k] for t in facts["tasks"] for k in ("launched", "ended") if t.get(k)]
 
         def compute_round_spans(to_ep) -> tuple[list[tuple[int, int, set[int]]], int | None]:
-            open_e = to_ep(run.get("end")) if run.get("end") else max((e for v in known if (e := to_ep(v)) is not None), default=None)
+            open_e = (to_ep(run.get("end"), to_ep(run.get("start")) if run.get("start") else None) if run.get("end")
+                      else max((e for v in known if (e := to_ep(v)) is not None), default=None))
             raw_r: list[tuple[int, int | None, int]] = []
             for idx_r, rd in enumerate(facts.get("rounds") or [], 1):
                 rs = to_ep(rd.get("start"))
                 if rs is not None:
                     r_num = int(rd["n"]) if (is_number(rd.get("n")) and int(rd["n"]) >= 1) else idx_r
-                    raw_r.append((rs, to_ep(rd.get("end")), r_num))
+                    raw_r.append((rs, to_ep(rd.get("end"), rs), r_num))
             raw_r.sort(key=lambda r: r[0])
             merged_r: list[list] = []
             for idx, (rs, re_, r_num) in enumerate(raw_r):
@@ -3257,6 +3287,11 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
         hours, minutes = value.split(":")
         return int(hours) * 60 + int(minutes)
 
+    def ends_of(a, b) -> tuple:
+        """A span's start and end on the axes, the end placed after the start (the one rule for every pair below)."""
+        start = minute(a)
+        return start, minute(b, start)
+
     inline: list[str] = []
     paths: list[str] = []
     marks: dict[str, int] = {}
@@ -3345,22 +3380,22 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
         return out
 
     def turns(item) -> list[list[int]]:
-        return [[minute(a), minute(b, minute(a))] for a, b in item.get("turns") or []]
+        return [list(ends_of(a, b)) for a, b in item.get("turns") or []]
 
     ids = [t["id"] for t in facts["tasks"]]
     pauses = []
     for p in facts.get("pauses", []):
-        start = minute(p["start"])
-        end = minute(p["end"], start)
+        start, end = ends_of(p["start"], p["end"])
         named = [i for i in re.findall(r"[A-Za-z0-9_-]+", p.get("which", "")) if i in ids]
         if not named:  # every task running then
-            named = [t["id"] for t in timed(facts["tasks"]) if minute(t["launched"]) < end and minute(t["ended"]) > start]
+            named = [t["id"] for t in timed(facts["tasks"])
+                     if ends_of(t["launched"], t["ended"])[0] < end and ends_of(t["launched"], t["ended"])[1] > start]
         pauses.append({"start": start, "end": end, "reason": p.get("reason", ""), "which": p.get("which", ""), "tasks": named})
 
     # a sleep still open ends with the run, or, in a run still going, at the latest time the facts give
     known = values + [t[k] for t in facts["tasks"] for k in ("launched", "ended") if t.get(k)]
-    open_end = minute(run.get("end")) if run.get("end") else max((minute(v) for v in known), default=None)
-    asleep = [{"start": minute(z["start"]), "end": minute(z.get("end"), minute(z["start"])) if z.get("end") else open_end, "reason": z.get("reason", "")}
+    open_end = ends_of(run.get("start"), run.get("end"))[1] if run.get("end") else max((minute(v) for v in known), default=None)
+    asleep = [{"start": minute(z["start"]), "end": ends_of(z["start"], z.get("end"))[1] if z.get("end") else open_end, "reason": z.get("reason", "")}
               for z in facts.get("asleep") or []]
     asleep = [z for z in asleep if z["end"] is not None]
 
@@ -3375,7 +3410,7 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
     rounds = []
     for n, rd in enumerate(facts.get("rounds") or [], 1):
         rounds.append({"n": int(rd.get("n") or n), "title": rd.get("title", ""), "cause": rd.get("cause", ""),
-                       "when": when(rd.get("start"), rd.get("end")), "start": minute(rd.get("start")), "end": minute(rd.get("end"), minute(rd.get("start"))),
+                       "when": when(rd.get("start"), rd.get("end")), "start": minute(rd.get("start")), "end": ends_of(rd.get("start"), rd.get("end"))[1],
                        "base": rd.get("base", ""), "head": rd.get("head", ""), "headNote": rd.get("head_note", ""),
                        "last": rd.get("last", n == len(facts["rounds"]))})
 
@@ -3383,8 +3418,7 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
     round_of, later = merges["round_of"], merges["later"]
     tasks = []
     for t in facts["tasks"]:
-        launched = minute(t.get("launched"))
-        ended = minute(t.get("ended"), launched)
+        launched, ended = ends_of(t.get("launched"), t.get("ended"))
         worked = t.get("worked_minutes")
         if worked is not None and launched is not None and ended is not None:
             worked = min(int(worked), ended - launched)
@@ -3424,7 +3458,7 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
             rd["headNote"] = f"{'where the run ended' if rd['last'] else 'end of round ' + str(rd['n'])} · {merged} merged"
         del rd["last"]
     orch = {"name": "Orchestrator", "summary": run.get("summary", ""), "status": "done",
-            "start": minute(run.get("start")), "end": minute(run.get("end")), "worked": run.get("worked_minutes"),
+            "start": minute(run.get("start")), "end": ends_of(run.get("start"), run.get("end"))[1], "worked": run.get("worked_minutes"),
             "wakes": run.get("wakes"), "turns": turns(run), "helpers": helpers(run.get("helpers")),
             **who(facts.get("orchestrator"), run.get("level"), maker=run.get("maker"))}
     if costs is _UNSET:
@@ -3456,14 +3490,17 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
         span_ = (min(ends), max(min(ends) + 1, *ends)) if ends and has_timeline else None
         close = None   # where the span stops, from its end as the facts write it, by the one rule (span_end)
         if span_:
-            written = [run.get("start"), run.get("end")] + [t.get(k) for t in facts["tasks"] for k in ("launched", "ended")]
-            given = next((v for v in written if v and minute(v) == max(ends)), None)
+            # each end on the axis as its span placed it (after its start)
+            written = [(run.get("start"), None), (run.get("end"), run.get("start"))] + [
+                (t.get(k), t.get("launched") if k == "ended" else None) for t in facts["tasks"] for k in ("launched", "ended")]
+            given = next((v for v, a in written if v and (ends_of(a, v)[1] if a else minute(v)) == max(ends)), None)
             close = span_end(given, max(ends), 1)
         if usage_span:   # a round's own span, whatever its tasks' times; the next round, when it starts on the
             # round's last minute, owns that minute (usage_span's third value is the next round's start)
-            span_ = (minute(usage_span[0]), max(minute(usage_span[0]) + 1, minute(usage_span[1])))
+            u0, u1 = ends_of(usage_span[0], usage_span[1])
+            span_ = (u0, max(u0 + 1, u1))
             taken = minute(usage_span[2]) if len(usage_span) > 2 and usage_span[2] else None
-            close = span_end(usage_span[1], minute(usage_span[1]), 1, taken)
+            close = span_end(usage_span[1], u1, 1, taken)
         listed = (facts.get("usage") or {}).get("computers") or []
         computers = []
         for n, c in enumerate(listed if len(listed) > 1 else []):
@@ -3987,7 +4024,7 @@ def main(argv: list[str]) -> int:
         # the cards' costs: the round's own figures, else each task's from the whole run's file (a task is one
         # round's), never the whole run's orchestrator or totals on the round's map
         merges = round_merges(facts)   # from the run's own times, which the view clips to the round
-        at = lambda v: datetime.strptime(v, clock.format)
+        at = clock.key
         later = [r["start"] for r in facts["rounds"] if r.get("start") and at(r["start"]) > at(focus["start"])]
         data, _, paths = map_data(view, base, costs=rcosts or costs, efficiency=reff,
                                   usage_span=(view["run"]["start"], view["run"]["end"], min(later, key=at) if later else None),
