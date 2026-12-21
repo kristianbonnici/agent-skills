@@ -111,6 +111,53 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, unquote
 
+# --- the run's time zone: one rule, word for word the same in run-charts and run-costs (each script runs on its
+# own, and is copied alone to another computer), which tests/orchestrator-scripts-test holds to
+def load_run_tz():
+    """scripts/_run_tz.py beside this script (L-J4JR: the run's time zone rules, one owner), loaded by its path so
+    `python3 -I` finds it; a copy of this script alone gets a small stand-in: the declared zone through zoneinfo
+    (no spring-forward gap or repeated hour handling), and this computer's own zone without one."""
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location("_lho_run_tz", Path(__file__).resolve().parent / "_run_tz.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except (OSError, ImportError, AttributeError, SyntaxError):
+        pass
+    from types import SimpleNamespace
+
+    def load_zone(name):
+        try:
+            from zoneinfo import ZoneInfo
+            return ZoneInfo(name) if isinstance(name, str) and name and name == name.strip() else None
+        except Exception:
+            return None
+
+    def resolve_wall_epoch(dt, tz, anchor_epoch=None, exact=False):
+        at = dt.timestamp() if dt.tzinfo is not None else dt.replace(tzinfo=tz).timestamp()
+        return at if exact else int(at)
+
+    def parse_iso_epoch(text, default_tz=None):
+        try:
+            moment = datetime.fromisoformat(str(text).strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return resolve_wall_epoch(moment, default_tz, exact=True) if default_tz is not None else moment.timestamp()
+    return SimpleNamespace(
+        load_zone=load_zone, resolve_wall_epoch=resolve_wall_epoch, parse_iso_epoch=parse_iso_epoch,
+        normalize_iso=lambda text: str(text).strip().replace("Z", "+00:00"),
+        wall_of=lambda m, tz=None: m if m.tzinfo is None else (m.astimezone(tz) if tz else m.astimezone()).replace(tzinfo=None),
+        format_epoch_iso=lambda e, tz=None, timespec="seconds": (datetime.fromtimestamp(e, tz) if tz else datetime.fromtimestamp(e).astimezone()).isoformat(timespec=timespec),
+        wall_to_epoch_resolver=lambda marks, run_tz=None: (
+            lambda dt, anchor_epoch=None: resolve_wall_epoch(dt, run_tz) if run_tz else int(dt.astimezone().timestamp())))
+
+
+RTZ = load_run_tz()
+RUN_TZ = None   # watch.json's "timezone" as a ZoneInfo (main sets it); None: this computer's own zone, as before 5.59.0
+# --- end of the shared rule
+
+
 REVIEW = re.compile(
     r"(?:(?<!p)review|critique|re-?look|"
     r"\b(?:visual|rebase|fresh|open|split|fix-?up|fixup|post-?rebase|whole-?diff|supplemental)\s+look\b(?!-)|"
@@ -2211,8 +2258,8 @@ def collect(run_dir: Path, orchestrator: str | None, start: float, end: float, t
                    else "T3's provider logs couldn't be read" if (bool(scan.get("unreadable_logs")) and r["harness"] in ("claude", "claude-api", "codex"))
                    else "no usage logged in the span")
             lines[idx] = dict(r, tokens=None, usd=None, basis="not counted: " + why, missing=why, billed=False)
-    return {"run": run_dir.name, "from": datetime.fromtimestamp(start).astimezone().isoformat(timespec="minutes"),
-            "to": datetime.fromtimestamp(end).astimezone().isoformat(timespec="minutes"), "price_source": price_source,
+    return {"run": run_dir.name, "from": RTZ.format_epoch_iso(start, RUN_TZ, "minutes"),
+            "to": RTZ.format_epoch_iso(end, RUN_TZ, "minutes"), "price_source": price_source,
             "lines": lines, "malformed": malformed, "_malformed_events": malformed_events}
 
 
@@ -2410,9 +2457,16 @@ def merge_computers(data: dict, run_dir: Path, own: str | None, watch: dict) -> 
         data["computers"] = sorted({own or "this computer", *arrived})
 
 
+def run_anchor(start: float) -> datetime:
+    """The run's start as the wall clock facts times are written on: the run's zone (watch.json's "timezone"),
+    else this computer's own (naive)."""
+    return datetime.fromtimestamp(start, RUN_TZ) if RUN_TZ is not None else datetime.fromtimestamp(start)
+
+
 def fact_time(value, anchor: datetime) -> float | None:
-    """A facts time as epoch seconds: "YYYY-MM-DD HH:MM" in local time, as run-charts reads the facts, "HH:MM" on
-    the anchor's local day, or an ISO time (one without an offset in local time)."""
+    """A facts time as epoch seconds: "YYYY-MM-DD HH:MM" on the run's wall clock (watch.json's "timezone", else
+    this computer's own), as run-charts reads the facts, "HH:MM" on the anchor's day (run_anchor), or an ISO time
+    (one without an offset on that same clock)."""
     if not isinstance(value, str) or not value.strip():
         return None
     value = value.strip()
@@ -2420,7 +2474,12 @@ def fact_time(value, anchor: datetime) -> float | None:
         hours, minutes = (int(v) for v in value.split(":"))
         if hours > 23 or minutes > 59:
             return None
-        return anchor.replace(hour=hours, minute=minutes, second=0, microsecond=0).timestamp()
+        wall = anchor.replace(hour=hours, minute=minutes, second=0, microsecond=0)
+        if RUN_TZ is not None:
+            return float(RTZ.resolve_wall_epoch(wall.replace(tzinfo=None), RUN_TZ))
+        return wall.timestamp()
+    if RUN_TZ is not None:
+        return RTZ.parse_iso_epoch(value, RUN_TZ)
     try:
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except ValueError:
@@ -2433,7 +2492,7 @@ def run_end(written, start: float) -> float | None:
     the start (a run past midnight); None when it can't be read."""
     moment = stamp(written)
     if moment is None and isinstance(written, str) and re.fullmatch(r"\d{1,2}:\d{2}", written.strip()):
-        anchor = datetime.fromtimestamp(start)
+        anchor = run_anchor(start)
         moment = fact_time(written, anchor)
         if moment is not None and moment < start:
             moment = fact_time(written, anchor + timedelta(days=1))
@@ -2478,7 +2537,7 @@ def pick_round(facts: dict, which: str, start: float, end: float, watch_tasks: d
         raise ValueError("its \"rounds\" must be a list of objects")
     if not isinstance(facts.get("tasks") or [], list) or not all(isinstance(t, dict) for t in facts.get("tasks") or []):
         raise ValueError("its \"tasks\" must be a list of objects")
-    anchor = datetime.fromtimestamp(start)
+    anchor = run_anchor(start)
     numbered = []
     for i, r in enumerate(rounds, 1):
         n = r.get("n", i)
@@ -2633,6 +2692,8 @@ def main(argv: list[str]) -> int:
     if not isinstance(watch, dict):
         print(f"run-costs: {run_dir / 'watch.json'} doesn't hold a JSON object", file=sys.stderr)
         return 2
+    global RUN_TZ   # L-J4JR: facts times read, and "from"/"to" written, on the run's clock
+    RUN_TZ = RTZ.load_zone(watch.get("timezone"))
     start = stamp(args.start or watch.get("started"))
     if start is None:
         print("run-costs: no start: give --from or watch.json's started", file=sys.stderr)
@@ -2716,8 +2777,8 @@ def main(argv: list[str]) -> int:
         whole = (f"All {chosen['rounds']} rounds: {money(t['total'])}{'+' if partial else ''} at API prices"
                  + (f" ({roles})" if roles else "") + tail_note + ".")
         data["round"] = {"n": chosen["n"], "rounds": chosen["rounds"], "title": chosen["title"],
-                         "from": datetime.fromtimestamp(chosen["start"]).astimezone().isoformat(timespec="minutes"),
-                         "to": datetime.fromtimestamp(chosen["end"]).astimezone().isoformat(timespec="minutes"),
+                         "from": RTZ.format_epoch_iso(chosen["start"], RUN_TZ, "minutes"),
+                         "to": RTZ.format_epoch_iso(chosen["end"], RUN_TZ, "minutes"),
                          "tasks": chosen["tasks"], "lines": part["lines"], "totals": rt,
                          "table": rtext.split("\n\n", 1)[0], "paragraph": rtext.split("\n\n", 1)[1].strip(), "all_rounds": whole}
         text = rtext + "\n" + whole + "\n\nAll rounds:\n\n" + data["table"] + "\n"

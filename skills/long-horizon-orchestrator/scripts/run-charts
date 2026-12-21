@@ -212,6 +212,53 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+# --- the run's time zone: one rule, word for word the same in run-charts and run-costs (each script runs on its
+# own, and is copied alone to another computer), which tests/orchestrator-scripts-test holds to
+def load_run_tz():
+    """scripts/_run_tz.py beside this script (L-J4JR: the run's time zone rules, one owner), loaded by its path so
+    `python3 -I` finds it; a copy of this script alone gets a small stand-in: the declared zone through zoneinfo
+    (no spring-forward gap or repeated hour handling), and this computer's own zone without one."""
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location("_lho_run_tz", Path(__file__).resolve().parent / "_run_tz.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except (OSError, ImportError, AttributeError, SyntaxError):
+        pass
+    from types import SimpleNamespace
+
+    def load_zone(name):
+        try:
+            from zoneinfo import ZoneInfo
+            return ZoneInfo(name) if isinstance(name, str) and name and name == name.strip() else None
+        except Exception:
+            return None
+
+    def resolve_wall_epoch(dt, tz, anchor_epoch=None, exact=False):
+        at = dt.timestamp() if dt.tzinfo is not None else dt.replace(tzinfo=tz).timestamp()
+        return at if exact else int(at)
+
+    def parse_iso_epoch(text, default_tz=None):
+        try:
+            moment = datetime.fromisoformat(str(text).strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return resolve_wall_epoch(moment, default_tz, exact=True) if default_tz is not None else moment.timestamp()
+    return SimpleNamespace(
+        load_zone=load_zone, resolve_wall_epoch=resolve_wall_epoch, parse_iso_epoch=parse_iso_epoch,
+        normalize_iso=lambda text: str(text).strip().replace("Z", "+00:00"),
+        wall_of=lambda m, tz=None: m if m.tzinfo is None else (m.astimezone(tz) if tz else m.astimezone()).replace(tzinfo=None),
+        format_epoch_iso=lambda e, tz=None, timespec="seconds": (datetime.fromtimestamp(e, tz) if tz else datetime.fromtimestamp(e).astimezone()).isoformat(timespec=timespec),
+        wall_to_epoch_resolver=lambda marks, run_tz=None: (
+            lambda dt, anchor_epoch=None: resolve_wall_epoch(dt, run_tz) if run_tz else int(dt.astimezone().timestamp())))
+
+
+RTZ = load_run_tz()
+RUN_TZ = None   # watch.json's "timezone" as a ZoneInfo (main sets it); None: this computer's own zone, as before 5.59.0
+# --- end of the shared rule
+
+
 FONT = "Helvetica Neue, Helvetica, Arial, sans-serif"
 GRAPH_INIT = (
     '%%{init: {"theme": "base", "fontFamily": "' + FONT + '", "themeVariables": {"titleColor": "#71717a", '
@@ -285,7 +332,15 @@ class Clock:
         self.mermaid = "YYYY-MM-DD HH:mm" if self.dated else "HH:mm"
 
     def minutes(self, start: str, end: str) -> int:
-        delta = datetime.strptime(end, self.format) - datetime.strptime(start, self.format)
+        """Minutes from start to end. Dated times on a run with a time zone (watch.json's "timezone") are the time
+        that passed in it: a daylight-saving change between them counts, and an end in a repeated hour after its
+        start is the later pass (L-J4JR); otherwise the wall clock's difference, as before 5.59.0."""
+        if self.dated and RUN_TZ is not None:
+            a = RTZ.resolve_wall_epoch(datetime.strptime(start, self.format), RUN_TZ)
+            b = RTZ.resolve_wall_epoch(datetime.strptime(end, self.format), RUN_TZ, a)
+            delta = timedelta(seconds=b - a)
+        else:
+            delta = datetime.strptime(end, self.format) - datetime.strptime(start, self.format)
         if delta.total_seconds() < 0:
             raise SystemExit(f"run-charts: {end} is before {start}; give dates for a run past midnight")
         return int(delta.total_seconds() // 60)
@@ -680,7 +735,7 @@ def round_costs(costs: dict | None, n: int, end: str | None = None, clock: Clock
         return None
     if end and clock:
         try:
-            counted = datetime.fromisoformat(str(block.get("to"))).astimezone().replace(tzinfo=None)
+            counted = RTZ.wall_of(datetime.fromisoformat(RTZ.normalize_iso(str(block.get("to")))).astimezone(), RUN_TZ)
             counted = datetime.strptime(counted.strftime(clock.format), clock.format)
         except (TypeError, ValueError):
             counted = None
@@ -836,19 +891,29 @@ def is_number(value) -> bool:
 
 
 def expiry_time(value, zone=None):
-    """A grant's expiry as the local wall clock of the sampler's times, as provider-usage reads it: a
-    date alone, or a time with no zone, is UTC. None for anything else."""
+    """A grant's expiry as the wall clock of the facts (the run's zone when watch.json names one, else zone, the
+    sampler's), as provider-usage reads it: a date alone, or a time with no zone, is UTC. None for anything else."""
     try:
-        moment = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        moment = datetime.fromisoformat(RTZ.normalize_iso(str(value)) if RUN_TZ is not None
+                                        else str(value).strip().replace("Z", "+00:00"))
     except ValueError:
         return None
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
+    zone = RUN_TZ if RUN_TZ is not None else zone
     return (moment.astimezone(zone) if zone is not None else moment).replace(tzinfo=None)
 
 
 def local_time(value, zone=None):
-    """A sampler time as the local wall clock it was written in (the facts' own clock), else None."""
+    """A sampler time on the facts' own clock, else None: with a run time zone (watch.json's "timezone", L-J4JR)
+    an instant is that zone's wall clock whatever zone it was written in (the owner travelled mid-run), its fold
+    kept for a repeated hour; without one, the wall clock it was written in (converted to zone when given)."""
+    if RUN_TZ is not None:
+        try:
+            moment = datetime.fromisoformat(RTZ.normalize_iso(str(value)))
+        except ValueError:
+            return None
+        return RTZ.wall_of(moment, RUN_TZ)
     try:
         moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
@@ -922,7 +987,10 @@ def clock_of(records: list[dict]):
     every record's offset is what this computer's own time zone gives at that instant (run-charts runs on
     the orchestrator's computer), that zone's rules convert each time, daylight-saving changes included,
     even after your samples stop; otherwise each instant gets the offset of the latest record at or before
-    it (the first one's before them all). Without a record with an offset, this computer's own time zone."""
+    it (the first one's before them all). Without a record with an offset, this computer's own time zone. A run
+    with a time zone (watch.json's "timezone") reads every time in it, as local_time does."""
+    if RUN_TZ is not None:
+        return local_time
     marks = []
     for record in records:
         try:
@@ -1090,7 +1158,7 @@ def usage_data(folder: Path, dated: bool, first, span: tuple[float, float] | Non
         if m is None or not (t0 - 10 <= m <= end + 10):
             continue
         try:
-            zone = datetime.fromisoformat(record["t"].replace("Z", "+00:00")).tzinfo
+            zone = datetime.fromisoformat(RTZ.normalize_iso(record["t"])).tzinfo
         except ValueError:
             continue
         providers_now = record.get("providers")
@@ -1122,7 +1190,7 @@ def usage_data(folder: Path, dated: bool, first, span: tuple[float, float] | Non
             if not isinstance(p, dict) or not isinstance(p.get("windows"), dict):
                 continue
             try:  # a cached reading older than one already taken is a harness log that went stale: left out
-                seen_at = datetime.fromisoformat(str(p.get("observed_at")).replace("Z", "+00:00"))
+                seen_at = datetime.fromisoformat(RTZ.normalize_iso(str(p.get("observed_at"))))
                 seen_at = seen_at if seen_at.tzinfo else seen_at.replace(tzinfo=zone)
             except ValueError:
                 seen_at = None
@@ -2293,58 +2361,19 @@ def review_gate_metrics(run_dir: Path, *, use_sibling: bool = True, tasks: set[s
 
 
 def parse_iso_dt(value: str) -> datetime | None:
+    """An ISO time from times.log or the facts; with a run time zone, an instant is put on its clock (so its date
+    and HH:MM are the facts' own), and a naive time is left for the resolver to read in it."""
     try:
-        return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        moment = datetime.fromisoformat(RTZ.normalize_iso(value) if RUN_TZ is not None else value.strip().replace("Z", "+00:00"))
     except ValueError:
         return None
+    return moment.astimezone(RUN_TZ) if RUN_TZ is not None and moment.tzinfo is not None else moment
 
 
 def _wall_to_epoch_resolver(tz_marks: list[datetime]):
-    """Build a function resolving naive local wall-clock datetimes to epoch seconds on one
-    offset-aware timeline, using local TZ rules when they match times.log (or no marks exist),
-    else times.log's observed offsets (including spring-forward transition inference)."""
-    sorted_marks = sorted(tz_marks, key=lambda m: m.timestamp())
-    local_matches = all(m.astimezone().utcoffset() == m.utcoffset() for m in sorted_marks)
-
-    if not sorted_marks or local_matches:
-        def resolve_local(dt_naive: datetime) -> int:
-            return int(dt_naive.astimezone().timestamp())
-        return resolve_local
-
-    # Pairs of (naive_wall_dt, tzinfo, utcoffset) in chronological UTC order from times.log.
-    pts = [(m.replace(tzinfo=None), m.tzinfo, m.utcoffset()) for m in sorted_marks if m.tzinfo is not None and m.utcoffset() is not None]
-
-    def resolve_from_marks(dt_naive: datetime) -> int:
-        if not pts:
-            return int(dt_naive.astimezone().timestamp())
-        if dt_naive <= pts[0][0]:
-            return int(dt_naive.replace(tzinfo=pts[0][1]).timestamp())
-        if dt_naive >= pts[-1][0]:
-            return int(dt_naive.replace(tzinfo=pts[-1][1]).timestamp())
-        for (wa, tza, offa), (wb, tzb, offb) in zip(pts, pts[1:]):
-            if wa <= dt_naive < wb:
-                if offa == offb:
-                    return int(dt_naive.replace(tzinfo=tza).timestamp())
-                if offb > offa:
-                    # Spring-forward transition of `delta`: check if a unique whole-hour transition falls between wa and wb.
-                    delta = offb - offa
-                    cand = wa.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
-                    hours = []
-                    while cand + delta <= wb:
-                        hours.append(cand)
-                        cand += timedelta(hours=1)
-                    if len(hours) == 1:
-                        tz_use = tzb if dt_naive >= hours[0] + delta else tza
-                        return int(dt_naive.replace(tzinfo=tz_use).timestamp())
-                return int(dt_naive.replace(tzinfo=tza).timestamp())
-        # Fallback for fall-back wall overlap: latest mark whose wall <= dt_naive, else first.
-        chosen = pts[0][1]
-        for w, tz, _ in pts:
-            if w <= dt_naive:
-                chosen = tz
-        return int(dt_naive.replace(tzinfo=chosen).timestamp())
-
-    return resolve_from_marks
+    """scripts/_run_tz.py's wall_to_epoch_resolver (the one owner): the run's zone when watch.json names one, else
+    the times.log inference run-charts always used."""
+    return RTZ.wall_to_epoch_resolver(tz_marks, RUN_TZ)
 
 
 def _quiet_gap_candidates(intervals: list[tuple[int, int]]) -> list[tuple[int, int, str, str]]:
@@ -2627,7 +2656,7 @@ def longest_wait_metrics(facts: dict, run_dir: Path, only_round: int | None = No
 
     for a, b, reason in raw_log_sleeps:
         sa = int(a.timestamp()) if a.tzinfo is not None else resolve_epoch(a)
-        sb = int(b.timestamp()) if b.tzinfo is not None else resolve_epoch(b)
+        sb = int(b.timestamp()) if b.tzinfo is not None else resolve_epoch(b, sa)
         times_log_sleeps_dated.add((a.strftime("%Y-%m-%d %H:%M"), b.strftime("%Y-%m-%d %H:%M")))
         times_log_sleeps_hm.add((a.strftime("%H:%M"), b.strftime("%H:%M")))
         if sb > sa:
@@ -2671,14 +2700,15 @@ def longest_wait_metrics(facts: dict, run_dir: Path, only_round: int | None = No
         all_log_days = mark_days | event_days | naive_sleep_days
 
         def make_to_epoch(anchor_day):
-            def _to_epoch(value: str | None) -> int | None:
+            def _to_epoch(value: str | None, after: int | None = None) -> int | None:
+                """after: the start of the span this time ends, so a repeated hour's end comes after it."""
                 if not value:
                     return None
                 if clock.dated:
-                    return resolve_epoch(datetime.strptime(value, clock.format))
+                    return resolve_epoch(datetime.strptime(value, clock.format), after)
                 h, mn = value.split(":")
                 if anchor_day is not None:
-                    return resolve_epoch(datetime(anchor_day.year, anchor_day.month, anchor_day.day, int(h), int(mn)))
+                    return resolve_epoch(datetime(anchor_day.year, anchor_day.month, anchor_day.day, int(h), int(mn)), after)
                 return int(datetime(2000, 1, 1, int(h), int(mn), tzinfo=timezone.utc).timestamp())
             return _to_epoch
 
@@ -2920,7 +2950,8 @@ def longest_wait_metrics(facts: dict, run_dir: Path, only_round: int | None = No
                 add_span(sa, sb, 1, "sleep", reason, windows=sleep_windows)
 
         for p in facts.get("pauses") or []:
-            sa, sb = to_epoch(p["start"]), to_epoch(p["end"])
+            sa = to_epoch(p["start"])
+            sb = to_epoch(p["end"], sa)
             if sa is not None and sb is not None and sb > sa:
                 add_span(sa, sb, 2, "quota pause", str(p.get("reason") or "").strip())
 
@@ -2939,7 +2970,7 @@ def longest_wait_metrics(facts: dict, run_dir: Path, only_round: int | None = No
                             continue
                         rd_to_ep = make_to_epoch(rd_day)
                         sa_r = rd_to_ep(raw_s)
-                        sb_r = rd_to_ep(raw_e) if raw_e else rd_to_ep(
+                        sb_r = rd_to_ep(raw_e, sa_r) if raw_e else rd_to_ep(
                             datetime.fromtimestamp(we_s, tz=timezone.utc).strftime("%H:%M")
                         )
                         if sa_r is not None and sb_r is not None and sb_r > sa_r:
@@ -2952,7 +2983,7 @@ def longest_wait_metrics(facts: dict, run_dir: Path, only_round: int | None = No
                             add_span(sa_r, sb_r, 1, "sleep", reason_z, windows=[(w_start, w_end, rnums)])
                     else:
                         sa_u = to_epoch(raw_s)
-                        sb_u = to_epoch(raw_e) if raw_e else open_end
+                        sb_u = to_epoch(raw_e, sa_u) if raw_e else open_end
                         if sa_u is not None and sb_u is not None and sb_u > sa_u:
                             add_span(sa_u, sb_u, 1, "sleep", reason_z, windows=[(ws_s, we_s, rnums)])
                 continue
@@ -2964,7 +2995,7 @@ def longest_wait_metrics(facts: dict, run_dir: Path, only_round: int | None = No
                     if (raw_s, raw_e) in times_log_sleeps_hm:
                         continue
             sa = to_epoch(raw_s)
-            sb = to_epoch(raw_e) if raw_e else open_end
+            sb = to_epoch(raw_e, sa) if raw_e else open_end
             if sa is not None and sb is not None and sb > sa:
                 if can_clip_log_sleeps and (sa // 60, sb // 60) in times_log_sleep_epochs:
                     continue
@@ -2972,7 +3003,8 @@ def longest_wait_metrics(facts: dict, run_dir: Path, only_round: int | None = No
 
         intervals: list[tuple[int, int, int | None]] = []
         for turn in run.get("turns") or []:
-            a, b = to_epoch(turn[0]), to_epoch(turn[1])
+            a = to_epoch(turn[0])
+            b = to_epoch(turn[1], a)
             if a is not None and b is not None:
                 intervals.append((a, max(a, b), None))
         for t in facts["tasks"]:
@@ -2980,11 +3012,13 @@ def longest_wait_metrics(facts: dict, run_dir: Path, only_round: int | None = No
             t_turns = t.get("turns") or []
             if t_turns:
                 for turn in t_turns:
-                    a, b = to_epoch(turn[0]), to_epoch(turn[1])
+                    a = to_epoch(turn[0])
+                    b = to_epoch(turn[1], a)
                     if a is not None and b is not None:
                         intervals.append((a, max(a, b), t_round))
             elif t.get("launched") and t.get("ended") and t.get("status") != "parked":
-                a, b = to_epoch(t["launched"]), to_epoch(t["ended"])
+                a = to_epoch(t["launched"])
+                b = to_epoch(t["ended"], a)
                 if a is not None and b is not None:
                     intervals.append((a, max(a, b), t_round))
         if not round_spans:
@@ -3814,6 +3848,17 @@ def check_facts(facts, path: str | None = None, repo: str | None = None) -> None
                 raise SystemExit(f"run-charts: task {t['id']} refers to unknown task {ref}")
 
 
+def use_run_tz(run_dir: Path) -> None:
+    """L-J4JR: read the facts (in the run directory, beside watch.json) on the run's clock: watch.json's "timezone"
+    when it names a zone this computer knows; none (a run from before 5.59.0, or no watch.json) keeps the old reading."""
+    global RUN_TZ
+    try:
+        watch = json.loads((run_dir / "watch.json").read_text())
+    except (OSError, ValueError, RecursionError):
+        watch = None
+    RUN_TZ = RTZ.load_zone(watch.get("timezone")) if isinstance(watch, dict) else None
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="run-charts", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -3835,6 +3880,7 @@ def main(argv: list[str]) -> int:
             facts = json.loads(Path(args.facts).read_text())
         except (OSError, ValueError, RecursionError) as error:
             raise SystemExit(f"run-charts: can't read {args.facts}: {error}")
+        use_run_tz(Path(args.facts).resolve().parent)
         check_facts(facts, args.facts, repo=args.repo)
         if args.check_facts:
             pick_round(facts, args.round)

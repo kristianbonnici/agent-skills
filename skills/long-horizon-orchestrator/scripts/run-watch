@@ -14,7 +14,8 @@ Usage: run-watch <run directory> [--watch <file>|-] [--as <computer>]
 It reads <run directory>/watch.json (or --watch), which the orchestrator writes in Prepare and
 adds each task to at launch:
 
-  {"started": "<the run's start, ISO 8601>", "repo": "<integration checkout>", "run": "<optional run ID>",
+  {"started": "<the run's start, ISO 8601>", "timezone": "<optional IANA zone: the run's clock>",
+   "repo": "<integration checkout>", "run": "<optional run ID>",
    "integration_branch": "main", "keep_awake_pid": 123, "sampler_pid": 456,
    "tasks": {"A": {"worktree": "<path>", "harness": "claude-code|codex|<other>",
                    "session": "<optional session ID>", "session_log": "<optional log path>",
@@ -315,6 +316,7 @@ WATCH_KEYS = {
     "sampler_pid": "integer", "owner_defaults": "array", "queued": "array", "usage_marks": "object",
     "tasks": "object", "machines": "object", "next_run": "object", "leases": "string", "lease_prefix": "string",
     "vms": "array", "watcher": "string", "finishing": "string", "finished": "string", "fable_opinions": "object",
+    "timezone": "string",   # L-J4JR: the run's IANA zone (optional: a run from before 5.59.0 has none)
 }
 # keys written for one of WATCH_KEYS, said with the refusal or the wake's line (a near spelling is found as well)
 WATCH_KEY_HINTS = {
@@ -324,7 +326,7 @@ WATCH_KEY_HINTS = {
     "repository": ("repo",), "checkout": ("repo",), "start": ("started",), "queue": ("queued",),
     "computers": ("machines",), "keep_awake": ("keep_awake_pid",), "caffeinate_pid": ("keep_awake_pid",),
     "sampler": ("sampler_pid",), "lease": ("leases",), "lease_name": ("lease_prefix",), "vm": ("vms",),
-    "previous": ("previous_run",),
+    "previous": ("previous_run",), "tz": ("timezone",), "time_zone": ("timezone",), "zone": ("timezone",),
 }
 # L-XEXJ: canonical usage_marks keys ("<provider>.<window>") matching scripts/provider-usage and scripts/heartbeat,
 # one owner (heartbeat reads these from here via RUN_WATCH_SHARED, and tests hold them against provider-usage,
@@ -517,6 +519,17 @@ def watch_key_faults(watch: dict, keys=None) -> list:
         elif json_type(watch[key]) != WATCH_KEYS[key]:
             faults.append(f"{json.dumps(key)} is {'an' if json_type(watch[key])[0] in 'aeiou' else 'a'} "
                           f"{json_type(watch[key])}, not {'an' if WATCH_KEYS[key][0] in 'aeiou' else 'a'} {WATCH_KEYS[key]}")
+        elif key == "timezone":   # L-J4JR: an IANA zone this computer's zoneinfo knows, written exactly
+            zone = None
+            try:
+                from zoneinfo import ZoneInfo
+                if watch[key] == watch[key].strip():
+                    zone = ZoneInfo(watch[key])
+            except Exception:   # ZoneInfoNotFoundError, ValueError (an empty or path-like name), OSError
+                zone = None
+            if zone is None:
+                faults.append(f"\"timezone\" {json.dumps(watch[key])} is no IANA time zone this computer knows "
+                              "(as \"Europe/Helsinki\"), so times show in this computer's own zone")
     return faults
 
 
@@ -536,7 +549,8 @@ def watch_key_lines(watch: dict, run_dir: str) -> list:
     marks = watch.get("usage_marks")
     if isinstance(marks, dict):
         faults.extend(usage_mark_faults(marks, run_dir=run_dir))
-    lines = [f"watch: {fault}: nothing reads it" if fault.startswith("unknown") else f"watch: {fault}: its check is off"
+    lines = [f"watch: {fault}: nothing reads it" if fault.startswith("unknown")
+             else f"watch: {fault}" if fault.startswith('"timezone" "') else f"watch: {fault}: its check is off"
              for fault in faults]
     if watch.get("finishing"):
         return lines
@@ -663,15 +677,48 @@ def now() -> float:
     return time.time()
 
 
+def load_run_tz():
+    """scripts/_run_tz.py beside this script (the run's time zone rules, one owner), loaded by its path so
+    `python3 -I` finds it; None when it isn't there (a copy of run-watch alone: times show in this computer's zone)."""
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "_run_tz.py")
+    try:
+        spec = importlib.util.spec_from_file_location("_lho_run_tz", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except (OSError, ImportError, AttributeError, SyntaxError):
+        return None
+
+
+RUN_TZ = None   # L-J4JR: watch.json's "timezone" as a ZoneInfo (use_run_tz); None shows this computer's own zone
+
+
+def use_run_tz(watch) -> None:
+    """Show every time in the zone watch.json's "timezone" names (ps's start times are still read in this
+    computer's own zone); none, or one this computer doesn't know, keeps this computer's own."""
+    global RUN_TZ
+    name = watch.get("timezone") if isinstance(watch, dict) else None
+    rtz = load_run_tz() if isinstance(name, str) else None
+    RUN_TZ = rtz.load_zone(name) if rtz is not None else None
+
+
 def iso(t: float) -> str:
+    """An instant as ISO 8601 with an offset (times.log, state): the run's zone when watch.json names one."""
+    if RUN_TZ is not None:
+        return datetime.fromtimestamp(t, RUN_TZ).isoformat(timespec="seconds")
     return datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds")
 
 
 def hm(t: float) -> str:
+    if RUN_TZ is not None:
+        return datetime.fromtimestamp(t, RUN_TZ).strftime("%H:%M:%S")
     return datetime.fromtimestamp(t).astimezone().strftime("%H:%M:%S")
 
 
 def hhmm(t: float) -> str:
+    if RUN_TZ is not None:
+        return datetime.fromtimestamp(t, RUN_TZ).strftime("%H:%M")
     return datetime.fromtimestamp(t).astimezone().strftime("%H:%M")
 
 
@@ -3692,6 +3739,7 @@ def main(argv: list[str]) -> int:
                 print(refusal, file=sys.stderr)
                 return 2
             if patch.get("finishing") is not None:   # the run's last times first (L-XLF5); never blocks the finish
+                use_run_tz(updated)
                 try:
                     new_lines, warnings = times_before_finishing(run_abs, updated)
                     for line in new_lines:
@@ -3769,6 +3817,7 @@ def main(argv: list[str]) -> int:
         watch_readable = False
     else:
         watch_readable = True
+        use_run_tz(watch)   # L-J4JR
         if as_computer is None:   # L-R233: a check watch.json turns off without a word (an --as watch.json is run-watch's own)
             lines.extend(watch_key_lines(watch, run_dir))
             lines.extend(common_brief_lines(run_dir, watch))
@@ -3820,6 +3869,8 @@ def main(argv: list[str]) -> int:
             sub_watch["host"] = watch["host"]
         if watch.get("lease_prefix"):
             sub_watch["lease_prefix"] = watch["lease_prefix"]
+        if isinstance(watch.get("timezone"), str):   # its times in the run's zone too
+            sub_watch["timezone"] = watch["timezone"]
         if watch.get("vms"):
             sub_watch["vms"] = watch["vms"]
         if watch.get("finishing"):

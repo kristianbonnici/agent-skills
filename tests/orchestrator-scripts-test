@@ -1,5 +1,5 @@
 #!/bin/sh
-# Checks the long-horizon-orchestrator's helper scripts: lease, run-charts with its run map and usage panel, usage-sampler, report-offer, prune-runs, run-watch (also over SSH), heartbeat (with T3's pending requests), watch-wait, run-costs, share-usage and detach.
+# Checks the long-horizon-orchestrator's helper scripts: lease, run-charts with its run map and usage panel, usage-sampler, report-offer, prune-runs, run-watch (also over SSH), heartbeat (with T3's pending requests), watch-wait, run-costs, share-usage, detach, and the run's time zone (_run_tz.py) across them.
 # Environment: RUN_MAP_CHROME names the browser for page checks; ORCH_TEST_JOBS caps parallel sections (default: min(6, max(2, CPU cores))).
 # Usage: orchestrator-scripts-test [--list] [--only <section>[,<section>...]]
 set -eu
@@ -12,9 +12,9 @@ script_self="$script_dir/$(basename -- "$0")"
 repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
 scripts="$repo_root/skills/long-horizon-orchestrator/scripts"
 
-ALL_SECTIONS="lease run-charts provider-usage usage-sampler report-offer prune-runs python-version run-watch run-watch-ssh run-costs share-usage heartbeat watch-wait detach"
+ALL_SECTIONS="lease run-charts provider-usage usage-sampler report-offer prune-runs python-version run-watch run-watch-ssh run-costs share-usage heartbeat watch-wait detach run-tz"
 # Execution order for full/multi-section runs: longest sections start first so parallel work overlaps cleanly.
-EXEC_ORDER="run-watch run-watch-ssh report-offer watch-wait lease prune-runs usage-sampler share-usage run-charts heartbeat provider-usage python-version run-costs detach"
+EXEC_ORDER="run-watch run-watch-ssh report-offer watch-wait lease prune-runs usage-sampler share-usage run-charts heartbeat run-tz provider-usage python-version run-costs detach"
 
 usage() {
   echo "Usage: $0 [--list] [--only <section>[,<section>...]]" >&2
@@ -13149,6 +13149,358 @@ EOF
 
 }
 
+section_run_tz() {
+# L-J4JR / L-C8BB: the run's time zone (watch.json's "timezone", one owner in scripts/_run_tz.py) and heartbeat's
+# expiring-peer and last-5-hours mark lines, on Python 3.10+ and on macOS's own Python 3.9 (/usr/bin/python3) where
+# it is here, each in three of this computer's zones (the owner travelled: Sydney and Los Angeles reading a Helsinki
+# run, and Helsinki itself): ISO forms 3.9 can't read, spring-forward gaps and repeated autumn hours in three zones,
+# run-charts keeping every sample written at +11:00 with both weekly resets, a legacy run drawn as before, its
+# durations, run-costs' facts times and "from"/"to", heartbeat's and watch-wait's stamps, run-watch's refusal of an
+# unknown zone (3.10+), and the peer-launch and stale-mark lines said once and cleared on reset.
+# The run-charts and run-costs copies of the loader are one rule, word for word.
+python3 -I - "$scripts/run-charts" "$scripts/run-costs" <<'EOF'
+import sys
+def block(path):
+    text = open(path).read()
+    start = text.index("# --- the run's time zone: one rule")
+    return text[start:text.index("# --- end of the shared rule", start)]
+assert block(sys.argv[1]) == block(sys.argv[2]), "run-charts and run-costs carry different run time zone loaders"
+EOF
+cat > "$work/rtz-check.py" <<'EOF'
+import importlib.util, json, os, re, runpy, subprocess, sys, time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+scripts, work = sys.argv[1], sys.argv[2]
+os.makedirs(work, exist_ok=True)
+py = sys.executable
+tz_before = os.environ.get("TZ")
+spec = importlib.util.spec_from_file_location("rtz", os.path.join(scripts, "_run_tz.py"))
+rtz = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rtz)
+HEL = ZoneInfo("Europe/Helsinki")
+
+
+def at(text, zone=HEL):   # a wall time in a zone, as epoch seconds
+    return datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=zone).timestamp()
+
+
+def run(cmd, env=None, check=True):
+    done = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, **(env or {})))
+    if check and done.returncode != 0:
+        raise AssertionError(f"{cmd} exit {done.returncode}: {done.stdout}{done.stderr}")
+    return done
+
+
+# 1. the zone: known ones only, written exactly; TZ is never touched
+assert rtz.load_zone("Europe/Helsinki").key == "Europe/Helsinki" and rtz.load_zone("Australia/Sydney").key == "Australia/Sydney"
+for bad in (None, "", " Europe/Helsinki", "Mars/Base", "../etc/passwd", 7, ["Europe/Helsinki"]):
+    assert rtz.load_zone(bad) is None, bad
+assert os.environ.get("TZ") == tz_before
+
+# 2. ISO times as Python 3.9 reads them: Z, +HHMM, +HH, fractions of any length; an offset always wins
+base = datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc).timestamp()
+for text, extra in (("2026-12-20T08:00:00Z", 0), ("2026-12-20T08:00:00+00:00", 0), ("2026-12-20T10:00:00+0200", 0),
+                    ("2026-12-20T10:00:00+02", 0), ("2026-12-20T19:00:00+11:00", 0), ("2026-12-20T10:00:00.5+02:00", 0.5),
+                    ("2026-12-20T00:00:00.123456789-08:00", 0.123456), ("2026-12-20 10:00+02:00", 0)):
+    got = rtz.parse_iso_epoch(text, ZoneInfo("Australia/Sydney"))
+    assert got is not None and abs(got - (base + extra)) < 1e-6, (text, rtz.normalize_iso(text), got)
+assert rtz.normalize_iso("2026-12-20T10:00:00.12+0530") == "2026-12-20T10:00:00.120000+05:30"
+assert rtz.parse_iso_epoch("2026-12-20 10:00", HEL) == base                 # naive: in the zone given
+assert rtz.parse_iso_epoch("2026-12-20T10:00:00", HEL) == base
+assert rtz.parse_iso_epoch("2026-12-20 10:00") == datetime(2026, 12, 20, 10, 0).timestamp()   # else this computer's
+for bad in ("", "nope", "2026-13-40T10:00:00Z", None, 5):
+    assert rtz.parse_iso_epoch(bad, HEL) is None, bad
+assert rtz.format_epoch_iso(base, HEL) == "2026-12-20T10:00:00+02:00"
+assert rtz.format_epoch_iso(base, HEL, "minutes") == "2026-12-20T10:00+02:00"
+assert rtz.format_epoch_iso(base) == datetime.fromtimestamp(base).astimezone().isoformat(timespec="seconds")
+assert rtz.format_epoch_hhmm(base, ZoneInfo("Australia/Sydney")) == "19:00" and rtz.format_epoch_hhmm(base, HEL) == "10:00"
+assert rtz.format_epoch_hhmm(base) == time.strftime("%H:%M", time.localtime(base))
+assert rtz.wall_of(datetime(2026, 12, 20, 19, 0, tzinfo=timezone(timedelta(hours=11))), HEL) == datetime(2026, 12, 20, 10, 0)
+
+# 3. daylight saving, three zones, both changes: a gap's wall time is the gap's end (in order with its
+# neighbours), a repeated hour's end after its start is the later pass, and durations never go negative
+wall = lambda text: datetime.strptime(text, "%Y-%m-%d %H:%M")
+for name, gap, repeat in (("Europe/Helsinki", "2026-03-29 03:00", "2026-10-25 03:00"),
+                          ("America/Los_Angeles", "2026-03-08 02:00", "2026-11-01 01:00"),
+                          ("Australia/Sydney", "2026-10-04 02:00", "2026-04-05 02:00")):
+    zone = ZoneInfo(name)
+    g = wall(gap)
+    seq = [g - timedelta(minutes=1), g, g + timedelta(minutes=30), g + timedelta(minutes=59), g + timedelta(minutes=60),
+           g + timedelta(minutes=70)]
+    eps = [rtz.resolve_wall_epoch(w, zone) for w in seq]
+    assert eps == sorted(eps), (name, eps)
+    assert eps[1] == eps[2] == eps[3] == eps[4] == eps[0] + 60, (name, eps)   # the clocks jumped: no time passed
+    assert eps[5] - eps[0] == 11 * 60
+    r = wall(repeat)
+    first = rtz.resolve_wall_epoch(r + timedelta(minutes=50), zone)
+    second = rtz.resolve_wall_epoch(r + timedelta(minutes=10), zone, first)
+    assert second - first == 20 * 60, (name, second - first)              # 50 past on the first pass, 10 past on the second
+    assert rtz.resolve_wall_epoch(r + timedelta(minutes=10), zone) < first   # without the anchor: the first pass
+    late = (r + timedelta(minutes=10)).replace(fold=1)
+    assert rtz.resolve_wall_epoch(late, zone) == second                     # its own fold, kept
+    night = rtz.resolve_wall_epoch(r - timedelta(minutes=30), zone)
+    assert rtz.resolve_wall_epoch(r + timedelta(minutes=90), zone, night) - night == 180 * 60   # two wall hours, three passed
+    assert rtz.resolve_wall_epoch(g + timedelta(minutes=90), zone) - rtz.resolve_wall_epoch(g - timedelta(minutes=30), zone) == 60 * 60
+    resolve = rtz.wall_to_epoch_resolver([], zone)
+    assert resolve(r + timedelta(minutes=10), first) == second and resolve(g + timedelta(minutes=30)) == eps[2]
+# without the run's zone: run-charts' inference from times.log's offsets, as before 5.59.0
+marks = [datetime(2026, 10, 25, 2, 0, tzinfo=timezone(timedelta(hours=3))), datetime(2026, 10, 25, 3, 30, tzinfo=timezone(timedelta(hours=2)))]
+legacy = rtz.wall_to_epoch_resolver(marks)
+assert legacy(datetime(2026, 10, 25, 1, 0)) == int(datetime(2026, 10, 25, 1, 0, tzinfo=timezone(timedelta(hours=3))).timestamp())
+assert legacy(datetime(2026, 10, 25, 5, 0)) == int(datetime(2026, 10, 25, 5, 0, tzinfo=timezone(timedelta(hours=2))).timestamp())
+assert rtz.wall_to_epoch_resolver([])(datetime(2026, 12, 20, 10, 0)) == int(datetime(2026, 12, 20, 10, 0).timestamp())
+
+# 4. run-charts on a run whose owner flew from Helsinki to Sydney at 01:00: the samples after it are written at
+# +11:00, every one is kept on the run's clock, and both weekly resets are seen
+def travel_run(folder, zone_name):
+    rd = Path(work) / folder
+    (rd / "usage").mkdir(parents=True, exist_ok=True)
+    machine, providers = [], []
+    t = at("2026-12-19 22:00")
+    while t <= at("2026-12-20 07:30"):
+        offset = timezone(timedelta(hours=2 if t < at("2026-12-20 01:00") else 11))
+        stamp = datetime.fromtimestamp(t, offset).isoformat(timespec="seconds")
+        machine.append(json.dumps({"t": stamp, "cpu": 10.0, "mem_used_gb": 20.0, "mem_total_gb": 64.0, "disk_free_gb": 100.0}))
+        gem_reset = "2026-12-19T23:51:00+02:00" if t < at("2026-12-19 23:51") else "2026-12-27T08:51:00+11:00"
+        gem = 91.2 if t < at("2026-12-19 23:51") else (0.0 if t < at("2026-12-20 03:00") else 1.6)
+        cdx_reset = "2026-12-20T12:00:00+11:00" if t < at("2026-12-20 03:00") else "2026-12-27T03:00:00+02:00"
+        cdx = 69.0 if t < at("2026-12-20 03:00") else (0.0 if t < at("2026-12-20 05:00") else 4.0)
+        providers.append(json.dumps({"t": stamp, "providers": {
+            "antigravity": {"windows": {"gemini_models_weekly": {"used": gem, "resets_at": gem_reset}}},
+            "codex": {"windows": {"weekly": {"used": cdx, "resets_at": cdx_reset}}, "plan": "plus"}}}))
+        t += 600
+    (rd / "usage" / "machine.jsonl").write_text("\n".join(machine) + "\n")
+    (rd / "usage" / "providers.jsonl").write_text("\n".join(providers) + "\n")
+    watch = {"started": "2026-12-19T22:00:00+02:00", "tasks": {}}
+    if zone_name:
+        watch["timezone"] = zone_name
+    (rd / "watch.json").write_text(json.dumps(watch))
+    facts = {"orchestrator": "Claude Code (T3) · Opus 5.5 (Extra High)", "harness": "Antigravity · Gemini 4 (High)",
+             "integration": {"branch": "main", "head": "abc1234"},
+             "run": {"start": "2026-12-19 22:00", "end": "2026-12-20 07:30"}, "usage": {"folder": "usage"},
+             "tasks": [{"id": "A", "name": "Travel", "level": "high", "status": "merged", "first_wave": True,
+                        "agent": "Antigravity · Gemini 4 (High)", "launched": "2026-12-19 22:05", "ended": "2026-12-20 07:20"},
+                       {"id": "B", "name": "Codex", "level": "high", "status": "merged", "first_wave": True,
+                        "agent": "Codex · GPT-6.2 Sol (High)", "launched": "2026-12-19 22:10", "ended": "2026-12-20 07:00"}]}
+    (rd / "facts.json").write_text(json.dumps(facts))
+    run([py, "-I", os.path.join(scripts, "run-charts"), str(rd / "facts.json"), str(rd / "report")])
+    page = (rd / "report" / "run-map.html").read_text()
+    data = json.loads(re.search(r"const DATA = (\{.*?\});\n", page).group(1))
+    return data["usage"], (rd / "report" / "summary.txt").read_text(), len(machine)
+
+
+u, summary, samples = travel_run("travel", "Europe/Helsinki")
+assert u["mac"]["samples"] == samples, (u["mac"]["samples"], samples)        # none dropped
+assert (u["t0"], u["sampled"][0], u["sampled"][1]) == (22 * 60, 22 * 60, 31 * 60 + 30), (u["t0"], u["sampled"])
+assert "Sampling ended" not in summary, summary
+by = {p["id"]: p for p in u["providers"]}
+assert by["antigravity"]["long"]["resets"] == [23 * 60 + 51], by["antigravity"]["long"]["resets"]   # 23:51 Helsinki
+assert by["codex"]["long"]["resets"] == [24 * 60 + 3 * 60], by["codex"]["long"]["resets"]           # 03:00 Helsinki, written +11:00
+assert "(reset 1×)" in summary.split("Antigravity", 1)[1].split(";")[0] and "(reset 1×)" in summary.split("Codex", 1)[1].split(";")[0], summary
+# the same run without a time zone reads as before 5.59.0: the samples written at +11:00 fall past its end
+u0, summary0, _ = travel_run("travel-legacy", None)
+assert u0["mac"]["samples"] < samples and "Sampling ended at 00:50" in summary0, summary0
+
+# 5. run-charts' durations: dated facts on a run's clock are the time that passed in it
+ns = runpy.run_path(os.path.join(scripts, "run-charts"), run_name="charts")
+zone_dir, plain_dir = Path(work) / "dst-zone", Path(work) / "dst-plain"
+for d, w in ((zone_dir, {"timezone": "Europe/Helsinki"}), (plain_dir, {})):
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "watch.json").write_text(json.dumps(w))
+ns["use_run_tz"](zone_dir)
+clock = ns["Clock"](["2026-03-29 02:30", "2026-03-29 04:30"])
+assert clock.minutes("2026-03-29 02:30", "2026-03-29 04:30") == 60                 # spring: an hour skipped
+assert clock.minutes("2026-10-25 02:30", "2026-10-25 04:30") == 180                # autumn: an hour twice
+assert clock.minutes("2026-10-25 03:40", "2026-10-25 03:20") == 40                 # into the repeated hour: never negative
+autumn = {"orchestrator": "Claude Code (T3) · Opus 5.5", "run": {"start": "2026-10-25 02:00", "end": "2026-10-25 05:00"},
+          "pauses": [{"start": "2026-10-25 03:40", "end": "2026-10-25 03:20", "reason": "Claude limit"}],
+          "tasks": [{"id": "A", "name": "Night", "level": "high", "status": "merged", "first_wave": True,
+                     "launched": "2026-10-25 02:00", "ended": "2026-10-25 05:00", "turns": [["2026-10-25 02:00", "2026-10-25 05:00"]]}]}
+longest, kind, detail, _ = ns["longest_wait_metrics"](autumn, zone_dir)
+assert (longest, kind) == (40, "quota pause"), (longest, kind, detail)
+(zone_dir / "facts.json").write_text(json.dumps(autumn))
+run([py, "-I", os.path.join(scripts, "run-charts"), str(zone_dir / "facts.json"), str(zone_dir / "report")])   # draws, no refusal
+ns["use_run_tz"](plain_dir)   # no zone: the wall clock's difference, as before
+assert clock.minutes("2026-03-29 02:30", "2026-03-29 04:30") == 120
+try:
+    clock.minutes("2026-10-25 03:40", "2026-10-25 03:20")
+    raise AssertionError("a legacy end before its start passed")
+except SystemExit:
+    pass
+
+# 6. run-costs: the facts' times and its "from"/"to" on the run's clock, wherever this computer is
+costs = runpy.run_path(os.path.join(scripts, "run-costs"), run_name="costs")
+g = costs["fact_time"].__globals__
+g["RUN_TZ"] = HEL
+start = at("2026-12-19 22:00")
+anchor = costs["run_anchor"](start)
+assert costs["fact_time"]("2026-12-20 01:30", anchor) == at("2026-12-20 01:30")
+assert costs["fact_time"]("23:15", anchor) == at("2026-12-19 23:15")
+assert costs["fact_time"]("2026-12-20T10:30:00+11:00", anchor) == at("2026-12-20 01:30")
+assert costs["run_end"]("07:30", start) == at("2026-12-20 07:30")                 # past midnight: the next day
+assert g["RTZ"].format_epoch_iso(start, HEL, "minutes") == "2026-12-19T22:00+02:00"
+g["RUN_TZ"] = None   # no zone: this computer's, as before
+assert costs["fact_time"]("2026-12-20 01:30", costs["run_anchor"](start)) == datetime(2026, 12, 20, 1, 30).timestamp()
+cost_run = Path(work) / "costs-run"
+cost_run.mkdir(exist_ok=True)
+(cost_run / "watch.json").write_text(json.dumps({"started": "2026-12-19T22:00:00+02:00", "timezone": "Europe/Helsinki",
+                                                 "tasks": {"A": {"thread": "t-a"}}}))
+os.environ["T3_USERDATA"] = str(Path(work) / "no-t3")
+assert costs["main"]([str(cost_run), "--to", "2026-12-20T07:30:00+02:00"]) == 2   # no T3 records here: after it read the zone
+assert g["RUN_TZ"].key == "Europe/Helsinki"
+
+# 7. heartbeat and watch-wait stamp the run's clock; legacy runs keep this computer's
+hbz = Path(work) / "hb-zone"
+(hbz / "usage").mkdir(parents=True, exist_ok=True)
+(hbz / "usage" / "providers.jsonl").write_text(json.dumps({"t": "2026-12-20T19:05:00+11:00", "providers": {
+    "claude": {"windows": {"weekly": {"used": 22.0}}}}}) + "\n")
+Path(str(hbz) + ".md").write_text("# ledger\n\n## Events\n")
+quiet = Path(work) / "rw-quiet"
+quiet.write_text("#!/bin/sh\n")
+quiet.chmod(0o755)
+ps = Path(work) / "ps-none"
+ps.write_text("#!/bin/sh\n")
+ps.chmod(0o755)
+env = {"HEARTBEAT_RUN_WATCH": str(quiet), "HEARTBEAT_PS": str(ps), "HEARTBEAT_PROVIDER_USAGE": "/nonexistent/provider-usage"}
+for zone_name, sampled in (("Europe/Helsinki", "10:05"), (None, "19:05")):
+    (hbz / "watch.json").write_text(json.dumps({"tasks": {}, **({"timezone": zone_name} if zone_name else {})}))
+    shown = {datetime.now(HEL if zone_name else None).strftime("%H:%M")}
+    out = run([py, "-I", os.path.join(scripts, "heartbeat"), str(hbz), "--no-live"], env).stdout
+    shown.add(datetime.now(HEL if zone_name else None).strftime("%H:%M"))
+    head = re.match(r"heartbeat (\d\d:\d\d): ", out)
+    assert head and head.group(1) in shown, (out, shown)
+    assert f"sampled {sampled}: claude weekly 22%" in out, out
+    last = Path(str(hbz) + ".md").read_text().splitlines()[-1]
+    assert last.startswith(f"- {head.group(1)} heartbeat: "), last
+    ww = runpy.run_path(os.path.join(scripts, "watch-wait"), run_name="ww")
+    assert ww["stamp"](str(hbz)) in {datetime.now(HEL if zone_name else None).strftime("%H:%M")} | shown
+
+# 8. watch.json's "timezone": optional, an IANA zone this computer knows (heartbeat reads run-watch's own rule, on 3.9 too)
+hb = runpy.run_path(os.path.join(scripts, "heartbeat"), run_name="hb")
+faults = hb["from_run_watch"]("watch_key_faults")
+assert faults({"timezone": "Europe/Helsinki"}) == [] and faults({}) == [] and faults({"timezone": None}) == []
+assert faults({"timezone": "Mars/Base"}) == ['"timezone" "Mars/Base" is no IANA time zone this computer knows (as "Europe/Helsinki"), so times show in this computer\'s own zone']
+assert faults({"timezone": 2}) == ['"timezone" is an integer, not a string']
+assert faults({"tz": "Europe/Helsinki"}) == ['unknown key "tz" (did you mean "timezone"?)']
+assert hb["from_run_watch"]("watch_key_lines")({"timezone": "Nope/Zone"}, work) == [
+    'watch: "timezone" "Nope/Zone" is no IANA time zone this computer knows (as "Europe/Helsinki"), so times show in this computer\'s own zone']
+assert hb["from_run_watch"]("watch_key_lines")({"started": "2026-12-19T22:00:00+02:00"}, work) == []   # a legacy run: no word
+if sys.version_info >= (3, 10):   # run-watch itself needs 3.10
+    rw = os.path.join(scripts, "run-watch")
+    up = Path(work) / "rw-zone"
+    up.mkdir(exist_ok=True)
+    (up / "watch.json").write_text(json.dumps({"started": "2026-12-19T22:00:00+02:00", "tasks": {}}))
+    done = run([py, "-I", rw, str(up), "--update-watch", '{"timezone": "Mars/Base"}'], check=False)
+    assert done.returncode == 2 and "is no IANA time zone" in done.stderr and "nothing changed" in done.stderr, done.stderr
+    done = run([py, "-I", rw, str(up), "--update-watch", '{"time_zone": "Europe/Helsinki"}'], check=False)
+    assert done.returncode == 2 and 'did you mean "timezone"' in done.stderr, done.stderr
+    run([py, "-I", rw, str(up), "--update-watch", '{"timezone": "Europe/Helsinki"}'])
+    assert json.loads((up / "watch.json").read_text())["timezone"] == "Europe/Helsinki"
+    rwns = runpy.run_path(rw, run_name="rw")
+    rwns["use_run_tz"]({"timezone": "Europe/Helsinki"})
+    assert (rwns["iso"](base), rwns["hm"](base), rwns["hhmm"](base)) == ("2026-12-20T10:00:00+02:00", "10:00:00", "10:00")
+    rwns["use_run_tz"]({})
+    assert rwns["iso"](base) == datetime.fromtimestamp(base).astimezone().isoformat(timespec="seconds")
+    assert rwns["hhmm"](base) == time.strftime("%H:%M", time.localtime(base))
+    assert os.environ.get("TZ") == tz_before
+
+# 9. L-C8BB: the peer primary weeks' final 24 hours and a weekly window's final 5
+cue = Path(work) / "hb-peer"
+(cue / "usage").mkdir(parents=True, exist_ok=True)
+
+
+def reading(gem=81.0, gem5=20.0, gem_reset="2026-12-21T23:51:00+02:00", cl=67.0, cl5=30.0, cl_reset="2026-12-25T10:00:00+02:00"):
+    (cue / "usage" / "providers.jsonl").write_text(json.dumps({"t": "2026-12-21T14:45:00+02:00", "providers": {
+        "antigravity": {"windows": {"gemini_models_weekly": {"used": gem, "resets_at": gem_reset},
+                                    "gemini_models_five_hour": {"used": gem5, "resets_at": "2026-12-21T17:00:00+02:00"},
+                                    "claude_and_gpt_models_weekly": {"used": 50.0, "resets_at": gem_reset}}},
+        "claude": {"windows": {"weekly": {"used": cl, "resets_at": cl_reset},
+                               "five_hour": {"used": cl5, "resets_at": "2026-12-21T17:00:00+02:00"}}}}}) + "\n")
+
+
+def tasks(**extra):
+    base_tasks = {
+        "V1": {"worktree": "/nowhere", "harness": "claude-code", "model": "Opus 5.5", "launched": "2026-12-21T14:39:00+02:00", "status": "running"},
+        "F1": {"worktree": "/nowhere", "harness": "claude-code", "model": "Fable 5.2", "launched": "2026-12-21T14:40:00+02:00", "status": "running"},
+        "C1": {"worktree": "/nowhere", "harness": "codex", "model": "GPT-6.2 Sol", "launched": "2026-12-21T14:41:00+02:00", "status": "running"},
+        "AC": {"worktree": "/nowhere", "harness": "antigravity", "model": "Claude Opus 5.5", "launched": "2026-12-21T14:42:00+02:00", "status": "running"},
+        "API": {"worktree": "/nowhere", "harness": "claude-code", "instance": "claudeAgent_claude_api", "model": "Opus 5.5",
+                "launched": "2026-12-21T14:43:00+02:00", "status": "running"},
+        "OLD": {"worktree": "/nowhere", "harness": "claude-code", "model": "Opus 5.5", "launched": "2026-12-20T20:00:00+02:00", "status": "running"},
+        "DONE": {"worktree": "/nowhere", "harness": "claude-code", "model": "Opus 5.5", "launched": "2026-12-21T14:30:00+02:00", "status": "merged"},
+    }
+    base_tasks.update(extra)
+    return {k: v for k, v in base_tasks.items() if v is not None}
+
+
+def beat(now, task_map, marks=None, fresh=False):
+    if fresh and (cue / "heartbeat.state.json").exists():
+        (cue / "heartbeat.state.json").unlink()
+    (cue / "watch.json").write_text(json.dumps({"timezone": "Europe/Helsinki", "tasks": task_map,
+                                                **({"usage_marks": marks} if marks else {})}))
+    out = run([py, "-I", os.path.join(scripts, "heartbeat"), str(cue), "--no-ledger", "--no-live"],
+              dict(env, HEARTBEAT_NOW=now)).stdout
+    return [l for l in out.splitlines()[1:] if l.startswith("usage: ")]
+
+
+reading()
+lines = beat("2026-12-21T14:47:00+02:00", tasks(), fresh=True)
+peer = [l for l in lines if "(advisory)" in l]
+assert peer == ["usage: antigravity gemini_models_weekly has 19% left, expiring 23:51 (final 24h): V1 launched 14:39 on claude "
+                "weekly instead; route the next eligible launches to the expiring week first (advisory)"], lines
+assert not any("advisory" in l for l in beat("2026-12-21T14:50:00+02:00", tasks()))        # once per (task, launched)
+lines = beat("2026-12-21T14:55:00+02:00", tasks(V1=dict(tasks()["V1"], launched="2026-12-21T14:52:00+02:00")))
+assert [l for l in lines if "(advisory)" in l and "V1 launched 14:52" in l], lines          # relaunched: said again
+# symmetric: Claude's week expiring, a Gemini launch on Antigravity
+reading(gem=40.0, gem_reset="2026-12-25T10:00:00+02:00", cl=70.0, cl_reset="2026-12-22T02:00:00+02:00")
+lines = beat("2026-12-21T14:47:00+02:00", tasks(G1={"worktree": "/nowhere", "harness": "antigravity", "model": "Gemini 4 Neon",
+                                                    "launched": "2026-12-21T13:00:00+02:00", "status": "running"}), fresh=True)
+assert [l for l in lines if "(advisory)" in l] == ["usage: claude weekly has 30% left, expiring 02:00 (final 24h): G1 launched 13:00 on "
+                                                   "antigravity gemini_models_weekly instead; route the next eligible launches to the expiring week first (advisory)"], lines
+# never: both weeks expiring, the expiring week's 5-hour window full, under 10% left to expire
+for kwargs in (dict(cl_reset="2026-12-22T09:00:00+02:00"), dict(gem5=90.0), dict(gem=95.0)):
+    reading(**kwargs)
+    lines = beat("2026-12-21T14:47:00+02:00", tasks(), fresh=True)
+    assert not any("(advisory)" in l for l in lines), (kwargs, lines)
+# the last 5 hours: a mark below 100 still set says so once, never Antigravity's Claude/GPT 80% cap, gone with the reset
+reading()
+marks = {"antigravity.gemini_models_weekly": 95, "antigravity.claude_and_gpt_models_weekly": 80, "claude.weekly": 90}
+assert not any("still set within 5h" in l for l in beat("2026-12-21T14:47:00+02:00", {}, marks, fresh=True))   # 9 hours left
+lines = beat("2026-12-21T19:00:00+02:00", {}, marks)
+stale = [l for l in lines if "still set within 5h" in l]
+assert stale == ["usage: antigravity gemini_models_weekly mark 95% still set within 5h of reset (resets 2026-12-21T23:51:00+02:00): "
+                 "remove it from usage_marks with --update-watch so the expiring week can be spent to 100%"], lines
+assert not any("still set within 5h" in l for l in beat("2026-12-21T20:00:00+02:00", {}, marks))   # once a window
+state = json.loads((cue / "heartbeat.state.json").read_text())
+assert "antigravity.gemini_models_weekly:stale_mark_5h" in state["usage_delivered"], state["usage_delivered"]
+assert not any(k.startswith("antigravity.claude_and_gpt") and k.endswith("stale_mark_5h") for k in state["usage_delivered"])
+lines = beat("2026-12-21T23:55:00+02:00", {}, marks)   # the clock passed resets_at before a new reading: cleared with it
+state = json.loads((cue / "heartbeat.state.json").read_text())
+assert "antigravity.gemini_models_weekly:stale_mark_5h" not in state["usage_delivered"], state["usage_delivered"]
+assert any("gemini_models_weekly reset (previous window expired)" in l for l in lines), lines
+(cue / "usage" / "providers.jsonl").write_text(json.dumps({"t": "2026-12-22T00:05:00+02:00", "providers": {
+    "antigravity": {"windows": {"gemini_models_weekly": {"used": 1.0, "resets_at": "2026-12-28T23:51:00+02:00"}}}}}) + "\n")
+lines = beat("2026-12-22T00:10:00+02:00", {}, marks)
+state = json.loads((cue / "heartbeat.state.json").read_text())
+assert not any(k.endswith("stale_mark_5h") for k in state["usage_delivered"]), state["usage_delivered"]
+assert not any("still set within 5h" in l for l in lines), lines   # the new week: its mark binds again
+print("run-tz checks ok:", py, os.environ.get("TZ"))
+EOF
+pythons="python3"
+if [ -x /usr/bin/python3 ] && /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info[:2] != (3, 9))' 2>/dev/null; then
+  pythons="python3 /usr/bin/python3"
+fi
+for py in $pythons; do
+  for zone in Australia/Sydney America/Los_Angeles Europe/Helsinki; do
+    tag=$(printf '%s-%s' "$py" "$zone" | tr '/' '-')
+    TZ=$zone "$py" -I "$work/rtz-check.py" "$scripts" "$work/rtz$tag" >"$work/rtz$tag.out" 2>&1 \
+      || { cat "$work/rtz$tag.out"; echo "run-tz on $py in $zone failed"; exit 1; }
+  done
+done
+}
+
 section_fn() {
   case "$1" in
     lease) echo section_lease ;;
@@ -13165,6 +13517,7 @@ section_fn() {
     heartbeat) echo section_heartbeat ;;
     watch-wait) echo section_watch_wait ;;
     detach) echo section_detach ;;
+    run-tz) echo section_run_tz ;;
     *) return 1 ;;
   esac
 }

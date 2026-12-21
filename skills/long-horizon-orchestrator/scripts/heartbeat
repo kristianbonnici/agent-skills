@@ -58,7 +58,12 @@ past its mark in watch.json's "usage_marks" ({"claude.weekly": 34, "claude.weekl
 readings at which the run's Claude and Fable budgets are used, which the orchestrator keeps up to date,
 also after a reset), a weekly window reset (sharp drop >= 20 points, reset flag on an active/tracked
 window, or resets_at advancing > 12h with a drop >= 5 points or <= 50% from >= 10%), and a weekly window
-entering its final 24 hours before resets_at while at >= 70% or under a weekly mark < 95%. Once delivered for a window, an unchanged warning or event is remembered in
+entering its final 24 hours before resets_at while at >= 70% or under a weekly mark < 95%; inside a weekly window's
+final 5 hours, a usage mark below 100 still set for it (never antigravity.claude_and_gpt_models_weekly's 80% cap);
+and (L-C8BB, advisory, once per task and launch, kept as "peer_launch_cues") a running task launched on one peer
+primary week (claude.weekly, antigravity.gemini_models_weekly) inside the other's final 24 hours while that one has
+>= 10% left and its 5-hour window is under 85% (not Fable, the Claude API, Antigravity's Claude/GPT models or a small
+plan, nor a launch whose own week is in its final 24 hours too). Once delivered for a window, an unchanged warning or event is remembered in
 <run directory>/heartbeat.state.json (beside per-window last observations and carried commit lines) and
 suppressed on later checks until that window resets, recovers below its threshold, or crosses a new
 threshold or mark (including >= 95% on first crossing); the summary always shows current window percentages. Usage comes from the
@@ -99,6 +104,9 @@ acknowledged. It exits 0, or 2 for a usage error. For tests, HEARTBEAT_RUN_WATCH
 HEARTBEAT_PROVIDER_USAGE replace the two scripts it runs, HEARTBEAT_PS the ps it lists processes with,
 HEARTBEAT_DETACH and HEARTBEAT_CAFFEINATE the detach helper and caffeinate binary used for keep-awake
 renewal, and HEARTBEAT_NOW (ISO-8601) overrides wall-clock time for boundary checks.
+
+Times it shows (its own HH:MM, the ledger's, "sampled HH:MM", an approval's "since") are on the run's clock,
+watch.json's "timezone" (L-J4JR, through scripts/_run_tz.py), else this computer's own.
 """
 
 import sys
@@ -143,6 +151,14 @@ WEEKLY_JUMP_MIN_PREV = 10.0
 WEEKLY_JUMP_MIN_DROP = 5.0
 WEEKLY_RESET_ADVANCE_S = 12 * 3600
 FINAL_DAY_S = 86400
+FINAL_HOURS_S = 5 * 3600        # a weekly window's last 5 hours: its marks no longer bind (quota-recovery.md)
+# L-C8BB: the peer primary weeks (claude.weekly <-> antigravity.gemini_models_weekly), each with its 5-hour window.
+# Antigravity's claude_and_gpt_models_weekly is no peer primary (review-gate caps it at 80%), nor is any small plan.
+PEER_PRIMARY_WEEKS = {"claude.weekly": "claude.five_hour",
+                      "antigravity.gemini_models_weekly": "antigravity.gemini_models_five_hour"}
+PEER_LEFT_MIN = 10.0            # expiring room worth routing to, in percent of the week
+PEER_FIVE_HOUR_FULL = 85.0      # its 5-hour window this full can't take the launch anyway
+STALE_MARK_EXEMPT = ("antigravity.claude_and_gpt_models_weekly",)   # review-gate's 80% cap stays to the end
 KEEP_AWAKE_RENEW_S = 7200
 KEEP_AWAKE_DURATION_S = 43200
 IDENT_FMT = "c-utc"
@@ -152,6 +168,39 @@ WATCH_LOCK_POLL_S = 0.05
 
 def is_weekly_window(key: str) -> bool:
     return "weekly" in key
+
+
+RUN_TZ = None   # L-J4JR: watch.json's "timezone" as a ZoneInfo (use_run_tz); None shows this computer's own zone
+_RTZ = []
+
+
+def run_tz_module():
+    """scripts/_run_tz.py beside this script (the run's time zone rules, one owner), loaded once by its path so
+    `python3 -I` finds it; None when it isn't there (times then show in this computer's own zone)."""
+    if not _RTZ:
+        import importlib.util
+        try:
+            spec = importlib.util.spec_from_file_location("_lho_run_tz", os.path.join(HERE, "_run_tz.py"))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        except (OSError, ImportError, AttributeError, SyntaxError):
+            module = None
+        _RTZ.append(module)
+    return _RTZ[0]
+
+
+def use_run_tz(watch: dict) -> None:
+    global RUN_TZ
+    name = watch.get("timezone") if isinstance(watch, dict) else None
+    rtz = run_tz_module() if isinstance(name, str) else None
+    RUN_TZ = rtz.load_zone(name) if rtz is not None else None
+
+
+def clock(epoch: float, fmt: str = "%H:%M") -> str:
+    """An instant on the run's wall clock (watch.json's "timezone"), else this computer's own."""
+    if RUN_TZ is not None:
+        return datetime.fromtimestamp(epoch, RUN_TZ).strftime(fmt)
+    return time.strftime(fmt, time.localtime(epoch))
 
 
 def effective_now() -> float:
@@ -955,12 +1004,35 @@ def near_limits(providers: dict, key_used: str, marks: dict, delivered: dict,
         else:
             handle_channel(near_reset_ckey, None, None, resets_at, obs_ts)
 
+    def check_stale_mark(name: str, key: str, wkey: str, resets_at, mark, obs_ts) -> None:
+        """L-C8BB: in a weekly window's last 5 hours its room is spent to 100%, so a usage mark below 100 still set
+        for it holds that room back: said once per reset window (its own channel, never near_reset's), and dropped
+        once the mark goes or the window resets. Antigravity's claude_and_gpt_models_weekly keeps its 80% cap."""
+        ckey = f"{wkey}:stale_mark_5h"
+        resets_ts = parse_iso(resets_at) if resets_at else None
+        prev = delivered.get(ckey)
+        notified = (isinstance(prev, dict) and prev.get("state") == "stale_mark_5h"
+                    and same_reset_window(prev.get("resets_at"), resets_at, weekly=True))
+        left = (resets_ts - now_ts) if resets_ts is not None else None
+        inside = left is not None and 0 < left <= FINAL_HOURS_S + (WEEKLY_RESET_TOLERANCE_S if notified else 0)
+        if inside and wkey not in STALE_MARK_EXEMPT and finite_num(mark) and mark < 100:
+            handle_channel(
+                ckey,
+                "stale_mark_5h",
+                f"usage: {name} {key} mark {mark:g}% still set within 5h of reset (resets {resets_at}): remove it from "
+                "usage_marks with --update-watch so the expiring week can be spent to 100%",
+                resets_at,
+                obs_ts,
+            )
+        else:
+            handle_channel(ckey, None, None, resets_at, obs_ts)
+
     def handle_reset_flag(name: str, key: str, wkey: str, resets_at, prev_win, obs_ts) -> None:
         weekly = is_weekly_window(key)
         mark_ckey, builtin_ckey = f"{wkey}:mark", f"{wkey}:builtin"
         reset_ckey, near_reset_ckey = f"{wkey}:reset", f"{wkey}:near_reset"
         was_active = False
-        for ckey in (mark_ckey, builtin_ckey, near_reset_ckey):
+        for ckey in (mark_ckey, builtin_ckey, near_reset_ckey, f"{wkey}:stale_mark_5h"):
             prev_entry = delivered.get(ckey)
             if isinstance(prev_entry, dict) and same_reset_window(prev_entry.get("resets_at"), resets_at, weekly=weekly):
                 was_active = True
@@ -1013,6 +1085,7 @@ def near_limits(providers: dict, key_used: str, marks: dict, delivered: dict,
                         handle_reset_flag(name, key, wkey, prev_resets or resets_at, prev_win, prev_win.get("observed_at"))
                     else:
                         check_final_day(name, key, wkey, prev_win["used"], prev_resets, marks.get(wkey), prev_win.get("observed_at"))
+                        check_stale_mark(name, key, wkey, prev_resets, marks.get(wkey), prev_win.get("observed_at"))
                 continue
             mark_ckey, builtin_ckey = f"{wkey}:mark", f"{wkey}:builtin"
             reset_ckey, near_reset_ckey = f"{wkey}:reset", f"{wkey}:near_reset"
@@ -1050,6 +1123,7 @@ def near_limits(providers: dict, key_used: str, marks: dict, delivered: dict,
                 confirmed_after_expiry = bool(expired_resets) and reset_jumped and finite_num(prev_used)
                 if sharp_drop or jumped_drop or confirmed_after_expiry:
                     handle_channel(near_reset_ckey, None, None, resets_at, obs_ts)
+                    handle_channel(f"{wkey}:stale_mark_5h", None, None, resets_at, obs_ts)
                     handle_channel(
                         reset_ckey,
                         f"reset:{resets_at or f'{prev_used:g}->{used:g}'}",
@@ -1100,6 +1174,7 @@ def near_limits(providers: dict, key_used: str, marks: dict, delivered: dict,
                 handle_channel(builtin_ckey, None, None, resets_at, obs_ts)
             if weekly:
                 check_final_day(name, key, wkey, used, resets_at, mark, obs_ts)
+                check_stale_mark(name, key, wkey, resets_at, mark, obs_ts)
     # Also evaluate wall-clock expiry and final-day transitions for tracked weekly windows omitted from the latest row.
     for wkey, prev_win in sorted(windows_state.items()):
         if wkey in seen_wkeys or "." not in wkey or not isinstance(prev_win, dict):
@@ -1116,6 +1191,79 @@ def near_limits(providers: dict, key_used: str, marks: dict, delivered: dict,
                 handle_reset_flag(name, key, wkey, prev_resets, prev_win, prev_win.get("observed_at"))
             else:
                 check_final_day(name, key, wkey, prev_win["used"], prev_resets, marks.get(wkey), prev_win.get("observed_at"))
+                check_stale_mark(name, key, wkey, prev_resets, marks.get(wkey), prev_win.get("observed_at"))
+    return out
+
+
+def task_peer_week(task: dict):
+    """The peer primary week a task draws on (L-C8BB), from watch.json's "harness", "model" and "instance": Claude
+    Code's own subscription (claude.weekly) or Antigravity on a Gemini model (antigravity.gemini_models_weekly).
+    None for every other: Fable (its own week), the Claude API, Antigravity's Claude and GPT models (their own
+    claude_and_gpt_models_weekly), and the small plans (Codex, OpenCode Go, Copilot)."""
+    harness = str(task.get("harness") or "").strip().casefold()
+    model = str(task.get("model") or "").casefold()
+    instance = str(task.get("instance") or "").casefold()
+    if "fable" in model or re.search(r"\bapi\b|_api\b", f"{harness} {instance}"):
+        return None
+    if harness in ("antigravity", "agy") or harness.startswith("antigravity"):
+        return None if re.search(r"claude|opus|sonnet|haiku|gpt", model) else "antigravity.gemini_models_weekly"
+    if harness in ("claude-code", "claude_code", "claudeagent", "claude"):
+        return "claude.weekly"
+    return None
+
+
+def peer_launch_cues(providers: dict, key_used: str, tasks: dict, running: list, sent: dict, now_ts: float) -> list:
+    """L-C8BB: one advisory line for each running task launched on one peer primary week inside the other's final
+    24 hours while that one has at least 10% left to expire and its 5-hour window isn't 85% full; once per
+    (task, launched), kept in sent. Not when the launch's own week is in its final 24 hours too, nor for a task off
+    the peer primaries (task_peer_week). Advisory: the next launches go to the expiring week first."""
+    rtz = run_tz_module()
+    weeks = {}
+    for wkey, fkey in PEER_PRIMARY_WEEKS.items():
+        name, key = wkey.split(".", 1)
+        wins = (providers.get(name) or {}).get("windows") if isinstance(providers.get(name), dict) else None
+        wins = wins if isinstance(wins, dict) else {}
+        w = wins.get(key) if isinstance(wins.get(key), dict) else {}
+        f = wins.get(fkey.split(".", 1)[1]) if isinstance(wins.get(fkey.split(".", 1)[1]), dict) else {}
+        resets = w.get("resets_at") if isinstance(w.get("resets_at"), str) and w.get("resets_at") else None
+        resets_ts = parse_iso(resets) if resets else None
+        if finite_num(w.get(key_used)) and not (w.get("reset") or w.get("reset_since_observed")):
+            weeks[wkey] = (float(w[key_used]), resets_ts, f.get(key_used))
+
+    def final_day(wkey) -> bool:
+        return wkey in weeks and weeks[wkey][1] is not None and 0 < weeks[wkey][1] - now_ts <= FINAL_DAY_S
+
+    out, live = [], set()
+    for tid in running:
+        task = tasks.get(tid) if isinstance(tasks.get(tid), dict) else {}
+        own = task_peer_week(task)
+        launched_raw = task.get("launched")
+        if own is None or not isinstance(launched_raw, str):
+            continue
+        ident = f"{tid}@{launched_raw}"
+        live.add(ident)
+        if ident in sent or final_day(own):
+            continue
+        launched = rtz.parse_iso_epoch(launched_raw, RUN_TZ) if rtz is not None else parse_iso(launched_raw)
+        if launched is None:
+            continue
+        for other in PEER_PRIMARY_WEEKS:
+            if other == own or not final_day(other):
+                continue
+            used, resets_ts, five = weeks[other]
+            if 100 - used < PEER_LEFT_MIN or (finite_num(five) and five >= PEER_FIVE_HOUR_FULL):
+                continue
+            if not resets_ts - FINAL_DAY_S <= launched <= now_ts:
+                continue
+            name, key = other.split(".", 1)
+            oname, okey = own.split(".", 1)
+            out.append(f"usage: {name} {key} has {100 - used:g}% left, expiring {clock(resets_ts)} (final 24h): {tid} "
+                       f"launched {clock(launched)} on {oname} {okey} instead; route the next eligible launches to the "
+                       "expiring week first (advisory)")
+            sent[ident] = {"expiring": other, "resets_ts": int(resets_ts)}
+            break
+    for ident in [k for k in sent if k not in live]:   # the task finished, stopped or was relaunched
+        del sent[ident]
     return out
 
 
@@ -1135,7 +1283,10 @@ def windows_line(providers: dict, key_used: str) -> str:
     return "; ".join(parts)
 
 
-def usage(run_dir: str, live: bool, marks: dict, delivered: dict, observed: dict, windows_state: dict, fable: bool = False) -> tuple[str, list[str]]:
+def usage(run_dir: str, live: bool, marks: dict, delivered: dict, observed: dict, windows_state: dict, fable: bool = False,
+          reading=None) -> tuple[str, list[str]]:
+    """The summary's usage words and the threshold lines; reading, when given, gets the providers read and the key
+    of their percent used ("providers", "used")."""
     if live:
         out = run([os.environ.get("HEARTBEAT_PROVIDER_USAGE", os.path.join(HERE, "provider-usage"))], timeout=120)
         try:
@@ -1151,6 +1302,8 @@ def usage(run_dir: str, live: bool, marks: dict, delivered: dict, observed: dict
                     for wk in wins:
                         obs_by_window[f"{pname}.{wk}"] = win_obs
             line = windows_line(providers, "used_percent")
+            if reading is not None and isinstance(providers, dict):
+                reading.update(providers=providers, used="used_percent")
             limits = near_limits(providers, "used_percent", marks, delivered, observed, windows_state, obs_by_window, "live")
             if not line:
                 limits.append("usage: the live reading had no windows: read provider-usage yourself")
@@ -1215,6 +1368,9 @@ def usage(run_dir: str, live: bool, marks: dict, delivered: dict, observed: dict
                                     merged_w["reset"] = True
                                     pw[wk] = (prev_obs, row_ts, merged_w)
             when = str(record.get("t", ""))[11:16]
+            if RUN_TZ is not None:   # L-J4JR: a sample written in another zone (the owner travelled) on the run's clock
+                at = parse_iso(record.get("t"))
+                when = clock(at) if at is not None else when
     latest: dict = {}
     obs_by_window: dict = {}
     for pname in sorted(set(latest_meta) | set(latest_wins)):
@@ -1226,6 +1382,8 @@ def usage(run_dir: str, live: bool, marks: dict, delivered: dict, observed: dict
                 obs_by_window[f"{pname}.{wk}"] = w_obs
         latest[pname] = entry
     line = windows_line(latest, "used")
+    if reading is not None:
+        reading.update(providers=latest, used="used")
     return ((f"sampled {when}: " + line) if line else "usage: no sampler readings"), near_limits(latest, "used", marks, delivered, observed, windows_state, obs_by_window, "sampled")
 
 
@@ -1307,7 +1465,7 @@ def t3_pending(watch: dict, running: list, here: str) -> tuple[list, list]:
         launched = parse_iso(tasks[task].get("launched"))
         if t is not None and launched is not None and t < launched - 60:
             continue   # older than the task: another run's, left pending
-        since = time.strftime("%H:%M:%S", time.localtime(t)) if t is not None else "?"   # to the second: one request
+        since = clock(t, "%H:%M:%S") if t is not None else "?"   # to the second: one request
         rid = (f" (id {hashlib.sha256(str(req_id).encode('utf-8')).hexdigest()[:16]})"
                if req_id is not None and str(req_id) else "")
         out.append(f"approval-{'task' if thread == tasks[task]['thread'] else 'subagent'} {task} {thread} "
@@ -1316,8 +1474,12 @@ def t3_pending(watch: dict, running: list, here: str) -> tuple[list, list]:
 
 
 def parse_iso(s):
+    """An ISO time as epoch seconds (a naive one in the run's zone when watch.json names one, else this computer's)."""
     if not isinstance(s, str) or not s:
         return None
+    rtz = run_tz_module() if RUN_TZ is not None else None
+    if rtz is not None:
+        return rtz.parse_iso_epoch(s, RUN_TZ)
     try:
         return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
     except ValueError:
@@ -1740,6 +1902,7 @@ def main(argv):
         watch = watch if isinstance(watch, dict) else {}
     except (OSError, ValueError):
         watch = {}
+    use_run_tz(watch)   # L-J4JR: the ledger's and summary's times on the run's clock, wherever this computer is
     ps_cmd = os.environ.get("HEARTBEAT_PS", "ps")
     hb_state_path = os.path.join(run_dir, "heartbeat.state.json")
     hb_state_early = load_json_dict(hb_state_path)
@@ -1849,7 +2012,7 @@ def main(argv):
         pending_settles = ([] if (watch.get("finishing") or watch.get("finished"))
                            else pending_settles_from_ledger(ledger))
         ready_summary, action_cues = wake_cues(watch, tasks, running, dirty, down_helpers, flagged, run_dir)
-        now = time.strftime("%H:%M")
+        now = clock(time.time())
         bits = [f"running {', '.join(running) or 'none'}"]
         if ready_summary:
             bits.append(ready_summary)
@@ -1920,16 +2083,24 @@ def main(argv):
             k: dict(v) for k, v in (hb_state.get("usage_windows") if isinstance(hb_state.get("usage_windows"), dict) else {}).items()
             if isinstance(k, str) and isinstance(v, dict) and finite_num(v.get("used"))
         }
+        peer_sent = {   # L-C8BB: (task, launched) told about an expiring peer week, once each
+            k: dict(v) for k, v in (hb_state.get("peer_launch_cues") if isinstance(hb_state.get("peer_launch_cues"), dict) else {}).items()
+            if isinstance(k, str) and isinstance(v, dict)
+        }
         hb_state_before = (
             list(carried_commits),
             {k: dict(v) for k, v in usage_delivered.items()},
             dict(usage_observed),
             {k: dict(v) for k, v in usage_windows.items()},
             ka_ident_before,
+            {k: dict(v) for k, v in peer_sent.items()},
         )
 
         live = "--live" in flags or (fable and "--no-live" not in flags)
-        usage_line, limits = usage(run_dir, live, marks, usage_delivered, usage_observed, usage_windows, fable and live)
+        reading = {}
+        usage_line, limits = usage(run_dir, live, marks, usage_delivered, usage_observed, usage_windows, fable and live, reading)
+        if isinstance(reading.get("providers"), dict):
+            limits += peer_launch_cues(reading["providers"], reading["used"], tasks, running, peer_sent, effective_now())
         bits.append(usage_line)
         summary = ". ".join(bits) + "."
         release = [l for l in (release_line(watch),) if l]
@@ -1955,7 +2126,7 @@ def main(argv):
             # has printed or persisted them and clears them under heartbeat.lock.
             next_carried = list(carried_commits) if caller_defer else []
             emit_lines = [l for l in watch_lines if not COMMIT.match(l)] + all_commits
-        state_changed = (next_carried, usage_delivered, usage_observed, usage_windows, ka_ident) != hb_state_before
+        state_changed = (next_carried, usage_delivered, usage_observed, usage_windows, ka_ident, peer_sent) != hb_state_before
         hb_saved = True
         save_after_print = False
         state_payload = {
@@ -1964,6 +2135,8 @@ def main(argv):
             "usage_observed": usage_observed,
             "usage_windows": usage_windows,
         }
+        if peer_sent:
+            state_payload["peer_launch_cues"] = peer_sent
         if ka_ident:
             state_payload["keep_awake_ident"] = ka_ident
         if state_changed:
