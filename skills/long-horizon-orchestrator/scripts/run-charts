@@ -237,15 +237,22 @@ def load_run_tz():
             return None
 
     def resolve_wall_epoch(dt, tz, anchor_epoch=None, exact=False):
-        at = dt.timestamp() if dt.tzinfo is not None else dt.replace(tzinfo=tz).timestamp()
+        if dt.tzinfo is not None:
+            at = dt.timestamp()
+        else:
+            at = dt.replace(tzinfo=tz).timestamp()
+            if anchor_epoch is not None and dt.fold == 0 and at < anchor_epoch:
+                later = dt.replace(tzinfo=tz, fold=1).timestamp()
+                if later != at and later >= anchor_epoch:
+                    at = later
         return at if exact else int(at)
 
-    def parse_iso_epoch(text, default_tz=None):
+    def parse_iso_epoch(text, default_tz=None, anchor_epoch=None):
         try:
             moment = datetime.fromisoformat(str(text).strip().replace("Z", "+00:00"))
         except ValueError:
             return None
-        return resolve_wall_epoch(moment, default_tz, exact=True) if default_tz is not None else moment.timestamp()
+        return resolve_wall_epoch(moment, default_tz, anchor_epoch, exact=True) if default_tz is not None else moment.timestamp()
 
     def wall_of(moment, tz=None):
         try:
@@ -957,6 +964,11 @@ def local_time(value, zone=None):
             moment = datetime.fromisoformat(RTZ.normalize_iso(str(value)))
         except ValueError:
             return None
+        if moment.tzinfo is None and RUN_TZ is not None and CHART_TZ is not RUN_TZ:
+            try:
+                moment = datetime.fromtimestamp(RTZ.resolve_wall_epoch(moment, RUN_TZ, exact=True), RUN_TZ)
+            except (ValueError, OverflowError, OSError):
+                return None
         return RTZ.wall_of(moment, CHART_TZ)
     try:
         moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
@@ -3994,30 +4006,41 @@ def on_chart_clock(facts: dict) -> dict:
         return datetime.fromtimestamp(epoch, fixed).strftime(clock.format)
 
     def pair(item, a, b, after=None):
-        """A span on the chart clock: its end after its start, its start after after (an earlier span's start)."""
+        """A span on the chart clock: its end after its start, its start after after. Returns (start, end)."""
         start = at(item[a], after) if item.get(a) else None
-        if item.get(b):
-            item[b] = put(at(item[b], start))
+        end = at(item[b], start if start is not None else after) if item.get(b) else None
         if start is not None:
             item[a] = put(start)
-        return start
+        if end is not None:
+            item[b] = put(end)
+        return start, end
 
     facts = json.loads(json.dumps(facts))
-    for item in [facts.get("run") or {}] + list(facts.get("pauses") or []) + list(facts.get("asleep") or []):
-        pair(item, "start", "end")
-    previous, begins = None, {}
-    for i, rd in enumerate(facts.get("rounds") or [], 1):   # rounds come in order: each starts after the one before
-        previous = pair(rd, "start", "end", previous) or previous
-        begins[int(rd.get("n") or i)] = previous
+    run_item = facts.get("run") or {}
+    run_start, _ = pair(run_item, "start", "end")
+    for group in (facts.get("pauses") or [], facts.get("asleep") or []):
+        group_after = run_start
+        for item in group:
+            g_start, g_end = pair(item, "start", "end", group_after)
+            group_after = g_end if g_end is not None else (g_start if g_start is not None else group_after)
+    prev_end, begins = run_start, {}
+    for i, rd in enumerate(facts.get("rounds") or [], 1):   # rounds come in order: each starts after the one before ends
+        r_start, r_end = pair(rd, "start", "end", prev_end)
+        begins[int(rd.get("n") or i)] = r_start
+        prev_end = r_end if r_end is not None else (r_start if r_start is not None else prev_end)
+    task_starts = {}
     for t in facts.get("tasks") or []:   # a task its round names launches at most 15 minutes before that round starts
-        own = begins.get(int(t["round"])) if is_number(t.get("round")) else None
-        pair(t, "launched", "ended", own - 15 * 60 if own is not None else None)
-    for item in [facts.get("run") or {}] + list(facts.get("tasks") or []):
+        own = begins.get(int(t["round"])) if is_number(t.get("round")) else run_start
+        t_start, _ = pair(t, "launched", "ended", own - 15 * 60 if own is not None else None)
+        task_starts[id(t)] = t_start if t_start is not None else own
+    for item, anchor in [(run_item, run_start)] + [(t, task_starts.get(id(t), run_start)) for t in facts.get("tasks") or []]:
         if item.get("turns"):
-            turns = []
+            turns, turn_after = [], anchor
             for a, b in item["turns"]:
-                start = at(a)
-                turns.append([put(start), put(at(b, start))])
+                t_start = at(a, turn_after)
+                t_end = at(b, t_start)
+                turns.append([put(t_start), put(t_end)])
+                turn_after = t_end
             item["turns"] = turns
     CHART_TZ = fixed
     return facts

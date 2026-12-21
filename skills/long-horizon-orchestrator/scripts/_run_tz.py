@@ -66,15 +66,16 @@ def parse_iso(text: str):
         return None
 
 
-def parse_iso_epoch(text: str, default_tz=None) -> float | None:
-    """An ISO time as epoch seconds: its own offset always wins; a naive one is read in default_tz when given,
-    else in this computer's own zone. None when it can't be read."""
+def parse_iso_epoch(text: str, default_tz=None, anchor_epoch: float | None = None) -> float | None:
+    """An ISO time as epoch seconds: its own offset always wins; a naive one is read in default_tz when given
+    (with optional anchor_epoch for a repeated autumn hour), else in this computer's own zone. None when it
+    can't be read."""
     moment = parse_iso(text)
     if moment is None:
         return None
     try:
         if moment.tzinfo is None and default_tz is not None:
-            return float(resolve_wall_epoch(moment, default_tz, exact=True))
+            return float(resolve_wall_epoch(moment, default_tz, anchor_epoch, exact=True))
         return moment.timestamp()
     except (ValueError, OverflowError, OSError):   # a year this computer's clock can't hold
         return None
