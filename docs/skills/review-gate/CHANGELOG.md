@@ -1,5 +1,13 @@
 # review-gate changelog
 
+## 8.34.0 (2026-12-21)
+
+- **Custom `--instance` rendering in `cross_fallbacks()` (`scripts/choose-reviewers`):**
+  - Added one shared fallback-step renderer (`cross_fallback_step`) used by every transition in `cross_fallbacks()` (alternate Claude bucket, Helium → Neon, and cross-family fallbacks) so any custom `--instance <route>=<id>` override is rendered as `on <provider_instance>` in both `--json` (`cross_fallbacks`) and text output (`If the cross reviewer can't take it: ...`), while keeping default-instance output unchanged and readable. Why: `cross_fallbacks()` previously read only `describe(...)["name"]`, dropping the resolved custom `provider_instance` that `describe()` already computed.
+- **Align stale `"round-1 open look"` wording (`SKILL.md` §2, `references/lineup.md`, `docs/skills/review-gate/README.md`; `L-WV9X`):**
+  - Updated fresh Neon's Gemini-authored Deep rule in `SKILL.md` §2, `references/lineup.md`, and `docs/skills/review-gate/README.md` from `"round-1 open look ONLY"` / `(round 1 only)` to `"first-read open look"` (round 1 or a Deep whole-diff fresh look while fresh Neon hasn't reviewed the diff), matching `choose-reviewers` 8.32.1+ and `references/lineup.md`'s Gemini slot description, while keeping `SKILL.md` within the 20 KB / 3,000-word budget. Bumped `references/record.md`'s example `"gate"` to `"8.34.0"`.
+- **Tests (`tests/review-gate-test`):** added exact and sweep coverage for `cross_fallbacks()` across `scoped-fixup` and `rebase` looks with custom `--instance` overrides (full, partial, and swapped route IDs), Claude-first cross reviewers, and `--forbid-instance` exclusions across Codex, Claude, and Antigravity routes in both text and `--json` output, plus doc-alignment assertions for `first-read open look`.
+
 ## 8.33.0 (2026-12-19)
 
 - **One shared single-pass O(N) label scanner owned by `scripts/review-records` (`references/record.md`, `L-SU8E`):**

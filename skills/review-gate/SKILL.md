@@ -2,7 +2,7 @@
 name: review-gate
 description: Review a finished code change with independent reviewer agents before it merges. Pick a level (light, standard or deep) from what the diff touches, choose reviewers from other model families with fallbacks when a subscription is short, brief them neutrally, verify and tag every finding, fix what is real, and re-review only logic fixes while the review converges (five rounds at most). Use before an agent merges its own change, whenever a brief says to run the review gate, and when the user asks for an independent review of a change by other models.
 metadata:
-  version: 8.33.0
+  version: 8.34.0
 ---
 
 # Review Gate
@@ -37,7 +37,7 @@ scripts/choose-reviewers --author-family <claude|codex|gemini|other> --level <le
 It prints reviewers (target, focus, freshness, deadline), fallbacks, free order, cross reviewer and visual-look order; exit 3 is `no reviewer available`. Set state flags (`--help`) only from your brief, common file, `provider-usage` ([references/launching.md](references/launching.md#before-a-go-model-or-an-antigravity-reviewer)) and gate failures; rerun on changes. [references/lineup.md](references/lineup.md) states the matrix; follow it if they differ and note that in your handoff. Every lineup keeps:
 
 - **Models:** Claude (`Opus 5.5`, `Sonnet 5.5`), Codex (`GPT-6.2 Sol`), Gemini (`Gemini Helium`; `Gemini 4 Neon` on Deep's round 1) and a free pool (OpenCode's flash models, `Kimi K3.1 Pro (Go)`, `Claude Haiku 5.5`), at the reasoning levels in [references/lineup.md](references/lineup.md#the-models) (Helium: `high` as Light's reviewer, else `xhigh`, round 2+ re-reviews, rebase looks and tag replies at every level included; Neon: `xhigh`, or `high` in Helium's place later). Only models `reviewer-benchmark` measured and the owner approved review; Claude Fable 5.2 never does, and its changes count as Opus's.
-- **Other families:** every reviewer is from a family other than the author's, except the same-family reviewers the matrix names (a fresh agent, new with the brief alone, for the author's own model). Neon reviews a Gemini change only as a fresh round-1 open look at Deep; Helium never does.
+- **Other families:** every reviewer is from a family other than the author's, except the same-family reviewers the matrix names (a fresh agent, new with the brief alone, for the author's own model). Neon reviews a Gemini change only as a fresh first-read open look at Deep; Helium never does.
 - **States:** only your brief or the run's common file reserves Codex for Deep, never self-detection. A usage limit, excluded-instance misroute or second stall removes a model/bucket for the gate or run; one stall or active deadline timeout, for this round only. Claude tries its other bucket before counting as short.
 - **Instances (T3):** pass an explicit `providerInstanceId` on every launch, never one in the gate's effective exclusion set (what the owner's profile or the run's common file marks API-only or excludes, minus what your brief authorizes), and pass each to the script and `review-records` as `--forbid-instance`. With several instances of one provider, use only the one the profile or common file allows, passed to the script as `--instance` ([references/launching.md](references/launching.md#in-t3)).
 - **Time:** diff-sized deadlines; in T3, ~10m idle cancels and replaces (unless dropped below); two stalls in a run demote a model ([references/lineup.md](references/lineup.md#limits)).
