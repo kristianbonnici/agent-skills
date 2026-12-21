@@ -197,10 +197,14 @@ def use_run_tz(watch: dict) -> None:
 
 
 def clock(epoch: float, fmt: str = "%H:%M") -> str:
-    """An instant on the run's wall clock (watch.json's "timezone"), else this computer's own."""
-    if RUN_TZ is not None:
-        return datetime.fromtimestamp(epoch, RUN_TZ).strftime(fmt)
-    return time.strftime(fmt, time.localtime(epoch))
+    """An instant on the run's wall clock (watch.json's "timezone"), else this computer's own; "?" for one no clock
+    can show (a malformed year in a record)."""
+    try:
+        if RUN_TZ is not None:
+            return datetime.fromtimestamp(epoch, RUN_TZ).strftime(fmt)
+        return time.strftime(fmt, time.localtime(epoch))
+    except (ValueError, OverflowError, OSError):
+        return "?"
 
 
 def effective_now() -> float:
@@ -1196,39 +1200,51 @@ def near_limits(providers: dict, key_used: str, marks: dict, delivered: dict,
 
 
 def task_peer_week(task: dict):
-    """The peer primary week a task draws on (L-C8BB), from watch.json's "harness", "model" and "instance": Claude
-    Code's own subscription (claude.weekly) or Antigravity on a Gemini model (antigravity.gemini_models_weekly).
-    None for every other: Fable (its own week), the Claude API, Antigravity's Claude and GPT models (their own
-    claude_and_gpt_models_weekly), and the small plans (Codex, OpenCode Go, Copilot)."""
-    harness = str(task.get("harness") or "").strip().casefold()
-    model = str(task.get("model") or "").casefold()
-    instance = str(task.get("instance") or "").casefold()
-    if "fable" in model or re.search(r"\bapi\b|_api\b", f"{harness} {instance}"):
+    """The peer primary week a task draws on (L-C8BB), by run-watch's one rule for a task's weekly windows
+    (task_weekly_windows): claude.weekly or antigravity.gemini_models_weekly. None for every other: Fable (its own
+    week too), the Claude API, Antigravity's Claude and GPT models, the small plans, or when run-watch's rule can't
+    be read."""
+    try:
+        weeks = from_run_watch("task_weekly_windows")(task)
+    except OSError:
         return None
-    if harness in ("antigravity", "agy") or harness.startswith("antigravity"):
-        return None if re.search(r"claude|opus|sonnet|haiku|gpt", model) else "antigravity.gemini_models_weekly"
-    if harness in ("claude-code", "claude_code", "claudeagent", "claude"):
-        return "claude.weekly"
-    return None
+    if "claude.weekly_fable" in weeks:
+        return None
+    peers = [w for w in weeks if w in PEER_PRIMARY_WEEKS]
+    return peers[0] if len(peers) == 1 else None
 
 
-def peer_launch_cues(providers: dict, key_used: str, tasks: dict, running: list, sent: dict, now_ts: float) -> list:
+def peer_launch_cues(reading: dict, windows_state: dict, observed: dict, tasks: dict, running: list, sent: dict,
+                     now_ts: float) -> list:
     """L-C8BB: one advisory line for each running task launched on one peer primary week inside the other's final
-    24 hours while that one has at least 10% left to expire and its 5-hour window isn't 85% full; once per
-    (task, launched), kept in sent. Not when the launch's own week is in its final 24 hours too, nor for a task off
-    the peer primaries (task_peer_week). Advisory: the next launches go to the expiring week first."""
+    24 hours while that one has at least 10% left to expire and its 5-hour window, read and current, is under 85%;
+    once per (task, launched), kept in sent. Each week is the one near_limits accepted (windows_state: the newest
+    reading, never a stale sampler row, and known even when this reading left it out; none once expired), and its
+    5-hour window this reading's own unless an older row than one already seen (then nothing is said). Not when the
+    launch's own week is in its final 24 hours too, nor for a task off the peer primaries (task_peer_week). Advisory:
+    the next launches go to the expiring week first."""
     rtz = run_tz_module()
+    providers = reading.get("providers") if isinstance(reading.get("providers"), dict) else {}
+    key_used, obs_by_window = reading.get("used"), reading.get("obs") if isinstance(reading.get("obs"), dict) else {}
     weeks = {}
     for wkey, fkey in PEER_PRIMARY_WEEKS.items():
-        name, key = wkey.split(".", 1)
-        wins = (providers.get(name) or {}).get("windows") if isinstance(providers.get(name), dict) else None
-        wins = wins if isinstance(wins, dict) else {}
-        w = wins.get(key) if isinstance(wins.get(key), dict) else {}
-        f = wins.get(fkey.split(".", 1)[1]) if isinstance(wins.get(fkey.split(".", 1)[1]), dict) else {}
-        resets = w.get("resets_at") if isinstance(w.get("resets_at"), str) and w.get("resets_at") else None
-        resets_ts = parse_iso(resets) if resets else None
-        if finite_num(w.get(key_used)) and not (w.get("reset") or w.get("reset_since_observed")):
-            weeks[wkey] = (float(w[key_used]), resets_ts, f.get(key_used))
+        ws = windows_state.get(wkey) if isinstance(windows_state.get(wkey), dict) else None
+        resets = ws.get("resets_at") if ws and isinstance(ws.get("resets_at"), str) and ws.get("resets_at") else None
+        expired = ws.get("expired_resets_at") if ws and isinstance(ws.get("expired_resets_at"), str) else None
+        if not ws or not finite_num(ws.get("used")) or not resets or (expired and same_reset_window(expired, resets, weekly=True)):
+            continue
+        name, fname = fkey.split(".", 1)
+        wins = providers.get(name).get("windows") if isinstance(providers.get(name), dict) else None
+        f = wins.get(fname) if isinstance(wins, dict) and isinstance(wins.get(fname), dict) else None
+        five = None
+        if f is not None and not (finite_num(obs_by_window.get(fkey)) and finite_num(observed.get(fkey))
+                                  and obs_by_window[fkey] < observed[fkey]):
+            f_resets = parse_iso(f.get("resets_at")) if isinstance(f.get("resets_at"), str) else None
+            if f.get("reset") or f.get("reset_since_observed") or (f_resets is not None and f_resets <= now_ts):
+                five = 0.0   # the 5-hour window has reset since: its room is back
+            elif finite_num(f.get(key_used)):
+                five = float(f[key_used])
+        weeks[wkey] = (float(ws["used"]), parse_iso(resets), five)
 
     def final_day(wkey) -> bool:
         return wkey in weeks and weeks[wkey][1] is not None and 0 < weeks[wkey][1] - now_ts <= FINAL_DAY_S
@@ -1251,7 +1267,7 @@ def peer_launch_cues(providers: dict, key_used: str, tasks: dict, running: list,
             if other == own or not final_day(other):
                 continue
             used, resets_ts, five = weeks[other]
-            if 100 - used < PEER_LEFT_MIN or (finite_num(five) and five >= PEER_FIVE_HOUR_FULL):
+            if 100 - used < PEER_LEFT_MIN or five is None or five >= PEER_FIVE_HOUR_FULL:   # its 5-hour room, read
                 continue
             if not resets_ts - FINAL_DAY_S <= launched <= now_ts:
                 continue
@@ -1303,7 +1319,7 @@ def usage(run_dir: str, live: bool, marks: dict, delivered: dict, observed: dict
                         obs_by_window[f"{pname}.{wk}"] = win_obs
             line = windows_line(providers, "used_percent")
             if reading is not None and isinstance(providers, dict):
-                reading.update(providers=providers, used="used_percent")
+                reading.update(providers=providers, used="used_percent", obs=obs_by_window)
             limits = near_limits(providers, "used_percent", marks, delivered, observed, windows_state, obs_by_window, "live")
             if not line:
                 limits.append("usage: the live reading had no windows: read provider-usage yourself")
@@ -1383,7 +1399,7 @@ def usage(run_dir: str, live: bool, marks: dict, delivered: dict, observed: dict
         latest[pname] = entry
     line = windows_line(latest, "used")
     if reading is not None:
-        reading.update(providers=latest, used="used")
+        reading.update(providers=latest, used="used", obs=obs_by_window)
     return ((f"sampled {when}: " + line) if line else "usage: no sampler readings"), near_limits(latest, "used", marks, delivered, observed, windows_state, obs_by_window, "sampled")
 
 
@@ -1702,7 +1718,7 @@ RUN_WATCH_SHARED = ("MERGE_WINDOW_WAIT", "READY_REASONS", "canonical_ready_reaso
                     "WATCH_KEYS", "WATCH_KEY_HINTS", "USAGE_MARK_PROVIDERS", "USAGE_MARK_KEYS",
                     "USAGE_MARK_PROVIDER_ALIASES", "json_type", "watch_key_hint", "observed_usage_mark_keys",
                     "valid_usage_mark_keys", "usage_mark_hint", "usage_mark_faults", "watch_key_faults",
-                    "watch_key_lines")
+                    "task_weekly_windows", "watch_key_lines")
 _RUN_WATCH = {}
 
 
@@ -2100,7 +2116,7 @@ def main(argv):
         reading = {}
         usage_line, limits = usage(run_dir, live, marks, usage_delivered, usage_observed, usage_windows, fable and live, reading)
         if isinstance(reading.get("providers"), dict):
-            limits += peer_launch_cues(reading["providers"], reading["used"], tasks, running, peer_sent, effective_now())
+            limits += peer_launch_cues(reading, usage_windows, usage_observed, tasks, running, peer_sent, effective_now())
         bits.append(usage_line)
         summary = ". ".join(bits) + "."
         release = [l for l in (release_line(watch),) if l]

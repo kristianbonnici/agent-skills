@@ -1,5 +1,5 @@
 """The run's time zone, one owner (L-J4JR): how heartbeat, run-watch, run-costs and run-charts (and
-skill-evolution's audit-run, which loads this file by its path) read and write a run's times.
+any other skill's script that loads this file by its path) read and write a run's times.
 
 watch.json's optional "timezone" names the run's IANA zone ("Europe/Helsinki"), recorded in Prepare. With it,
 every time a script shows is that zone's wall clock, whatever zone the computer is in now (an owner who
@@ -14,6 +14,7 @@ Python 3.9 (macOS's /usr/bin/python3) and `python3 -I` both load it: callers loa
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime, timedelta
 
@@ -61,7 +62,7 @@ def parse_iso(text: str):
         return None
     try:
         return datetime.fromisoformat(normalize_iso(text))
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
 
@@ -71,11 +72,12 @@ def parse_iso_epoch(text: str, default_tz=None) -> float | None:
     moment = parse_iso(text)
     if moment is None:
         return None
-    if moment.tzinfo is None:
-        if default_tz is not None:
+    try:
+        if moment.tzinfo is None and default_tz is not None:
             return float(resolve_wall_epoch(moment, default_tz, exact=True))
         return moment.timestamp()
-    return moment.timestamp()
+    except (ValueError, OverflowError, OSError):   # a year this computer's clock can't hold
+        return None
 
 
 def _gap_start(dt_naive: datetime, tz) -> float | None:
@@ -87,7 +89,7 @@ def _gap_start(dt_naive: datetime, tz) -> float | None:
         return None
     if datetime.fromtimestamp(early, tz).replace(tzinfo=None) == dt_naive.replace(fold=0):
         return None   # a repeated (fall-back) hour: both readings exist
-    lo, hi = min(early, late), max(early, late)
+    lo, hi = math.floor(min(early, late)), math.ceil(max(early, late))   # whole seconds: the search always ends
     off_lo = datetime.fromtimestamp(lo, tz).utcoffset()
     while hi - lo > 1:   # the instant the offset changes, to the second
         mid = (lo + hi) // 2
@@ -119,12 +121,42 @@ def resolve_wall_epoch(dt_naive: datetime, tz, anchor_epoch: float | None = None
     return at if exact else int(at)
 
 
-def wall_of(moment: datetime, tz=None) -> datetime:
+def wall_of(moment: datetime, tz=None):
     """An aware time as the naive wall clock of tz (this computer's own zone when None), its fold kept so a
-    repeated hour's second pass still reads back as its own instant; a naive one as it is."""
+    repeated hour's second pass still reads back as its own instant; a naive one as it is. None when the
+    instant has no wall time there (a year past 9999 or before 1 once moved into tz: a malformed record)."""
     if moment.tzinfo is None:
         return moment
-    return (moment.astimezone(tz) if tz is not None else moment.astimezone()).replace(tzinfo=None)
+    try:
+        return (moment.astimezone(tz) if tz is not None else moment.astimezone()).replace(tzinfo=None)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def offset_changes(start_epoch: float, end_epoch: float, tz) -> list:
+    """Each instant in [start_epoch, end_epoch] where tz's offset from UTC changes (daylight saving), to the
+    second, with the offset after it in seconds: [(epoch, offset), ...], in order."""
+    out = []
+    try:
+        offset = lambda at: datetime.fromtimestamp(at, tz).utcoffset().total_seconds()
+        at, before = float(start_epoch), offset(start_epoch)
+        while at < end_epoch:
+            step = min(3600.0, end_epoch - at)
+            after = offset(at + step)
+            if after != before:
+                lo, hi = math.floor(at), math.ceil(at + step)   # whole seconds: the search always ends
+                while hi - lo > 1:
+                    mid = (lo + hi) // 2
+                    if offset(mid) == before:
+                        lo = mid
+                    else:
+                        hi = mid
+                out.append((hi, after))
+                before = after
+            at += step
+    except (ValueError, OverflowError, OSError):
+        pass
+    return out
 
 
 def format_epoch(epoch: float, fmt: str, tz=None) -> str:

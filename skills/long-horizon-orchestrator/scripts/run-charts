@@ -217,7 +217,8 @@ from xml.sax.saxutils import escape
 def load_run_tz():
     """scripts/_run_tz.py beside this script (L-J4JR: the run's time zone rules, one owner), loaded by its path so
     `python3 -I` finds it; a copy of this script alone gets a small stand-in: the declared zone through zoneinfo
-    (no spring-forward gap or repeated hour handling), and this computer's own zone without one."""
+    (no spring-forward gap, repeated hour or daylight-saving labels), and this computer's own zone without one (no
+    times.log offset inference): keep _run_tz.py beside a copy."""
     import importlib.util
     try:
         spec = importlib.util.spec_from_file_location("_lho_run_tz", Path(__file__).resolve().parent / "_run_tz.py")
@@ -245,10 +246,16 @@ def load_run_tz():
         except ValueError:
             return None
         return resolve_wall_epoch(moment, default_tz, exact=True) if default_tz is not None else moment.timestamp()
+
+    def wall_of(moment, tz=None):
+        try:
+            return moment if moment.tzinfo is None else (moment.astimezone(tz) if tz else moment.astimezone()).replace(tzinfo=None)
+        except (ValueError, OverflowError, OSError):
+            return None
     return SimpleNamespace(
         load_zone=load_zone, resolve_wall_epoch=resolve_wall_epoch, parse_iso_epoch=parse_iso_epoch,
         normalize_iso=lambda text: str(text).strip().replace("Z", "+00:00"),
-        wall_of=lambda m, tz=None: m if m.tzinfo is None else (m.astimezone(tz) if tz else m.astimezone()).replace(tzinfo=None),
+        wall_of=wall_of, offset_changes=lambda start, end, tz: [],
         format_epoch_iso=lambda e, tz=None, timespec="seconds": (datetime.fromtimestamp(e, tz) if tz else datetime.fromtimestamp(e).astimezone()).isoformat(timespec=timespec),
         wall_to_epoch_resolver=lambda marks, run_tz=None: (
             lambda dt, anchor_epoch=None: resolve_wall_epoch(dt, run_tz) if run_tz else int(dt.astimezone().timestamp())))
@@ -549,8 +556,9 @@ def summary(facts: dict, label: str = "Run time") -> str:
     text += "."
     worked = sum(min(int(t.get("worked_minutes", clock.minutes(t["launched"], t["ended"]))),
                      clock.minutes(t["launched"], t["ended"])) for t in tasks)
-    events = sorted([(clock.minutes(start, t["launched"]), 1) for t in tasks]
-                    + [(clock.minutes(start, t["ended"]), -1) for t in tasks])
+    # each end counted from its own launch, so one in a repeated hour after its launch stays after it
+    launches = [(clock.minutes(start, t["launched"]), t) for t in tasks]
+    events = sorted([(m, 1) for m, _ in launches] + [(m + clock.minutes(t["launched"], t["ended"]), -1) for m, t in launches])
     running = most = 0
     for _, step in events:  # an end at the same minute as a launch counts first
         running += step
@@ -735,9 +743,11 @@ def round_costs(costs: dict | None, n: int, end: str | None = None, clock: Clock
         return None
     if end and clock:
         try:
-            counted = RTZ.wall_of(datetime.fromisoformat(RTZ.normalize_iso(str(block.get("to")))).astimezone(), RUN_TZ)
+            # an instant on the run's clock (else this computer's); a naive one is on that clock already
+            to = str(block.get("to"))
+            counted = RTZ.wall_of(datetime.fromisoformat(RTZ.normalize_iso(to) if RUN_TZ is not None else to), RUN_TZ)
             counted = datetime.strptime(counted.strftime(clock.format), clock.format)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError, AttributeError):   # AttributeError: no wall time (wall_of's None)
             counted = None
         if counted is None or abs((counted - datetime.strptime(end, clock.format)).total_seconds()) > 120:
             print(f"run-charts: the costs file counts round {n} to {block.get('to')}, but the round ends at {end}: "
@@ -901,7 +911,10 @@ def expiry_time(value, zone=None):
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     zone = RUN_TZ if RUN_TZ is not None else zone
-    return (moment.astimezone(zone) if zone is not None else moment).replace(tzinfo=None)
+    try:
+        return (moment.astimezone(zone) if zone is not None else moment).replace(tzinfo=None)
+    except (ValueError, OverflowError):   # no wall time there (a malformed year): no expiry
+        return None
 
 
 def local_time(value, zone=None):
@@ -1102,10 +1115,17 @@ def usage_data(folder: Path, dated: bool, first, span: tuple[float, float] | Non
         days = [s.date() for s in stamps]
         day = max(set(days), key=days.count)
 
+    origin = axis_origin(first) if dated else None   # L-J4JR: map_data's axis, the time that passed on the run's clock
+    # an instant to compare two times by: on a run's clock a wall time and its fold (a repeated hour's two passes
+    # differ only in it), else the wall time itself, as before 5.59.0
+    instant = (lambda d: RTZ.resolve_wall_epoch(d, RUN_TZ, exact=True)) if RUN_TZ is not None else (lambda d: d)
+
     def minute(moment):
         if moment is None:
             return None
         if dated:
+            if origin is not None:
+                return (RTZ.resolve_wall_epoch(moment, RUN_TZ, exact=True) - origin) / 60
             return (moment - first.replace(hour=0, minute=0, second=0)).total_seconds() / 60
         return moment.hour * 60 + moment.minute + moment.second / 60 if moment.date() == day else None
 
@@ -1158,7 +1178,8 @@ def usage_data(folder: Path, dated: bool, first, span: tuple[float, float] | Non
         if m is None or not (t0 - 10 <= m <= end + 10):
             continue
         try:
-            zone = datetime.fromisoformat(RTZ.normalize_iso(record["t"])).tzinfo
+            zone = datetime.fromisoformat(RTZ.normalize_iso(record["t"]) if RUN_TZ is not None
+                                          else record["t"].replace("Z", "+00:00")).tzinfo
         except ValueError:
             continue
         providers_now = record.get("providers")
@@ -1174,7 +1195,7 @@ def usage_data(folder: Path, dated: bool, first, span: tuple[float, float] | Non
                         ends = expiry_time(credit.get("expires"), zone)
                         ends_at = minute(ends)
                         if ends is not None and ends_at is None:   # on another day than the run's clock times show: far off, or long past
-                            ends_at = math.inf if ends > moment else -math.inf
+                            ends_at = math.inf if instant(ends) > instant(moment) else -math.inf
                         held = credit.get("left_usd")
                         own = credit.get("spent_usd")   # what provider-usage charged to this grant since the Console reading
                         if ends_at is not None and is_number(held) and held >= 0:
@@ -1190,7 +1211,8 @@ def usage_data(folder: Path, dated: bool, first, span: tuple[float, float] | Non
             if not isinstance(p, dict) or not isinstance(p.get("windows"), dict):
                 continue
             try:  # a cached reading older than one already taken is a harness log that went stale: left out
-                seen_at = datetime.fromisoformat(RTZ.normalize_iso(str(p.get("observed_at"))))
+                seen_at = datetime.fromisoformat(RTZ.normalize_iso(str(p.get("observed_at"))) if RUN_TZ is not None
+                                                 else str(p.get("observed_at")).replace("Z", "+00:00"))
                 seen_at = seen_at if seen_at.tzinfo else seen_at.replace(tzinfo=zone)
             except ValueError:
                 seen_at = None
@@ -1204,7 +1226,7 @@ def usage_data(folder: Path, dated: bool, first, span: tuple[float, float] | Non
                 resets = local_time(w.get("resets_at"), zone)
                 # A window that has reset since it was read says nothing about its use now: kept as a
                 # reset only, with no value, until a reading from after the reset comes.
-                over = bool(w.get("reset")) or (resets is not None and resets <= moment)
+                over = bool(w.get("reset")) or (resets is not None and instant(resets) <= instant(moment))
                 found.setdefault(name, {"plan": p.get("plan"), "windows": {}})["windows"].setdefault(key, []).append(
                     (m, float(w["used"]), minute(resets), over))
     providers = []
@@ -1567,7 +1589,40 @@ def mac_sentence(peaks: dict | None, subject: str, place: str) -> str:
     return sentence
 
 
+AXIS_SHIFT: list = []   # [[axis minute, minutes the run's wall clock is ahead of the axis from it]]; map_data sets it
+
+
+def axis_origin(first: datetime | None) -> float | None:
+    """L-J4JR: minute 0 of the axes as epoch seconds when they count the time that passed (a dated run with a time
+    zone): the run's first day's midnight on its clock. None otherwise: the axes are the wall clock's own minutes,
+    as before 5.59.0."""
+    if RUN_TZ is None or first is None:
+        return None
+    return float(RTZ.resolve_wall_epoch(first.replace(hour=0, minute=0, second=0, microsecond=0), RUN_TZ, exact=True))
+
+
+def axis_shift(origin: float | None, last_minute: float) -> list:
+    """The daylight-saving changes on an elapsed-time axis, up to two days past last_minute: [[axis minute, minutes
+    the run's wall clock is ahead of the axis from there]], so labels (clock_text, the page's clock) read the wall
+    clock. Empty on a wall-clock axis."""
+    if origin is None:
+        return []
+    base = datetime.fromtimestamp(origin, RUN_TZ).utcoffset().total_seconds()
+    return [[round((at - origin) / 60, 2), round((offset - base) / 60)]
+            for at, offset in RTZ.offset_changes(origin, origin + (max(0.0, last_minute) + 2 * 1440) * 60, RUN_TZ)]
+
+
+def wall_minute(m: float) -> float:
+    """An axis minute as the minute of the run's wall clock (they differ after a daylight-saving change)."""
+    shift = 0
+    for at, by in AXIS_SHIFT:
+        if m >= at:
+            shift = by
+    return m + shift
+
+
 def clock_text(m: float) -> str:
+    m = wall_minute(m)
     return f"{int(m // 60) % 24:02d}:{int(m % 60):02d}"
 
 
@@ -2365,9 +2420,9 @@ def parse_iso_dt(value: str) -> datetime | None:
     and HH:MM are the facts' own), and a naive time is left for the resolver to read in it."""
     try:
         moment = datetime.fromisoformat(RTZ.normalize_iso(value) if RUN_TZ is not None else value.strip().replace("Z", "+00:00"))
-    except ValueError:
+        return moment.astimezone(RUN_TZ) if RUN_TZ is not None and moment.tzinfo is not None else moment
+    except (ValueError, OverflowError):   # unreadable, or no wall time on the run's clock (a malformed year)
         return None
-    return moment.astimezone(RUN_TZ) if RUN_TZ is not None and moment.tzinfo is not None else moment
 
 
 def _wall_to_epoch_resolver(tz_marks: list[datetime]):
@@ -3184,11 +3239,20 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
     values = times_of(facts) + turn_times
     clock = Clock(values)
     first = min((datetime.strptime(v, clock.format) for v in values), default=None) if clock.dated else None
+    last = max((datetime.strptime(v, clock.format) for v in values), default=None) if clock.dated else None
+    origin = axis_origin(first)
+    global AXIS_SHIFT
+    AXIS_SHIFT = axis_shift(origin, (last - first.replace(hour=0, minute=0)).total_seconds() / 60 if first and last else 0.0)
 
-    def minute(value):
+    def minute(value, after=None):
+        """A facts time on the axes; after, the minute its span began, so an end in a repeated hour comes after it."""
         if not value:
             return None
         if clock.dated:
+            if origin is not None:   # the time that passed since minute 0, on the run's clock
+                anchor = origin + after * 60 if after is not None else None
+                at = RTZ.resolve_wall_epoch(datetime.strptime(value, clock.format), RUN_TZ, anchor, exact=True)
+                return int((at - origin) // 60)
             return int((datetime.strptime(value, clock.format) - first.replace(hour=0, minute=0)).total_seconds() // 60)
         hours, minutes = value.split(":")
         return int(hours) * 60 + int(minutes)
@@ -3281,12 +3345,13 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
         return out
 
     def turns(item) -> list[list[int]]:
-        return [[minute(a), minute(b)] for a, b in item.get("turns") or []]
+        return [[minute(a), minute(b, minute(a))] for a, b in item.get("turns") or []]
 
     ids = [t["id"] for t in facts["tasks"]]
     pauses = []
     for p in facts.get("pauses", []):
-        start, end = minute(p["start"]), minute(p["end"])
+        start = minute(p["start"])
+        end = minute(p["end"], start)
         named = [i for i in re.findall(r"[A-Za-z0-9_-]+", p.get("which", "")) if i in ids]
         if not named:  # every task running then
             named = [t["id"] for t in timed(facts["tasks"]) if minute(t["launched"]) < end and minute(t["ended"]) > start]
@@ -3295,7 +3360,7 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
     # a sleep still open ends with the run, or, in a run still going, at the latest time the facts give
     known = values + [t[k] for t in facts["tasks"] for k in ("launched", "ended") if t.get(k)]
     open_end = minute(run.get("end")) if run.get("end") else max((minute(v) for v in known), default=None)
-    asleep = [{"start": minute(z["start"]), "end": minute(z.get("end")) if z.get("end") else open_end, "reason": z.get("reason", "")}
+    asleep = [{"start": minute(z["start"]), "end": minute(z.get("end"), minute(z["start"])) if z.get("end") else open_end, "reason": z.get("reason", "")}
               for z in facts.get("asleep") or []]
     asleep = [z for z in asleep if z["end"] is not None]
 
@@ -3310,7 +3375,7 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
     rounds = []
     for n, rd in enumerate(facts.get("rounds") or [], 1):
         rounds.append({"n": int(rd.get("n") or n), "title": rd.get("title", ""), "cause": rd.get("cause", ""),
-                       "when": when(rd.get("start"), rd.get("end")), "start": minute(rd.get("start")), "end": minute(rd.get("end")),
+                       "when": when(rd.get("start"), rd.get("end")), "start": minute(rd.get("start")), "end": minute(rd.get("end"), minute(rd.get("start"))),
                        "base": rd.get("base", ""), "head": rd.get("head", ""), "headNote": rd.get("head_note", ""),
                        "last": rd.get("last", n == len(facts["rounds"]))})
 
@@ -3318,7 +3383,8 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
     round_of, later = merges["round_of"], merges["later"]
     tasks = []
     for t in facts["tasks"]:
-        launched, ended = minute(t.get("launched")), minute(t.get("ended"))
+        launched = minute(t.get("launched"))
+        ended = minute(t.get("ended"), launched)
         worked = t.get("worked_minutes")
         if worked is not None and launched is not None and ended is not None:
             worked = min(int(worked), ended - launched)
@@ -3374,6 +3440,8 @@ def map_data(facts: dict, base: Path, costs=_UNSET, efficiency=_UNSET, usage_spa
             "day0": first.isoweekday() % 7 if first else None,   # minute 0's weekday (0 Sunday), which names days on the axes
             "orch": orch, "pauses": pauses, "tasks": tasks, "files": inline, "rounds": rounds, "asleep": asleep,
             "turns_missing": any(not t.get("turns") for t in timed(facts["tasks"]))}
+    if AXIS_SHIFT:   # a daylight-saving change on an elapsed-time axis: the page's labels read the wall clock
+        data["wall_shift"] = AXIS_SHIFT
     if efficiency is _UNSET:
         efficiency = efficiency_data(facts, base, None, costs)
     if efficiency:
