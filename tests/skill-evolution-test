@@ -19,7 +19,9 @@
 #    captures/), late/missing usage sampling and stray root usage files, leftover >100 MB scratch/
 #    on merged tasks (respecting KEEP, hardlinks, symlinks, FIFOs and unreadable dirs), finish-phase
 #    tails, multi-round --round scoping and Latest-vs-Earlier grouping, longest-wait sanity, nested
-#    remote records, depth-limit reporting, malformed records, symlink/FIFO safety, and CLI exit codes.
+#    remote records, depth-limit reporting, malformed records, symlink/FIFO safety, CLI exit codes, the
+#    run's time zone (travel, daylight-saving changes, run-charts parity, a standalone copy, runs without one),
+#    stopped-gate leave-on-branch tasks, and disjoint unmerged / replaced-attempt spend.
 set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -4657,5 +4659,364 @@ for label in (
     assert rkey(label) == rr_mod["reviewer_key"](label), (label[:40], rkey(label), rr_mod["reviewer_key"](label))
     assert norm(label) == rr_mod["normalize_author_model"](label), (label[:40], norm(label), rr_mod["normalize_author_model"](label))
     assert reff(label) == rr_mod["parse_label"](label).effort, (label[:40], reff(label), rr_mod["parse_label"](label).effort)
+
+# 44. L-J4JR: audit-run reads every naive time on watch.json's "timezone" (sibling long-horizon-orchestrator
+# scripts/_run_tz.py, one owner), whatever zone this computer is in, resolves facts.json's dated times once with
+# run-charts' anchors (same epochs), and keeps a run without one as it was.
+skills_dir = Path(script).resolve().parents[2]
+run_charts_script = skills_dir / "long-horizon-orchestrator" / "scripts" / "run-charts"
+tz_pythons = [sys.executable]
+sys_py = Path("/usr/bin/python3")
+if sys_py.is_file() and os.path.realpath(str(sys_py)) != os.path.realpath(sys.executable):
+    probe = subprocess.run([str(sys_py), "-I", "-c", "import sys, zoneinfo; print(sys.version_info >= (3, 9))"],
+                           capture_output=True, text=True, timeout=60)
+    if probe.returncode == 0 and probe.stdout.strip() == "True":
+        tz_pythons.append(str(sys_py))   # macOS's own Python 3.9
+
+
+def audit_tz(run, tz, *extra, py=None, scr=None):
+    res = subprocess.run([py or sys.executable, "-I", str(scr or script), str(run), "--json", *extra],
+                         capture_output=True, text=True, timeout=60, env=dict(os.environ, TZ=tz))
+    assert res.returncode == 0, (run, tz, py, res.stderr)
+    return json.loads(res.stdout)
+
+
+def reasons_of(data):
+    return sorted(a["details"].get("reason") or a["category"] for a in data["anomalies"])
+
+
+def timing_of(data):
+    """The anomalies a time reading decides: wall clock, finish phase, longest wait and usage sampling."""
+    keep = {"single_task_wall_clock_outlier", "longest_wait_sanity", "late_usage_sampling", "missing_usage_sampling"}
+    return sorted((a["category"], a["subject"], a["message"]) for a in data["anomalies"]
+                  if a["category"] == "finish-phase-tail" or a["details"].get("reason") in keep)
+
+
+def tz_run(name, facts, times_log, timezone=..., summary=None, samples=None):
+    run = work / name
+    write_json(run / "facts.json", facts)
+    watch = {"started": "2026-01-01T00:00:00+02:00", "finished": "2026-12-31T00:00:00+02:00",
+             "tasks": {t["id"]: {"status": t.get("status", "merged")} for t in facts["tasks"]}}
+    if timezone is not ...:
+        watch["timezone"] = timezone
+    write_json(run / "watch.json", watch)
+    for t in facts["tasks"]:
+        write_json(run / t["id"] / "review" / "review.json", base_review())
+    write_text(run / "times.log", "".join(line + "\n" for line in times_log))
+    if summary is not None:
+        write_text(run / "report" / "summary.txt", f"Efficiency: reviews 20% of cost | {summary}\n")
+    if samples is not None:
+        write_text(run / "usage" / "providers.jsonl", "".join(
+            json.dumps({"t": at, "providers": {"claude": {"windows": {"5h": {"used": 10}}}}}) + "\n" for at in samples))
+    return run
+
+
+# 44a. Mid-run travel: a Europe/Helsinki run whose times.log mixes +02:00 (before) and +11:00 (after the owner
+# flew to Sydney), audited from Sydney and Los Angeles: the times.log sleep explains the 1h 30m wait, no task is
+# a wall-clock outlier, no finish-phase tail, and usage times show on the run's clock (late at 10:30, from 10:00).
+travel_facts = {
+    "run": {"start": "2026-12-10 10:00", "end": "2026-12-10 14:00"},
+    "tasks": [{"id": tid, "name": tid, "status": "merged", "launched": "2026-12-10 10:05", "ended": f"2026-12-10 {end}"}
+              for tid, end in (("TA", "13:50"), ("TB", "13:52"), ("TC", "13:57"))],
+}
+travel_log = ["report TA 2026-12-10T10:30:00+02:00",
+              "slept 2026-12-10T20:00:00+11:00 2026-12-10T21:30:00+11:00 (Software Sleep)",
+              "merged TA 2026-12-10T22:50:00+11:00", "merged TB 2026-12-10T22:52:00+11:00",
+              "merged TC 2026-12-10T22:57:00+11:00"]
+travel_samples = ["2026-12-10T10:30:00+02:00", "2026-12-10T10:45:00+02:00"] + [
+    f"2026-12-10T{h:02d}:{m:02d}:00+11:00" for h in range(20, 23) for m in (0, 15, 30, 45)]
+travel = tz_run("tz-travel-run", travel_facts, travel_log, "Europe/Helsinki",
+                summary="longest wait 1h 30m", samples=travel_samples)
+for py in tz_pythons:
+    for tz in ("Australia/Sydney", "America/Los_Angeles", "Europe/Helsinki", "UTC"):
+        got = audit_tz(travel, tz, py=py)
+        late = [a for a in got["anomalies"] if a["details"].get("reason") == "late_usage_sampling"]
+        assert [r for r in timing_of(got) if "usage sampling" not in r[1]] == [], (py, tz, got["anomalies"])
+        assert len(late) == 1 and late[0]["details"]["scope_start"] == "10:00" and late[0]["details"]["first_sample"] == "10:30" \
+            and late[0]["details"]["scope_end"] == "14:00", (py, tz, late)
+        assert not any("timezone" in g or "_run_tz.py" in g for g in got["coverage_gaps"]), (py, tz, got["coverage_gaps"])
+
+# 44b. Every mark after the flight (+11:00 only): without "timezone" (a run from before 1.22.0) the times are read
+# as before (this computer's zone where it matches times.log's offsets, else those offsets), so the sleep falls
+# outside the run and the 1h 30m wait looks unexplained; with it, the run is clean from every zone.
+sydney_log = travel_log[1:]
+sydney_samples = ["2026-12-10T19:05:00+11:00"] + [s for s in travel_samples if s.endswith("+11:00")]   # from 10:05
+legacy_syd = tz_run("tz-sydney-legacy-run", travel_facts, sydney_log, summary="longest wait 1h 30m", samples=sydney_samples)
+zoned_syd = tz_run("tz-sydney-zoned-run", travel_facts, sydney_log, "Europe/Helsinki",
+                   summary="longest wait 1h 30m", samples=sydney_samples)
+for tz in ("Australia/Sydney", "America/Los_Angeles", "Europe/Helsinki"):
+    assert "longest_wait_sanity" in reasons_of(audit_tz(legacy_syd, tz)), tz
+    got = audit_tz(zoned_syd, tz)
+    assert timing_of(got) == [], (tz, got["anomalies"])
+
+# 44c. Unknown or malformed "timezone": a coverage note, read as a run without one (same anomalies), no crash.
+for bad in ("Mars/Olympus_Mons", 5, "", " Europe/Helsinki", "../../etc/passwd"):
+    bad_run = tz_run("tz-bad-zone-run", travel_facts, sydney_log, bad, summary="longest wait 1h 30m", samples=sydney_samples)
+    for tz in ("Australia/Sydney", "Europe/Helsinki"):
+        got, legacy = audit_tz(bad_run, tz), audit_tz(legacy_syd, tz)
+        assert [g for g in got["coverage_gaps"] if "timezone" in g and "unknown here" in g], (bad, got["coverage_gaps"])
+        assert timing_of(got) == timing_of(legacy), (bad, tz)
+
+# 44d. Autumn daylight-saving end (Helsinki 2026-10-25, 04:00 EEST -> 03:00 EET: the 03:xx hour twice). A task
+# launched at 03:45 (first pass) that ended at 03:30 ended in the second pass; its 03:50-03:20 pause is 30 minutes
+# and the run's 03:33 end comes after them: no finish-phase tail (read with no zone, the run ends at its first
+# 03:33, 8 minutes after task TC, and is flagged).
+autumn_facts = {
+    "run": {"start": "2026-10-25 02:30", "end": "2026-10-25 03:33"},
+    "pauses": [{"start": "2026-10-25 03:50", "end": "2026-10-25 03:20", "reason": "quota", "which": "TA"}],
+    "tasks": [
+        {"id": "TA", "name": "TA", "status": "merged", "launched": "2026-10-25 03:45", "ended": "2026-10-25 03:30"},
+        {"id": "TB", "name": "TB", "status": "merged", "launched": "2026-10-25 02:35", "ended": "2026-10-25 03:20"},
+        {"id": "TC", "name": "TC", "status": "merged", "launched": "2026-10-25 02:40", "ended": "2026-10-25 03:25"},
+    ],
+}
+autumn_log = ["merged TB 2026-10-25T03:20:00+03:00", "merged TC 2026-10-25T03:25:00+03:00",
+              "merged TA 2026-10-25T03:30:00+02:00"]
+autumn = tz_run("tz-autumn-run", autumn_facts, autumn_log, "Europe/Helsinki")
+autumn_legacy = tz_run("tz-autumn-legacy-run", autumn_facts, autumn_log)
+for py in tz_pythons:
+    for tz in ("Europe/Helsinki", "Australia/Sydney", "America/Los_Angeles"):
+        assert timing_of(audit_tz(autumn, tz, py=py)) == [], (py, tz)
+assert [r[0] for r in timing_of(audit_tz(autumn_legacy, "Europe/Helsinki"))] == ["finish-phase-tail"]
+
+# 44e. Spring-forward gap (Helsinki 2026-03-29, 03:00 -> 04:00): a launch at 03:30, which no clock showed, is
+# the gap's end (04:00), so TA's 25 minutes stay in order and nothing is flagged.
+spring_facts = {
+    "run": {"start": "2026-03-29 02:30", "end": "2026-03-29 04:30"},
+    "tasks": [
+        {"id": "TA", "name": "TA", "status": "merged", "launched": "2026-03-29 03:30", "ended": "2026-03-29 04:25"},
+        {"id": "TB", "name": "TB", "status": "merged", "launched": "2026-03-29 02:35", "ended": "2026-03-29 04:20"},
+        {"id": "TC", "name": "TC", "status": "merged", "launched": "2026-03-29 02:40", "ended": "2026-03-29 04:25"},
+    ],
+}
+spring = tz_run("tz-spring-run", spring_facts, ["merged TA 2026-03-29T04:25:00+03:00",
+                                                "merged TB 2026-03-29T04:20:00+03:00",
+                                                "merged TC 2026-03-29T04:25:00+03:00"], "Europe/Helsinki")
+for tz in ("Europe/Helsinki", "Australia/Sydney", "America/Los_Angeles"):
+    assert timing_of(audit_tz(spring, tz)) == [], tz
+
+# 44f. Exact epoch parity with run-charts: every facts time (run, pauses named and run-wide, asleep, rounds, tasks
+# with and without "round", turns) across the autumn repeated hour and the spring gap, from three zones and on
+# macOS's own Python 3.9.
+parity_code = r'''
+import json, runpy, sys
+from datetime import datetime
+from pathlib import Path
+rc = runpy.run_path(sys.argv[1], run_name="rc_parity")
+ar = runpy.run_path(sys.argv[2], run_name="ar_parity")
+run_dir = Path(sys.argv[3])
+facts = json.loads((run_dir / "facts.json").read_text())
+rc["use_run_tz"](run_dir)
+on_clock = rc["on_chart_clock"]
+charted = on_clock(json.loads(json.dumps(facts)))
+chart_tz = on_clock.__globals__["CHART_TZ"]
+zone = ar["RTZ"].load_zone("Europe/Helsinki")
+assert not getattr(ar["RTZ"], "standalone", True)
+anchored = ar["facts_on_run_clock"](facts, zone)
+to_epoch, _ = ar["build_facts_time_parser"]([], zone)
+
+def walk(f, read):
+    out = []
+    for key in ("start", "end"):
+        out.append(read(f["run"].get(key)))
+    for group in ("pauses", "asleep", "rounds"):
+        for item in f.get(group) or []:
+            out += [read(item.get("start")), read(item.get("end"))]
+    for t in f["tasks"]:
+        out += [read(t.get("launched")), read(t.get("ended"))]
+        out += [read(v) for turn in t.get("turns") or [] for v in turn]
+    out += [read(v) for turn in f["run"].get("turns") or [] for v in turn]
+    return out
+
+rc_read = lambda v: None if not v else int(datetime.strptime(v, "%Y-%m-%d %H:%M").replace(tzinfo=chart_tz).timestamp())
+print(json.dumps({"rc": walk(charted, rc_read), "ar": walk(anchored, lambda v: to_epoch(v) if v else None)}))
+'''
+parity_autumn = {
+    "run": {"start": "2026-10-25 02:30", "end": "2026-10-25 03:40", "turns": [["2026-10-25 02:30", "2026-10-25 03:50"]]},
+    "pauses": [
+        {"start": "2026-10-25 03:50", "end": "2026-10-25 03:20", "reason": "quota", "which": "all tasks"},
+        {"start": "2026-10-25 03:40", "end": "2026-10-25 03:05", "reason": "quota", "which": "PA"},
+        {"start": "2026-10-25 03:10", "end": "2026-10-25 03:15", "reason": "quota", "which": "PB"},
+    ],
+    "asleep": [{"start": "2026-10-25 03:55", "end": "2026-10-25 03:02"}, {"start": "2026-10-25 03:04", "end": "2026-10-25 03:06"}],
+    "rounds": [{"n": 1, "title": "R1", "start": "2026-10-25 02:30", "end": "2026-10-25 03:58"},
+               {"n": 2, "title": "R2", "start": "2026-10-25 03:01", "end": "2026-10-25 03:09"}],
+    "tasks": [
+        {"id": "PA", "name": "PA", "status": "merged", "round": 1, "launched": "2026-10-25 03:45", "ended": "2026-10-25 03:30",
+         "turns": [["2026-10-25 03:45", "2026-10-25 03:55"], ["2026-10-25 03:05", "2026-10-25 03:25"]]},
+        {"id": "PB", "name": "PB", "status": "merged", "round": 2, "launched": "2026-10-25 03:00", "ended": "2026-10-25 03:08"},
+        {"id": "PC", "name": "PC", "status": "merged", "launched": "2026-10-25 02:35", "ended": "2026-10-25 03:20"},
+    ],
+}
+parity_spring = {
+    "run": {"start": "2026-03-29 02:30", "end": "2026-03-29 04:30"},
+    "pauses": [{"start": "2026-03-29 02:55", "end": "2026-03-29 03:30", "reason": "quota", "which": "all tasks"}],
+    "tasks": [{"id": "SA", "name": "SA", "status": "merged", "launched": "2026-03-29 03:15", "ended": "2026-03-29 03:45",
+               "turns": [["2026-03-29 03:15", "2026-03-29 04:10"]]}],
+}
+for name, pf, second_pass in (("tz-parity-autumn", parity_autumn, True), ("tz-parity-spring", parity_spring, False)):
+    prun = tz_run(name, pf, [], "Europe/Helsinki")
+    for py in tz_pythons:
+        for tz in ("Australia/Sydney", "America/Los_Angeles", "Europe/Helsinki"):
+            res = subprocess.run([py, "-I", "-c", parity_code, str(run_charts_script), script, str(prun)],
+                                 capture_output=True, text=True, timeout=60, env=dict(os.environ, TZ=tz))
+            assert res.returncode == 0, (name, py, tz, res.stderr)
+            both = json.loads(res.stdout)
+            assert both["rc"] == both["ar"] and None not in both["ar"], (name, py, tz, both)
+    if second_pass:
+        # PA's end (03:30) is its second pass: 01:30Z; the run's 03:40 end comes after every time before it.
+        pa_end = both["ar"][2 + 2 * 3 + 2 * 2 + 2 * 2 + 1]
+        assert pa_end == 1792891800, pa_end
+        assert both["ar"][1] == max(v for v in both["ar"] if v is not None), both["ar"]
+    else:
+        # A wall time in the gap is the gap's end (04:00 EEST, 01:00Z).
+        assert both["ar"][3] == 1774746000 and both["ar"][4] == 1774746000, both["ar"]
+
+# 44g. A copy of audit-run alone (no sibling _run_tz.py), under python3 -I: the stand-in reads the run's zone the
+# same way (repeated hour, gap, travel); with no "timezone" and times.log offsets this computer's zone doesn't
+# share, it names the lost offset inference as a coverage gap instead of guessing.
+lone_dir = work / "standalone-tz" / "scripts"
+lone_dir.mkdir(parents=True, exist_ok=True)
+lone_script = lone_dir / "audit-run"
+lone_script.write_bytes(Path(script).read_bytes())
+for run in (travel, zoned_syd, autumn, spring):
+    for py in tz_pythons:
+        for tz in ("America/Los_Angeles", "Australia/Sydney"):
+            assert timing_of(audit_tz(run, tz, py=py, scr=lone_script)) == timing_of(audit_tz(run, tz, py=py)), (run, py, tz)
+lone_gap = [g for g in audit_tz(legacy_syd, "Europe/Helsinki", scr=lone_script)["coverage_gaps"] if "_run_tz.py unavailable" in g]
+assert len(lone_gap) == 1, lone_gap
+assert not [g for g in audit_tz(zoned_syd, "Europe/Helsinki", scr=lone_script)["coverage_gaps"] if "_run_tz.py" in g]
+assert not [g for g in audit_tz(legacy_syd, "Europe/Helsinki")["coverage_gaps"] if "_run_tz.py" in g]
+
+# 44h. --totals reads each run on its own zone in one process (worked minutes across the autumn repeated hour:
+# TA's 03:45 -> 03:30 turn is 45 minutes, never negative or dropped).
+tz_totals_root = work / "tz-totals-runs"
+tzt = tz_totals_root / "autumn-20261025-0230"
+write_json(tzt / "facts.json", {
+    "run": {"start": "2026-10-25 02:30", "end": "2026-10-25 03:33"},
+    "tasks": [{"id": "TA", "name": "TA", "status": "merged", "agent": "claude-opus-5-5",
+               "launched": "2026-10-25 03:45", "ended": "2026-10-25 03:30",
+               "turns": [["2026-10-25 03:45", "2026-10-25 03:30"]]}],
+})
+write_json(tzt / "watch.json", {"finished": "2026-10-25T03:33:00+02:00", "timezone": "Europe/Helsinki",
+                                "tasks": {"TA": {"status": "merged"}}})
+write_json(tzt / "TA" / "review" / "review.json", base_review())
+for tz in ("Australia/Sydney", "America/Los_Angeles"):
+    tot = run_totals("--runs-dir", str(tz_totals_root), "--json", env_override={"TZ": tz})
+    assert tot.returncode == 0, tot.stderr
+    rows = json.loads(tot.stdout)["by_model_level"]
+    assert [r["median_worked_minutes"] for r in rows] == [45.0], (tz, rows)
+
+
+# 45. L-YFWL: a "ready" task left on its branch is exempt from unmerged spend only when its own reason says so
+# (or it gives none under a run-wide "leave on branch") and its gate didn't end without passing; replaced attempts
+# of merged tasks that needed a stopped gate or rework are reported beside unmerged spend, never inside it.
+def yf_run(name, tasks, owners, gates=(), run_extra=None, costs_extra=None, root=None):
+    run = (root or work) / name
+    write_json(run / "facts.json", {"run": {"start": "2026-12-15 01:00", "end": "2026-12-15 03:00", **(run_extra or {})},
+                                    "tasks": tasks})
+    write_json(run / "watch.json", {"started": "2026-12-15T01:00:00+02:00", "finished": "2026-12-15T03:00:00+02:00",
+                                    "tasks": {t["id"]: {"status": t.get("status", "merged")} for t in tasks}})
+    task_usd = sum(owners.values())
+    totals = {
+        "total": task_usd + 10.0,
+        "by_role": {"orchestrator": 10.0, "task": task_usd, "reviewer": 0.0},
+        "owners": {oid: {"total": usd, "roles": {"task": usd}, "incomplete": []} for oid, usd in owners.items()},
+        "incomplete": {}, "computers_missing": {}, "malformed": 0, "orchestrator_counted": True,
+        "threads_not_counted": {},
+    }
+    totals.update(costs_extra or {})
+    write_json(run / "report" / "costs.json", {"totals": totals})
+    for task, folder, result in gates:
+        write_json(run / task / folder / "review.json", base_review(result=result))
+    return run
+
+
+def cost_anoms(run, *extra):
+    data = json.loads(run_audit(run, "--json", *extra).stdout)
+    return {a["details"]["reason"]: a for a in data["anomalies"]
+            if a["details"].get("reason") in ("unmerged_task_spend", "unmerged_and_rework_spend")}
+
+
+merged = lambda tid: {"id": tid, "name": tid, "status": "merged"}
+ready = lambda tid, reason=None: {"id": tid, "name": tid, "status": "ready", **({"ready_reason": reason} if reason else {})}
+yf_gates = [("M1", "review", "passed"), ("M2", "review", "passed")]
+
+# 45a. "leave on branch" whose gate stopped (no passed gate): counted, named as such; with a passed gate, or no
+# gate at all (a read-only task), still exempt. Nothing replaced, so no combined finding.
+for result in ("stopped", "no reviewer"):
+    stopped_lob = yf_run(f"yfwl-lob-{result.replace(' ', '-')}", [merged("M1"), merged("M2"), ready("L1", "leave on branch")],
+                         {"M1": 30.0, "M2": 30.0, "L1": 30.0}, yf_gates + [("L1", "review", result)])
+    got = cost_anoms(stopped_lob)
+    assert set(got) == {"unmerged_task_spend"}, (result, got)
+    assert got["unmerged_task_spend"]["details"]["tasks"] == [{"task": "L1", "status": "ready", "usd": 30.0, "gate_not_passed": True}], got
+    assert "L1 $30.00 (ready, gate not passed)" in got["unmerged_task_spend"]["message"], got
+passed_lob = yf_run("yfwl-lob-passed", [merged("M1"), merged("M2"), ready("L1", "leave on branch")],
+                    {"M1": 30.0, "M2": 30.0, "L1": 30.0}, yf_gates + [("L1", "review", "stopped"), ("L1", "review-2", "passed")])
+assert cost_anoms(passed_lob) == {}, cost_anoms(passed_lob)
+nogate_lob = yf_run("yfwl-lob-nogate", [merged("M1"), merged("M2"), ready("L1", "leave on branch")],
+                    {"M1": 30.0, "M2": 30.0, "L1": 30.0}, yf_gates)
+assert cost_anoms(nogate_lob) == {}, cost_anoms(nogate_lob)
+
+# 45b. A run-wide "leave on branch" never overrides a task's own failure reason; a task with no reason follows it.
+run_lob = yf_run("yfwl-run-lob", [merged("M1"), ready("R1", "review didn't converge"), ready("R2"), ready("R3", "no reviewer available")],
+                 {"M1": 40.0, "R1": 20.0, "R2": 20.0, "R3": 10.0}, [("M1", "review", "passed")], run_extra={"leave_on_branch": True})
+got = cost_anoms(run_lob)
+assert set(got) == {"unmerged_task_spend"}, got
+assert [t["task"] for t in got["unmerged_task_spend"]["details"]["tasks"]] == ["R1", "R3"], got
+assert got["unmerged_task_spend"]["details"]["unmerged_usd"] == 30.0, got
+
+# 45c. Disjoint split: U1's -prev attempt counts once, in unmerged; P1-prev (stopped gate) and Q1-prev (rework
+# folder) are replaced-attempt spend on merged tasks; H1-prev (a clean quota handoff) is neither.
+yf_tasks = [{"id": "U1", "name": "U1", "status": "stopped"}, merged("P1"), merged("Q1"), merged("H1")]
+yf_owners = {"U1": 10.0, "U1-prev": 5.0, "P1": 20.0, "P1-prev": 8.0, "Q1": 15.0, "Q1-prev": 4.0,
+             "H1": 22.0, "H1-prev": 6.0}   # + $10 orchestrator = $100
+yf_split_gates = [("U1-prev", "review", "stopped"), ("P1-prev", "review", "stopped"), ("P1", "review", "passed"),
+                  ("Q1", "review", "passed"), ("Q1", "review-fix", "passed"), ("H1", "review", "passed"),
+                  ("H1-prev", "review", "passed")]
+yf_root = work / "yfwl-totals-runs"
+split_run = yf_run("split-20261215-0100", yf_tasks, yf_owners, yf_split_gates, root=yf_root)
+got = cost_anoms(split_run)
+assert set(got) == {"unmerged_and_rework_spend"}, got   # unmerged alone is 15% < 25%
+det = got["unmerged_and_rework_spend"]["details"]
+assert (det["unmerged_usd"], det["replaced_attempt_usd"], det["combined_usd"], det["total_usd"]) == (15.0, 12.0, 27.0, 100.0), det
+assert (det["unmerged_pct"], det["replaced_attempt_pct"], det["share_pct"]) == (15.0, 12.0, 27.0), det
+assert det["unmerged_tasks"] == [{"task": "U1", "status": "stopped", "usd": 15.0}], det
+assert det["replaced_attempts"] == [
+    {"task": "P1", "attempts": ["P1-prev"], "usd": 8.0, "why": ["stopped gate"]},
+    {"task": "Q1", "attempts": ["Q1-prev"], "usd": 4.0, "why": ["rework folder"]},
+], det
+assert "unmerged $15.00 (15.0%) + replaced-attempt spend on merged tasks $12.00 (12.0%) = $27.00 (27.0% of $100, >= 25% threshold; replaced attempts: P1 $8.00 (P1-prev; stopped gate), Q1 $4.00 (Q1-prev; rework folder))" \
+    in got["unmerged_and_rework_spend"]["message"], got
+assert got["unmerged_and_rework_spend"]["category"] == "cost-or-task-outlier", got
+assert "unmerged_and_rework_spend" in cost_anoms(split_run, "--round", "latest"), "round scoping dropped it"
+# Below 25% together: nothing (H1-prev would have tipped it over had it counted).
+low_owners = dict(yf_owners, U1=4.0)
+low_run = yf_run("yfwl-split-low", yf_tasks, low_owners, yf_split_gates)
+assert cost_anoms(low_run) == {}, cost_anoms(low_run)   # $21 of $94 (22.3%); with H1-prev it would be 28.7%
+# Uncounted threads annotate the combined finding like every other cost check.
+unc_run = yf_run("yfwl-split-uncounted", yf_tasks, yf_owners, yf_split_gates,
+                 costs_extra={"incomplete": {"no price": 1}, "threads_not_counted": {"opencode": 1},
+                              "uncounted_by_role": {"reviewer": 1}})
+assert "(1 uncounted: reviewer)" in cost_anoms(unc_run)["unmerged_and_rework_spend"]["message"]
+# Both findings when unmerged alone crosses 25%: the same unmerged dollars in each, replaced added once.
+both_run = yf_run("yfwl-split-both", yf_tasks, dict(yf_owners, U1=30.0), yf_split_gates)
+got = cost_anoms(both_run)
+assert set(got) == {"unmerged_task_spend", "unmerged_and_rework_spend"}, got
+assert got["unmerged_task_spend"]["details"]["unmerged_usd"] == got["unmerged_and_rework_spend"]["details"]["unmerged_usd"] == 35.0
+assert got["unmerged_and_rework_spend"]["details"]["combined_usd"] == 47.0, got
+
+# --totals: the same split. Unmerged spend % keeps its definition; replaced-attempt spend sits beside it.
+yf_run("lob-20261216-0100", [merged("M1"), merged("M2"), ready("L1", "leave on branch")],
+       {"M1": 30.0, "M2": 30.0, "L1": 30.0}, yf_gates + [("L1", "review", "stopped")], root=yf_root)
+tot = run_totals("--runs-dir", str(yf_root), "--json")
+assert tot.returncode == 0, tot.stderr
+tot_data = json.loads(tot.stdout)
+rows = {r["run"]: r for r in tot_data["runs"]}
+assert (rows["split-20261215-0100"]["unmerged_usd"], rows["split-20261215-0100"]["unmerged_spend_pct"]) == (15.0, 15.0), rows
+assert (rows["split-20261215-0100"]["replaced_attempt_usd"], rows["split-20261215-0100"]["replaced_attempt_spend_pct"]) == (12.0, 12.0), rows
+assert (rows["lob-20261216-0100"]["unmerged_usd"], rows["lob-20261216-0100"]["replaced_attempt_usd"]) == (30.0, 0.0), rows
+assert (tot_data["overall"]["unmerged_usd"], tot_data["overall"]["replaced_attempt_usd"]) == (45.0, 12.0), tot_data["overall"]
+
 EOF
 echo "skill-evolution: ok"

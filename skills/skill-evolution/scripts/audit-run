@@ -41,8 +41,11 @@ Anomaly categories:
                         on >= 2 tasks, single task > 40% of usable counted run/round spend (>= 3 tasks,
                         relaunch attempts merged), combined unmerged/stopped logical-task spend >= 25%
                         of usable counted run/round spend (excluding merged, done, and intentional
-                        leave-on-branch tasks), or single-task wall-clock outlier (> 40% of round/run
-                        active span and > 40% of combined task time or >= 2x peer median, >= 3 tasks).
+                        leave-on-branch tasks whose gate didn't end without passing), that spend plus
+                        replaced-attempt spend on merged tasks with a stopped gate or rework folder
+                        >= 25% (disjoint dollars, only when such spend exists), or single-task
+                        wall-clock outlier (> 40% of round/run active span and > 40% of combined task
+                        time or >= 2x peer median, >= 3 tasks).
                         Partial uncounted threads are annotated (e.g. "(1 uncounted: reviewer)") rather
                         than skipping cost checks; structural gaps (missing/non-positive totals,
                         uncounted orchestrator, missing computers, invalid malformed counts) still skip.
@@ -55,6 +58,10 @@ Anomaly categories:
                         review record (a successor credited by its rework review under the task it
                         replaced), or missing/malformed/incomplete
                         review.json / costs.json / watch.json / symlink / traversal coverage gaps
+
+Times: naive times are read in watch.json's "timezone" when it names one (L-J4JR, through sibling
+long-horizon-orchestrator/scripts/_run_tz.py; facts.json's dated times anchored as run-charts does),
+else this computer's zone or times.log's offsets, as before.
 
 Exit codes:
   0: audit completed (whether 0 or more anomalies were flagged)
@@ -272,7 +279,11 @@ def fmt_bytes(n: int) -> str:
     return f"{n} B"
 
 
-def fmt_epoch_hhmm(ep: int, tz_marks: list[datetime]) -> str:
+def fmt_epoch_hhmm(ep: int, tz_marks: list[datetime], run_tz=None) -> str:
+    """Epoch seconds as HH:MM on the run's clock: watch.json's "timezone" when it names one (L-J4JR), else, as
+    before 1.22.0, the offset of the latest times.log/usage mark at or before it, else this computer's zone."""
+    if run_tz is not None:
+        return RTZ.format_epoch_hhmm(ep, run_tz)
     aware = sorted(
         (m for m in tz_marks if m.tzinfo is not None and m.utcoffset() is not None),
         key=lambda m: m.timestamp(),
@@ -948,6 +959,228 @@ def validate_review_record(record: object) -> str | None:
         if "look" in f and f["look"] is not None and not isinstance(f["look"], str):
             return f"finding {idx} has invalid look"
     return None
+
+
+_RUN_TZ_PATH = Path(__file__).resolve().parent.parent.parent / "long-horizon-orchestrator" / "scripts" / "_run_tz.py"
+_RUN_TZ_REQUIRED = ("load_zone", "resolve_wall_epoch", "format_epoch_hhmm", "wall_to_epoch_resolver")
+
+
+def _standalone_run_tz():
+    """A small stand-in for sibling _run_tz.py when audit-run is copied alone: the run's declared zone through
+    zoneinfo (a repeated autumn hour's first pass unless that comes before the anchor, a spring-forward gap's
+    wall time as the instant the gap ends), and this computer's own zone without one. It has no times.log offset
+    inference (standalone is True: audit_run names that as a coverage gap when it would have mattered)."""
+    from types import SimpleNamespace
+
+    def load_zone(name):
+        if not isinstance(name, str) or not name or name != name.strip():
+            return None
+        try:
+            from zoneinfo import ZoneInfo
+            return ZoneInfo(name)
+        except Exception:   # an unknown zone, a path-like name, or no zoneinfo
+            return None
+
+    def gap_end(dt, tz):
+        early = dt.replace(tzinfo=tz, fold=0).timestamp()
+        late = dt.replace(tzinfo=tz, fold=1).timestamp()
+        if early == late or datetime.fromtimestamp(early, tz).replace(tzinfo=None) == dt.replace(fold=0):
+            return None   # an ordinary time, or a repeated hour (both readings exist)
+        lo, hi = math.floor(min(early, late)), math.ceil(max(early, late))
+        off_lo = datetime.fromtimestamp(lo, tz).utcoffset()
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if datetime.fromtimestamp(mid, tz).utcoffset() == off_lo:
+                lo = mid
+            else:
+                hi = mid
+        return float(hi)
+
+    def resolve_wall_epoch(dt, tz, anchor_epoch=None, exact=False):
+        if dt.tzinfo is not None:
+            at = dt.timestamp()
+        else:
+            at = gap_end(dt, tz)
+            if at is None:
+                at = dt.replace(tzinfo=tz).timestamp()
+                if anchor_epoch is not None and dt.fold == 0 and at < anchor_epoch:
+                    later = dt.replace(tzinfo=tz, fold=1).timestamp()
+                    if later != at and later >= anchor_epoch:
+                        at = later
+        return at if exact else int(at)
+
+    def wall_to_epoch_resolver(tz_marks, run_tz=None):
+        if run_tz is not None:
+            return lambda dt, anchor_epoch=None: resolve_wall_epoch(dt, run_tz, anchor_epoch)
+        return lambda dt, anchor_epoch=None: int(dt.astimezone().timestamp())
+
+    return SimpleNamespace(
+        standalone=True, load_zone=load_zone, resolve_wall_epoch=resolve_wall_epoch,
+        format_epoch_hhmm=lambda ep, tz=None: (datetime.fromtimestamp(ep, tz) if tz is not None
+                                               else datetime.fromtimestamp(ep)).strftime("%H:%M"),
+        wall_to_epoch_resolver=wall_to_epoch_resolver,
+    )
+
+
+def load_run_tz(path: Path | None = None):
+    """Sibling long-horizon-orchestrator/scripts/_run_tz.py (L-J4JR: the run's time zone rules, one owner),
+    loaded by its path so `python3 -I` finds it, else the stand-in above. Never sets os.environ["TZ"]: --totals
+    reads runs on different zones in one process, each through its own ZoneInfo."""
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location("_se_run_tz", str(path or _RUN_TZ_PATH))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)   # type: ignore[union-attr]
+        if all(callable(getattr(module, name, None)) for name in _RUN_TZ_REQUIRED):
+            module.standalone = False
+            return module
+    except Exception:   # missing (a standalone copy), unreadable, or broken: the stand-in instead
+        pass
+    return _standalone_run_tz()
+
+
+RTZ = load_run_tz()
+
+
+def read_run_tz(watch: dict | None) -> tuple[object, str | None]:
+    """watch.json's "timezone" as a ZoneInfo (None for a run from before it was recorded), and a coverage note
+    when it names a zone this computer doesn't know (its times are then read as a run without one)."""
+    if not isinstance(watch, dict) or "timezone" not in watch:
+        return None, None
+    raw = watch.get("timezone")
+    zone = RTZ.load_zone(raw)
+    if zone is None:
+        shown = raw if isinstance(raw, str) else json.dumps(raw)
+        return None, (f"watch.json timezone {one_line(shown)[:80]!r} unknown here; times read as in a run "
+                      f"without one (times.log offsets, else this computer's zone)")
+    return zone, None
+
+
+def _naive_facts_time(value) -> datetime | None:
+    """A dated facts time with no offset ("YYYY-MM-DD HH:MM[:SS]" or a naive ISO time), else None: the times
+    read on the run's clock. HH:MM and offset-aware times stay as they are."""
+    if not isinstance(value, str) or " " not in value.strip() and "T" not in value.strip():
+        return None
+    s = value.strip()
+    for form in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(s, form)
+        except ValueError:
+            pass
+    dt = parse_iso_dt(s)
+    return dt if dt is not None and dt.tzinfo is None else None
+
+
+def facts_on_run_clock(facts: dict | None, run_tz) -> dict | None:
+    """L-J4JR: facts.json's dated wall times as instants on the run's zone, resolved once with run-charts'
+    on_chart_clock anchors, so an end never reads before its own start across an autumn repeated hour: a time in
+    it is its first pass, unless a span's end, a round after the round before it, or the launch of a task whose
+    "round" is given (from 15 minutes before that round's start) would then come first; a spring-forward gap's
+    wall time is the gap's end. Each such time is written back as ISO 8601 with the zone's offset at that instant
+    (same day, same epoch); everything else is kept. Without a zone, the facts as they are."""
+    if run_tz is None or not isinstance(facts, dict):
+        return facts
+    facts = json.loads(json.dumps(facts))
+
+    def at(item, key, after=None):
+        """The instant of item[key] (epoch seconds), rewriting a naive dated time onto the run's clock."""
+        if not isinstance(item, dict) or not item.get(key):
+            return None
+        return at_value(item, key, after)
+
+    def at_value(holder, key, after=None):
+        value = holder[key]
+        wall = _naive_facts_time(value)
+        if wall is not None:
+            try:
+                epoch = RTZ.resolve_wall_epoch(wall, run_tz, after, exact=True)
+                holder[key] = datetime.fromtimestamp(epoch, run_tz).isoformat(timespec="seconds")
+                return epoch
+            except (ValueError, OverflowError, OSError):
+                return None
+        dt = parse_iso_dt(value) if isinstance(value, str) else None
+        return dt.timestamp() if dt is not None and dt.tzinfo is not None else None
+
+    def pair(item, a, b, after=None):
+        start = at(item, a, after)
+        end = at(item, b, start if start is not None else after)
+        return start, end
+
+    def items(key):
+        raw = facts.get(key)
+        return [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
+
+    run_item = facts.get("run") if isinstance(facts.get("run"), dict) else {}
+    run_start = at(run_item, "start")
+    latest = run_start
+
+    def bump(epoch):
+        nonlocal latest
+        if epoch is not None and (latest is None or epoch > latest):
+            latest = epoch
+
+    task_ids = {str(t["id"]) for t in items("tasks") if t.get("id")}
+    pause_start, global_end, by_task_end = run_start, run_start, {}
+    for item in items("pauses"):   # run-charts' "which" rule: a task or "all tasks" follows its own prior end
+        named = [tok for tok in re.findall(r"[A-Za-z0-9_-]+", str(item.get("which") or "")) if tok in task_ids]
+        anchors = [a for a in (pause_start, global_end) if a is not None]
+        anchors += [by_task_end[tid] for tid in named if tid in by_task_end] if named else list(by_task_end.values())
+        p_start, p_end = pair(item, "start", "end", max(anchors) if anchors else None)
+        if p_start is not None and (pause_start is None or p_start > pause_start):
+            pause_start = p_start
+        p_done = p_end if p_end is not None else p_start
+        if p_done is not None:
+            if named:
+                for tid in named:
+                    if tid not in by_task_end or p_done > by_task_end[tid]:
+                        by_task_end[tid] = p_done
+            elif global_end is None or p_done > global_end:
+                global_end = p_done
+        bump(p_start)
+        bump(p_end)
+    asleep_after = run_start
+    for item in items("asleep"):   # host sleeps are sequential
+        s_start, s_end = pair(item, "start", "end", asleep_after)
+        asleep_after = s_end if s_end is not None else (s_start if s_start is not None else asleep_after)
+        bump(s_start)
+        bump(s_end)
+    prev_end, begins = run_start, {}
+    for i, rd in enumerate(items("rounds"), 1):   # each round starts after the one before it ends
+        r_start, r_end = pair(rd, "start", "end", prev_end)
+        try:
+            begins[int(rd.get("n") or i)] = r_start
+        except (TypeError, ValueError, OverflowError):
+            begins[i] = r_start
+        prev_end = r_end if r_end is not None else (r_start if r_start is not None else prev_end)
+        bump(r_start)
+        bump(r_end)
+
+    def resolve_turns(item, anchor):
+        turns = item.get("turns")
+        if not isinstance(turns, list) or not turns:
+            return None
+        turn_after = anchor
+        for turn in turns:
+            if not isinstance(turn, list) or len(turn) != 2:
+                continue
+            t_start = at_value(turn, 0, turn_after) if turn[0] else None
+            t_end = at_value(turn, 1, t_start if t_start is not None else turn_after) if turn[1] else None
+            turn_after = t_end if t_end is not None else (t_start if t_start is not None else turn_after)
+        return turn_after
+
+    for t in items("tasks"):   # a task its round names launches at most 15 minutes before that round starts
+        own = begins.get(int(t["round"])) if is_number(t.get("round")) else run_start
+        t_start = at(t, "launched", own - 15 * 60 if own is not None else None)
+        turn_end = resolve_turns(t, t_start if t_start is not None else own)
+        end_after = turn_end if (turn_end is not None and (t_start is None or turn_end > t_start)) else (
+            t_start if t_start is not None else own)
+        t_end = at(t, "ended", end_after)
+        bump(t_start)
+        bump(turn_end)
+        bump(t_end)
+    bump(resolve_turns(run_item, run_start))
+    at(run_item, "end", latest)
+    return facts
 
 
 def load_review_records(path: Path | None = None) -> dict | None:
@@ -1702,51 +1935,12 @@ def parse_times_log(
     return sleeps, tz_marks, merged_in_log, True, None
 
 
-def wall_to_epoch_resolver(tz_marks: list[datetime]):
-    sorted_marks = sorted(tz_marks, key=lambda m: m.timestamp())
-    local_matches = all(m.astimezone().utcoffset() == m.utcoffset() for m in sorted_marks)
-    if not sorted_marks or local_matches:
-        return lambda dt_naive: int(dt_naive.astimezone().timestamp())
-    pts = [
-        (m.replace(tzinfo=None), m.tzinfo, m.utcoffset())
-        for m in sorted_marks
-        if m.tzinfo is not None and m.utcoffset() is not None
-    ]
-
-    def resolve(dt_naive: datetime) -> int:
-        if not pts:
-            return int(dt_naive.astimezone().timestamp())
-        if dt_naive <= pts[0][0]:
-            return int(dt_naive.replace(tzinfo=pts[0][1]).timestamp())
-        if dt_naive >= pts[-1][0]:
-            return int(dt_naive.replace(tzinfo=pts[-1][1]).timestamp())
-        for (wa, tza, offa), (wb, tzb, offb) in zip(pts, pts[1:]):
-            if wa <= dt_naive < wb:
-                if offa == offb:
-                    return int(dt_naive.replace(tzinfo=tza).timestamp())
-                if offb > offa:
-                    delta = offb - offa
-                    cand = wa.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
-                    hours = []
-                    while cand + delta <= wb:
-                        hours.append(cand)
-                        cand += timedelta(hours=1)
-                    if len(hours) == 1:
-                        tz_use = tzb if dt_naive >= hours[0] + delta else tza
-                        return int(dt_naive.replace(tzinfo=tz_use).timestamp())
-                return int(dt_naive.replace(tzinfo=tza).timestamp())
-        chosen = pts[0][1]
-        for w, tz, _ in pts:
-            if w <= dt_naive:
-                chosen = tz
-        return int(dt_naive.replace(tzinfo=chosen).timestamp())
-
-    return resolve
-
-
-def build_facts_time_parser(tz_marks: list[datetime]):
-    """Parse HH:MM, YYYY-MM-DD HH:MM, or ISO-8601 timestamps from facts.json into epoch seconds."""
-    resolve_epoch = wall_to_epoch_resolver(tz_marks)
+def build_facts_time_parser(tz_marks: list[datetime], run_tz=None):
+    """Parse HH:MM, YYYY-MM-DD HH:MM, or ISO-8601 timestamps from facts.json into epoch seconds. A naive time is
+    read on the run's zone when watch.json names one (L-J4JR), else as before 1.22.0: this computer's zone, or
+    times.log's offsets where they differ from it (_run_tz.wall_to_epoch_resolver, the one owner). resolve_epoch
+    takes an optional anchor_epoch: a repeated autumn hour's end after its own start."""
+    resolve_epoch = RTZ.wall_to_epoch_resolver(tz_marks, run_tz)
     mark_days = {m.date() for m in tz_marks}
     undated_day = next(iter(mark_days)) if len(mark_days) == 1 else None
 
@@ -2114,6 +2308,7 @@ def collect_logical_task_outcomes(
     watch: dict | None,
     facts: dict | None,
     resolve_owner,
+    gate_results: dict[str, list] | None = None,
 ) -> dict[str, dict]:
     """Resolve each logical task's authoritative final status and intentional leave-on-branch flag.
 
@@ -2123,6 +2318,11 @@ def collect_logical_task_outcomes(
       - watch.json supplies status for task IDs absent from facts.json, and supplies ready_reason
         ('leave on branch') for any task ID.
       - Relaunched attempts resolved via resolve_owner take the final canonical successor's outcome.
+      - L-YFWL: a "ready" task is left on its branch on purpose only when its own ready_reason is
+        "leave on branch", or it gives none and the run leaves every task on its branch (a reason
+        such as "review didn't converge" is never overridden by the run's policy), and never when
+        it has finished gate records (gate_results: raw task ID -> results) and none of them passed:
+        a stopped-and-parked task is unmerged spend whatever its reason says.
     """
     raw_records: dict[str, dict] = {}
     watch_tasks = watch.get("tasks") if isinstance(watch, dict) and isinstance(watch.get("tasks"), dict) else {}
@@ -2162,6 +2362,10 @@ def collect_logical_task_outcomes(
         canon = resolve_owner(tid)
         grouped.setdefault(canon, []).append((tid, rec))
 
+    results_by_canon: dict[str, list] = {}
+    for raw_tid, results in (gate_results or {}).items():
+        results_by_canon.setdefault(resolve_owner(raw_tid), []).extend(results)
+
     outcomes: dict[str, dict] = {}
     for canon, members in grouped.items():
         chosen = raw_records.get(canon)
@@ -2169,13 +2373,103 @@ def collect_logical_task_outcomes(
             non_replaced = [rec for _, rec in members if rec["status"] not in (None, "replaced")]
             chosen = non_replaced[-1] if non_replaced else members[-1][1]
         status = chosen["status"]
-        is_lob = (status == "ready") and (run_lob or _is_leave_on_branch_reason(chosen.get("ready_reason")))
+        reason = chosen.get("ready_reason")
+        gates = results_by_canon.get(canon) or []
+        gate_unpassed = status == "ready" and bool(gates) and "passed" not in gates
+        is_lob = status == "ready" and not gate_unpassed and (
+            _is_leave_on_branch_reason(reason) or (run_lob and not non_empty_text(reason))
+        )
         outcomes[canon] = {
             "status": status,
             "leave_on_branch": is_lob,
-            "ready_reason": chosen.get("ready_reason"),
+            "ready_reason": reason,
+            "gate_unpassed": gate_unpassed,
         }
     return outcomes
+
+
+def _raw_owner_spend(owners: dict, by_owner: dict) -> list[tuple[str, float]]:
+    """Each raw cost owner's counted spend (orchestrator aside): owners[].total, else the sum of its numeric
+    roles; by_owner only when owners holds no task owner at all (as the logical rollups read it)."""
+    out: list[tuple[str, float]] = []
+    has_owner_dicts = False
+    for oid, odata in owners.items():
+        if oid == "orchestrator" or not isinstance(odata, dict):
+            continue
+        has_owner_dicts = True
+        if is_number(odata.get("total")):
+            out.append((oid, float(odata["total"])))
+        elif isinstance(odata.get("roles"), dict):
+            role_sum = _safe_sum(v for v in odata["roles"].values() if is_number(v))
+            out.append((oid, role_sum if role_sum is not None else math.inf))
+    if not has_owner_dicts:
+        for oid, val in by_owner.items():
+            if oid != "orchestrator" and is_number(val):
+                out.append((oid, float(val)))
+    return out
+
+
+def partition_task_spend(
+    owners: dict,
+    by_owner: dict,
+    resolve_owner,
+    logical_outcomes: dict[str, dict],
+    gate_results: dict[str, list] | None,
+    rework_tasks: set[str] | None,
+) -> dict:
+    """L-YFWL: one disjoint split of counted task spend, shared by the per-run cost checks and --totals, made on
+    raw cost owners before they merge into logical tasks, so no dollar is counted twice:
+
+      - unmerged: every attempt (its <task>-prev* and replaced attempts too) of a logical task whose final status
+        is unmerged (UNMERGED_TASK_STATUSES), unless it was left on its branch on purpose
+        (collect_logical_task_outcomes);
+      - replaced-attempt spend: only the replaced attempts (raw owners that resolve to another task: <task>-prev*
+        or "replaces") of a delivered (merged/done) logical task that had a stopped gate or a rework folder
+        (review-fix*, review-fixup*, review-split*). A clean quota or continuation handoff stays out.
+
+    Returns {"unmerged": [(task, status, usd)], "unmerged_usd", "replaced": [(task, attempts, usd, why)],
+    "replaced_usd", "overflow"}: a logical task whose sum overflows is left out and sets overflow; sums of
+    nothing are 0.0."""
+    stopped: set[str] = {resolve_owner(t) for t, results in (gate_results or {}).items() if "stopped" in results}
+    reworked: set[str] = {resolve_owner(t) for t in (rework_tasks or set())}
+    unmerged: dict[str, float] = {}
+    replaced: dict[str, list] = {}
+    for oid, usd in _raw_owner_spend(owners, by_owner):
+        canon = resolve_owner(oid)
+        outcome = logical_outcomes.get(canon)
+        if outcome is None:
+            continue
+        if outcome["status"] in UNMERGED_TASK_STATUSES and not outcome["leave_on_branch"]:
+            unmerged[canon] = unmerged.get(canon, 0.0) + usd
+        elif outcome["status"] in DELIVERED_TASK_STATUSES and oid != canon and (canon in stopped or canon in reworked):
+            slot = replaced.setdefault(canon, [0.0, []])
+            slot[0] += usd
+            slot[1].append(oid)
+    overflow = False
+    unmerged_items: list[tuple[str, str, float]] = []
+    for canon, usd in unmerged.items():
+        if not math.isfinite(usd):
+            overflow = True
+        elif usd > 0:
+            unmerged_items.append((canon, logical_outcomes[canon]["status"], usd))
+    replaced_items: list[tuple[str, list[str], float, list[str]]] = []
+    for canon, (usd, attempts) in replaced.items():
+        if not math.isfinite(usd):
+            overflow = True
+        elif usd > 0:
+            why = (["stopped gate"] if canon in stopped else []) + (["rework folder"] if canon in reworked else [])
+            replaced_items.append((canon, sorted(attempts), usd, why))
+    unmerged_items.sort(key=lambda item: (-item[2], item[0]))
+    replaced_items.sort(key=lambda item: (-item[2], item[0]))
+    unmerged_usd = _safe_sum(u for _, _, u in unmerged_items)
+    replaced_usd = _safe_sum(u for _, _, u, _ in replaced_items)
+    return {
+        "unmerged": unmerged_items,
+        "unmerged_usd": unmerged_usd,
+        "replaced": replaced_items,
+        "replaced_usd": replaced_usd,
+        "overflow": overflow or unmerged_usd is None or replaced_usd is None,
+    }
 
 
 def build_round_context(facts: dict | None, to_epoch, extra_task_ids: set[str] | None = None) -> dict:
@@ -2318,6 +2612,8 @@ def _audit_cost_totals(
     coverage_gaps: list[tuple[int | None, str]],
     seen_exceeded: set[tuple[str, ...]],
     lines: object = None,
+    gate_results: dict[str, list] | None = None,
+    rework_tasks: set[str] | None = None,
 ) -> None:
     usable, hard_reasons, skipped_records = check_costs_completeness(t)
     t_dict = t if isinstance(t, dict) else {}
@@ -2499,32 +2795,32 @@ def _audit_cost_totals(
 
         # Unmerged / stopped-spend rollup: combined counted (task + reviewer + helper) spend of
         # logical tasks whose final outcome is non-merged and non-done (excluding intentional
-        # leave-on-branch tasks) >= 25% of totals.total.
-        logical_outcomes = collect_logical_task_outcomes(watch, facts, resolve_owner)
-        unmerged_items: list[tuple[str, str, float]] = []
-        for tid, slot in merged_owners.items():
-            tid_usd = slot["total"] if slot["has_total"] else (_safe_sum(slot["roles"].values()) or 0.0)
-            if not math.isfinite(tid_usd) or tid_usd <= 0:
-                continue
-            outcome = logical_outcomes.get(tid)
-            if outcome is None:
-                continue
-            if outcome["status"] in UNMERGED_TASK_STATUSES and not outcome["leave_on_branch"]:
-                unmerged_items.append((tid, outcome["status"], tid_usd))
+        # leave-on-branch tasks) >= 25% of totals.total; then (L-YFWL) that spend plus the
+        # replaced attempts of merged tasks that needed a stopped gate or rework, from one disjoint split.
+        logical_outcomes = collect_logical_task_outcomes(watch, facts, resolve_owner, gate_results)
+        split = partition_task_spend(owners, by_owner, resolve_owner, logical_outcomes, gate_results, rework_tasks)
+        unmerged_items: list[tuple[str, str, float]] = split["unmerged"]
+        replaced_items = split["replaced"]
+
+        def task_rounds_of(tids) -> list[int]:
+            return [scope_round] if is_round_scope else sorted({
+                r for tid in tids
+                for r in ((merged_owners[tid]["rounds"] if tid in merged_owners else set()) or ({lookup_task_round(tid)} - {None}))
+            })
+
+        def status_word(tid: str, st: str) -> str:
+            return f"{st}, gate not passed" if logical_outcomes[tid].get("gate_unpassed") else st
+
+        unmerged_usd = split["unmerged_usd"]
         if unmerged_items:
-            unmerged_usd = _safe_sum(u for _, _, u in unmerged_items)
             unmerged_share = _safe_ratio(unmerged_usd, total_usd) if unmerged_usd is not None else None
             unmerged_pct = _safe_pct(unmerged_usd, total_usd) if unmerged_usd is not None else None
             if unmerged_usd is None or unmerged_share is None or unmerged_pct is None:
                 coverage_gaps.append((scope_round, f"{rel_costs}{scope_tag}: unmerged task spend ratio overflowed (skipped)"))
             elif unmerged_share >= UNMERGED_SPEND_SHARE_THRESHOLD - 1e-9:
-                unmerged_items.sort(key=lambda item: (-item[2], item[0]))
-                breakdown_str = ", ".join(f"{tid} {fmt_usd(usd)} ({st})" for tid, st, usd in unmerged_items)
+                breakdown_str = ", ".join(f"{tid} {fmt_usd(usd)} ({status_word(tid, st)})" for tid, st, usd in unmerged_items)
                 t_word = "task" if len(unmerged_items) == 1 else "tasks"
-                unmerged_rounds = [scope_round] if is_round_scope else sorted({
-                    r for tid, _, _ in unmerged_items
-                    for r in (merged_owners[tid]["rounds"] or ({lookup_task_round(tid)} - {None}))
-                })
+                unmerged_rounds = task_rounds_of(tid for tid, _, _ in unmerged_items)
                 anom_round = scope_round if is_round_scope else (
                     unmerged_rounds[0] if len(unmerged_rounds) == 1 else None
                 )
@@ -2536,7 +2832,8 @@ def _audit_cost_totals(
                     "share_pct": round(unmerged_pct, 1),
                     "threshold_pct": round(UNMERGED_SPEND_SHARE_THRESHOLD * 100, 1),
                     "tasks": [
-                        {"task": tid, "status": st, "usd": round(usd, 2)}
+                        {"task": tid, "status": st, "usd": round(usd, 2),
+                         **({"gate_not_passed": True} if logical_outcomes[tid].get("gate_unpassed") else {})}
                         for tid, st, usd in unmerged_items
                     ],
                 }
@@ -2555,6 +2852,62 @@ def _audit_cost_totals(
                         f"unmerged/stopped task spend is {fmt_usd(unmerged_usd)} of {fmt_usd(total_usd)} "
                         f"({unmerged_pct:.1f}% >= 25% threshold across {len(unmerged_items)} {t_word}: "
                         f"{breakdown_str}){cost_note}"
+                    ),
+                    "details": det,
+                })
+
+        # L-YFWL: unmerged spend plus replaced-attempt spend on merged tasks (disjoint dollars). Only when some
+        # replaced-attempt spend exists: without it the sum is unmerged_task_spend's own dollars.
+        replaced_usd = split["replaced_usd"]
+        if replaced_items and replaced_usd is not None and unmerged_usd is not None:
+            combined_usd = _safe_sum((unmerged_usd, replaced_usd))
+            pcts = [_safe_pct(v, total_usd) if v is not None else None for v in (unmerged_usd, replaced_usd, combined_usd)]
+            combined_share = _safe_ratio(combined_usd, total_usd) if combined_usd is not None else None
+            if combined_usd is None or combined_share is None or None in pcts:
+                coverage_gaps.append((scope_round, f"{rel_costs}{scope_tag}: unmerged and replaced-attempt spend ratio overflowed (skipped)"))
+            elif combined_share >= UNMERGED_SPEND_SHARE_THRESHOLD - 1e-9:
+                u_pct, r_pct, c_pct = pcts
+                involved = [tid for tid, _, _ in unmerged_items] + [tid for tid, _, _, _ in replaced_items]
+                combined_rounds = task_rounds_of(involved)
+                anom_round = scope_round if is_round_scope else (
+                    combined_rounds[0] if len(combined_rounds) == 1 else None
+                )
+                replaced_str = ", ".join(
+                    f"{tid} {fmt_usd(usd)} ({', '.join(attempts)}; {' and '.join(why)})"
+                    for tid, attempts, usd, why in replaced_items
+                )
+                det = {
+                    "reason": "unmerged_and_rework_spend",
+                    "source": rel_costs,
+                    "unmerged_usd": round(unmerged_usd, 2),
+                    "unmerged_pct": round(u_pct, 1),
+                    "replaced_attempt_usd": round(replaced_usd, 2),
+                    "replaced_attempt_pct": round(r_pct, 1),
+                    "combined_usd": round(combined_usd, 2),
+                    "total_usd": round(total_usd, 2),
+                    "share_pct": round(c_pct, 1),
+                    "threshold_pct": round(UNMERGED_SPEND_SHARE_THRESHOLD * 100, 1),
+                    "unmerged_tasks": [{"task": tid, "status": st, "usd": round(usd, 2)} for tid, st, usd in unmerged_items],
+                    "replaced_attempts": [
+                        {"task": tid, "attempts": attempts, "usd": round(usd, 2), "why": why}
+                        for tid, attempts, usd, why in replaced_items
+                    ],
+                }
+                if is_round_scope:
+                    det["scope"] = scope_label
+                elif combined_rounds:
+                    det["task_rounds"] = combined_rounds
+                attach_caveat_details(det)
+                anomalies.append({
+                    "category": "cost-or-task-outlier",
+                    "severity": "warning",
+                    "round": anom_round,
+                    "subject": f"{scope_label} unmerged and replaced-attempt spend",
+                    "source": rel_costs,
+                    "message": (
+                        f"unmerged {fmt_usd(unmerged_usd)} ({u_pct:.1f}%) + replaced-attempt spend on merged tasks "
+                        f"{fmt_usd(replaced_usd)} ({r_pct:.1f}%) = {fmt_usd(combined_usd)} ({c_pct:.1f}% of "
+                        f"{fmt_usd(total_usd)}, >= 25% threshold; replaced attempts: {replaced_str}){cost_note}"
                     ),
                     "details": det,
                 })
@@ -2617,7 +2970,8 @@ def _audit_cost_totals(
 
 def audit_costs(run_dir: Path, root_fd: int, facts: dict | None, watch: dict | None, round_ctx: dict,
                 target_round: int | None,
-                anomalies: list[dict], coverage_gaps: list[tuple[int | None, str]]) -> None:
+                anomalies: list[dict], coverage_gaps: list[tuple[int | None, str]],
+                gate_results: dict[str, list] | None = None, rework_tasks: set[str] | None = None) -> None:
     rel_parts: tuple[str, ...] = ("report", "costs.json")
     explicit_ref = False
     outside_ref: str | None = None
@@ -2683,21 +3037,21 @@ def audit_costs(run_dir: Path, root_fd: int, facts: dict | None, watch: dict | N
         _audit_cost_totals(
             round_block["totals"], rel_costs, facts, watch, round_ctx,
             target_round, f"round {target_round}", anomalies, coverage_gaps, seen_exceeded,
-            lines=round_block.get("lines"),
+            lines=round_block.get("lines"), gate_results=gate_results, rework_tasks=rework_tasks,
         )
         return
 
     _audit_cost_totals(
         data.get("totals"), rel_costs, facts, watch, round_ctx,
         None, "run", anomalies, coverage_gaps, seen_exceeded,
-        lines=data.get("lines"),
+        lines=data.get("lines"), gate_results=gate_results, rework_tasks=rework_tasks,
     )
     if target_round is None and has_valid_round_block:
         rn = int(round_block["n"])
         _audit_cost_totals(
             round_block["totals"], rel_costs, facts, watch, round_ctx,
             rn, f"round {rn}", anomalies, coverage_gaps, seen_exceeded,
-            lines=round_block.get("lines"),
+            lines=round_block.get("lines"), gate_results=gate_results, rework_tasks=rework_tasks,
         )
 
 
@@ -2748,7 +3102,7 @@ def audit_timing_and_report(
     task_blocks: dict[str, list[tuple[int, int]]] = {}
     for a_dt, b_dt, reason in raw_sleeps:
         sa = int(a_dt.timestamp()) if a_dt.tzinfo is not None else resolve_epoch(a_dt)
-        sb = int(b_dt.timestamp()) if b_dt.tzinfo is not None else resolve_epoch(b_dt)
+        sb = int(b_dt.timestamp()) if b_dt.tzinfo is not None else resolve_epoch(b_dt, sa)   # its end after its start
         if sb > sa:
             all_pause_sleep_spans.append((sa, sb, reason or "sleep"))
             whole_run_blocks.append((sa, sb))
@@ -3122,6 +3476,7 @@ def audit_usage_sampling(
     tz_marks: list[datetime],
     anomalies: list[dict],
     coverage_gaps: list[tuple[int | None, str]],
+    run_tz=None,
 ) -> None:
     """Flag stray root providers.jsonl/machine.jsonl and late/missing subscription usage sampling."""
     # 1. Check for stray usage JSONL files written directly to the run root instead of usage/.
@@ -3247,8 +3602,8 @@ def audit_usage_sampling(
             hi = min(hi, next_start - 1 if next_start > win_end else win_end + 60)
 
         in_win = [ep for ep in sample_epochs if lo <= ep <= hi]
-        start_hhmm = fmt_epoch_hhmm(win_start, tz_marks)
-        end_hhmm = fmt_epoch_hhmm(win_end, tz_marks)
+        start_hhmm = fmt_epoch_hhmm(win_start, tz_marks, run_tz)
+        end_hhmm = fmt_epoch_hhmm(win_end, tz_marks, run_tz)
 
         if not in_win:
             anomalies.append({
@@ -3280,7 +3635,7 @@ def audit_usage_sampling(
         too_late = net_delay_min > USAGE_LATE_THRESHOLD_MIN + MINUTES_EPS
         final_only = (len(in_win) == 1 and net_delay_min >= max(5.0, active_span_min - 5.0) - MINUTES_EPS)
         if too_late or final_only:
-            first_hhmm = fmt_epoch_hhmm(first_ep, tz_marks)
+            first_hhmm = fmt_epoch_hhmm(first_ep, tz_marks, run_tz)
             single_note = " (only 1 sample in window, likely --final only)" if len(in_win) == 1 else ""
             anomalies.append({
                 "category": "report-sanity",
@@ -3899,7 +4254,6 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
     raw_sleeps, times_tz_marks, merged_in_log, has_times_log, log_err = parse_times_log(root_fd)
     usage_info = load_usage_providers(run_dir, root_fd, facts)
     tz_marks = times_tz_marks if times_tz_marks else usage_info["tz_marks"]
-    to_epoch, resolve_epoch = build_facts_time_parser(tz_marks)
 
     watch: dict | None = None
     watch_data, watch_status, watch_detail = read_json_rel(("watch.json",), root_fd)
@@ -3930,6 +4284,20 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
             "message": msg,
             "details": {"reason": "watch_malformed", "source": "watch.json"},
         })
+
+    # L-J4JR: the run's clock. watch.json's "timezone" reads every naive time in that zone (facts.json's dated
+    # times resolved once with run-charts' anchors), whatever zone this computer is in now; without it, as before.
+    run_tz, tz_note = read_run_tz(watch)
+    if tz_note:
+        raw_coverage_gaps.append((None, tz_note))
+    if run_tz is None and getattr(RTZ, "standalone", False) and any(
+        m.utcoffset() != m.astimezone().utcoffset() for m in tz_marks
+    ):
+        raw_coverage_gaps.append((None, "sibling long-horizon-orchestrator/scripts/_run_tz.py unavailable and "
+                                        "watch.json names no timezone: naive times read in this computer's zone, "
+                                        "not times.log's offsets (times may be off by the difference)"))
+    facts = facts_on_run_clock(facts, run_tz)
+    to_epoch, resolve_epoch = build_facts_time_parser(tz_marks, run_tz)
 
     # 2. Discover review folders first so round mapping knows all discovered task names too.
     review_entries, traversal_issues = discover_review_folders(root_fd)
@@ -3974,6 +4342,7 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
     reviewed_tasks: set[str] = set()
     rework_reviews: dict[str, list[tuple[float | None, object]]] = {}
     rework_by_task: dict[tuple[str | None, str, str], list[str]] = {}
+    gate_results: dict[str, list] = {}   # raw task ID -> its finished gates' results (L-YFWL)
 
     for entry in review_entries:
         rel_json = entry["json_rel"]
@@ -4031,6 +4400,7 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
 
         valid_gate_rounds.append(entry_round)
         reviewed_tasks.add(entry["task"])
+        gate_results.setdefault(entry["task"], []).append(rec.get("result"))
         if REWORK_FOLDER.match(entry["gate_folder"]):
             rework_reviews.setdefault(entry["task"], []).append(
                 (stat_rel_mtime(entry["json_rel_parts"], root_fd), rec)
@@ -4067,7 +4437,8 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
         })
 
     # 3. Audit costs.json.
-    audit_costs(run_dir, root_fd, facts, watch, round_ctx, target_round, anomalies, raw_coverage_gaps)
+    audit_costs(run_dir, root_fd, facts, watch, round_ctx, target_round, anomalies, raw_coverage_gaps,
+                gate_results=gate_results, rework_tasks={task for _, task, _ in rework_by_task})
 
     # 4. Audit facts.json wall-clock outliers, finish-phase tails, and report/summary.txt sanity.
     merged_whole, run_start, run_end = audit_timing_and_report(
@@ -4078,7 +4449,7 @@ def audit_run(run_dir: Path, root_fd: int, requested_round: int | str | None = N
     # 5. Audit usage/providers.jsonl (late/missing sampling) and stray root usage files.
     audit_usage_sampling(
         root_fd, usage_info, merged_whole, run_start, run_end,
-        round_ctx, resolve_epoch, tz_marks, anomalies, raw_coverage_gaps,
+        round_ctx, resolve_epoch, tz_marks, anomalies, raw_coverage_gaps, run_tz=run_tz,
     )
 
     # 6. Audit leftover >100 MB scratch/ folders on merged tasks (respecting KEEP).
@@ -4596,7 +4967,11 @@ def _scan_one_run_for_totals(
             raw_task_ids.add(oid.strip())
 
     resolve_owner = build_task_owner_resolver(facts, raw_task_ids, watch=watch)
-    logical_outcomes = collect_logical_task_outcomes(watch, facts, resolve_owner)
+    gate_results: dict[str, list] = {}   # raw task ID -> its finished gates' results (L-YFWL)
+    for entry, rec in valid_gates:
+        gate_results.setdefault(entry["task"], []).append(rec.get("result"))
+    rework_raw = {entry["task"] for entry in review_entries if REWORK_FOLDER.match(entry["gate_folder"])}
+    logical_outcomes = collect_logical_task_outcomes(watch, facts, resolve_owner, gate_results)
 
     # Merge costs per logical task.
     merged_costs: dict[str, dict] = {}
@@ -4657,12 +5032,16 @@ def _scan_one_run_for_totals(
             rework_tasks.add(resolve_owner(entry["task"]))
 
     # Extract per-logical-task author agent and worked minutes from facts.json and watch.json.
+    # L-J4JR: each run on its own clock (its watch.json "timezone", resolved per run: never the process's TZ).
     _, times_tz_marks, _, _, _ = parse_times_log(run_fd)
-    to_epoch, _ = build_facts_time_parser(times_tz_marks)
+    run_tz, _ = read_run_tz(watch)
+    clock_facts = facts_on_run_clock(facts, run_tz)
+    to_epoch, _ = build_facts_time_parser(times_tz_marks, run_tz)
+    clock_tasks = clock_facts.get("tasks") if isinstance(clock_facts, dict) and isinstance(clock_facts.get("tasks"), list) else []
     default_harness = facts.get("harness") if isinstance(facts, dict) else None
     facts_agent_by_task: dict[str, str] = {}
     worked_by_task: dict[str, float] = {}
-    for t in facts_tasks:
+    for t in clock_tasks:
         if not isinstance(t, dict) or not non_empty_text(t.get("id")):
             continue
         raw_tid = t["id"].strip()
@@ -4787,6 +5166,8 @@ def _scan_one_run_for_totals(
     review_usd: float | None = None
     unmerged_usd: float | None = None
     unmerged_pct: float | None = None
+    replaced_usd: float | None = None
+    replaced_pct: float | None = None
     review_pct: float | None = None
 
     if costs_usable and isinstance(totals_obj, dict):
@@ -4802,24 +5183,18 @@ def _scan_one_run_for_totals(
                 review_usd = rev_cand
                 review_pct = round(rpct, 1)
         if logical_outcomes:
-            u_vals: list[float] = []
-            u_overflow = False
-            for tid, c_slot in merged_costs.items():
-                tid_usd = c_slot["total"] if c_slot["has_total"] else (_safe_sum(c_slot["roles"].values()) or 0.0)
-                if not math.isfinite(tid_usd):
-                    u_overflow = True
-                    break
-                if tid_usd <= 0:
-                    continue
-                outcome = logical_outcomes.get(tid)
-                if outcome and outcome["status"] in UNMERGED_TASK_STATUSES and not outcome["leave_on_branch"]:
-                    u_vals.append(tid_usd)
-            if not u_overflow:
-                u_sum = _safe_sum(u_vals)
-                upct = _safe_pct(u_sum, total_usd) if u_sum is not None else None
-                if u_sum is not None and upct is not None:
-                    unmerged_usd = round(u_sum, 2)
+            # The per-run checks' own split (partition_task_spend): unmerged keeps its definition, so trend rows
+            # stay comparable, and replaced-attempt spend on merged tasks is reported beside it, never inside it.
+            split = partition_task_spend(owners, by_owner, resolve_owner, logical_outcomes, gate_results, rework_raw)
+            if not split["overflow"]:
+                upct = _safe_pct(split["unmerged_usd"], total_usd)
+                rpct = _safe_pct(split["replaced_usd"], total_usd)
+                if upct is not None:
+                    unmerged_usd = round(split["unmerged_usd"], 2)
                     unmerged_pct = round(upct, 1)
+                if rpct is not None:
+                    replaced_usd = round(split["replaced_usd"], 2)
+                    replaced_pct = round(rpct, 1)
 
     all_gate_rounds = [_gate_numbered_rounds(rec) for _, rec in valid_gates]
     avg_rounds = round(sum(all_gate_rounds) / len(all_gate_rounds), 2) if all_gate_rounds else None
@@ -4835,6 +5210,8 @@ def _scan_one_run_for_totals(
         "review_usd": round(review_usd, 2) if review_usd is not None else None,
         "total_usd": round(total_usd, 2) if total_usd is not None else None,
         "unmerged_spend_pct": unmerged_pct,
+        "replaced_attempt_usd": replaced_usd,
+        "replaced_attempt_spend_pct": replaced_pct,
         "review_spend_pct": review_pct,
         "uncounted_threads": uncounted_total,
         "uncounted_by_role": dict(uncounted_by_role),
@@ -4963,8 +5340,17 @@ def collect_totals(runs_dir: Path, since: str | None = None, *, explicit_runs_di
     raw_ov_unmerged_den = _safe_sum(r["total_usd"] for r in unmerged_costed) if unmerged_costed else None
     raw_ov_review = _safe_sum(r["review_usd"] for r in review_costed) if review_costed else None
     raw_ov_review_den = _safe_sum(r["total_usd"] for r in review_costed) if review_costed else None
+    replaced_costed = [r for r in run_rows if r["replaced_attempt_usd"] is not None and r["total_usd"] is not None and r["total_usd"] > 0]
+    raw_ov_replaced = _safe_sum(r["replaced_attempt_usd"] for r in replaced_costed) if replaced_costed else None
+    raw_ov_replaced_den = _safe_sum(r["total_usd"] for r in replaced_costed) if replaced_costed else None
     total_vals = [r["total_usd"] for r in run_rows if r["total_usd"] is not None]
     raw_ov_total = _safe_sum(total_vals) if total_vals else None
+    overall_replaced_pct = (
+        round(p, 1)
+        if raw_ov_replaced is not None and raw_ov_replaced_den is not None
+        and (p := _safe_pct(raw_ov_replaced, raw_ov_replaced_den)) is not None
+        else None
+    )
 
     overall_unmerged_pct = (
         round(p, 1)
@@ -4997,6 +5383,8 @@ def collect_totals(runs_dir: Path, since: str | None = None, *, explicit_runs_di
         "review_usd": round(raw_ov_review, 2) if raw_ov_review is not None else None,
         "total_usd": round(raw_ov_total, 2) if raw_ov_total is not None else None,
         "unmerged_spend_pct": overall_unmerged_pct,
+        "replaced_attempt_usd": round(raw_ov_replaced, 2) if raw_ov_replaced is not None else None,
+        "replaced_attempt_spend_pct": overall_replaced_pct,
         "review_spend_pct": overall_review_pct,
         "unmerged_partial": overall_unmerged_partial,
         "review_partial": overall_review_partial,
