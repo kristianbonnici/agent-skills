@@ -1,5 +1,14 @@
 # reviewer-benchmark changelog
 
+## 1.11.0 (2026-12-22)
+
+- **Promote Claude Opus 5.6 and Sonnet 5.6 into built-in benchmark models and canonical chart metadata:**
+  - Added `"opus56-high"`, `"opus56-xhigh"`, `"sonnet56-high"` and `"sonnet56-xhigh"` (`kind: "claude"`, models `claude-opus-5-6` and `claude-sonnet-5-6` at the `effort` in the ID, 30-minute paid brief) to `MODELS` in `scripts/bench`. `"opus"`, `"sonnet"` and `"haiku"` stay Claude 5.5, for saved runs and because Antigravity's Claude bucket still serves 5.5.
+  - Added the four rows to `MODELS` in `scripts/chart_meta.py`, so `scripts/recall-chart` brackets each 5.6 model's two levels, apart from its 5.5 row, and neither chart needs `--label` for them.
+  - Updated `ACTIVE_GATE_MODELS` for `review-gate 8.35.0`: added `"opus56-xhigh"`, `"sonnet56-xhigh"` and `"sonnet56-high"`, and kept `"opus"` and `"sonnet"`, which the gate launches through Antigravity at `high`. `"opus56-high"` is benchmarked but the gate never runs it, so it has no `gate` badge. This repairs the test that compares the set with the gate's lineups, which had failed since `review-gate 8.35.0` named Claude 5.6.
+- **Rebuilt both public charts at Set 1.13** (16 changes, 256 known defects, 30 blockers). Known defects found, and blockers: Opus 5.6 52.0% and 22.5 of 30 at `xhigh`, 46.7% and 21.5 at `high`; Sonnet 5.6 45.3% and 19 at `xhigh`, 42.0% and 17 at `high`; against Opus 5.5's 28.3% and 13.5 and Sonnet 5.5's 23.0% and 6, both at `high`.
+- `tests/reviewer-benchmark-test` covers the four built-in runs (model, effort, paid brief) beside the 5.5 ones, their chart metadata, brackets and badges, and a 5.6 row that keeps its level when alone.
+
 ## 1.10.0 (2026-12-18)
 
 - **Promote Gemini Helium (`helium-high` and `helium-xhigh`) into built-in benchmark models and canonical chart metadata:**

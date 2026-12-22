@@ -61,6 +61,10 @@ MODELS = {
     "kimi31":         ("Kimi K3.1 Pro",         "high",   "Kimi K3.1 Pro (high)",          "Kimi Pro\n(high)", "Moonshot"),
     "hungerg":        ("HungerG Free",          None,     "HungerG Free",                  "HungerG\nFree",    "Other"),
     "cr-opus-high":   ("Opus 5.5 /code-review", "high",   "Opus 5.5 /code-review (high)",  "Opus CR\n(high)",  "Anthropic"),
+    "opus56-xhigh":   ("Opus 5.6",              "xhigh",  "Opus 5.6 (xhigh)",              "Opus 5.6\n(xhigh)",   "Anthropic"),
+    "opus56-high":    ("Opus 5.6",              "high",   "Opus 5.6 (high)",               "Opus 5.6\n(high)",    "Anthropic"),
+    "sonnet56-xhigh": ("Sonnet 5.6",            "xhigh",  "Sonnet 5.6 (xhigh)",            "Sonnet 5.6\n(xhigh)", "Anthropic"),
+    "sonnet56-high":  ("Sonnet 5.6",            "high",   "Sonnet 5.6 (high)",             "Sonnet 5.6\n(high)",  "Anthropic"),
     "opus":           ("Opus 5.5",              "high",   "Opus 5.5",                      "Opus\n5.5",        "Anthropic"),
     "sonnet":         ("Sonnet 5.5",            "high",   "Sonnet 5.5",                    "Sonnet\n5.5",      "Anthropic"),
     "haiku":          ("Haiku 5.5",             "high",   "Haiku 5.5",                     "Haiku\n5.5",       "Anthropic"),
@@ -84,8 +88,8 @@ SINGLETON_HIDE_VARIANT = frozenset({
 # Active review-gate reviewers (marked with the `gate` badge on recall-chart and
 # kept on the default heatmap even below the default 15% floor).
 ACTIVE_GATE_MODELS = frozenset({
-    "neon-orch", "helium-xhigh", "helium-high", "sol-medium", "opus", "sonnet", "haiku",
-    "kimi31", "deepseek-max", "glm-max",
+    "neon-orch", "helium-xhigh", "helium-high", "sol-medium", "opus56-xhigh",
+    "sonnet56-xhigh", "sonnet56-high", "opus", "sonnet", "haiku", "kimi31", "deepseek-max", "glm-max",
 })
 
 RECALL_MODEL_META = {
