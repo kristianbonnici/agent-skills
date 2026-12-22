@@ -71,4 +71,4 @@ You and every subagent share one Codex subscription. Policy: [quota-recovery.md]
 
 - **The session has to stay open.** Subagents live inside this Codex session, so it must stay running. Keep the machine awake yourself ([machine.md](machine.md#4-keeping-the-computer-awake)).
 - **No wake-up after a usage reset.** If the window runs out, the run pauses until the session is resumed.
-- **OpenAI models only.** Subagents run models available to Codex. For Claude tasks, or for fast helpers on Antigravity or OpenCode, prefer T3.
+- **OpenAI models only.** Subagents run models available to Codex, so this is the one host whose tasks don't run on Claude, the primary subscription ([routing.md](routing.md#1-claude-the-only-primary-subscription)): say so in the contract, size the run for Codex's small plan, and prefer T3 whenever it is available, for Claude tasks and for fast helpers on Antigravity or OpenCode.

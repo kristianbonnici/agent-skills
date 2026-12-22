@@ -1,5 +1,19 @@
 # long-horizon-orchestrator changelog
 
+## 5.61.0 (2026-12-22)
+
+- **Claude models are the only primary task agents (`SKILL.md`, `references/{routing,quota-recovery,contract,integration,provider-profile,task-brief,final-report,ledger,run-watch,host-t3,host-codex}.md`):**
+  - Claude Max 20x (`claudeAgent`) runs every primary task: `claude-opus-5-6` by default, `claude-sonnet-5-6` for bounded tasks, `claude-fable-5-2` sparingly. Antigravity (Google AI Pro, $20) joins ChatGPT Plus, OpenCode Go and Copilot as a small plan that never absorbs primary tasks. Plain Codex, which can launch nothing else, is the one host whose tasks run elsewhere.
+  - Removed: peer primary subscriptions, routing tasks to the one with most pace room, Antigravity primary tasks and optional Claude tasks on its `claude_and_gpt_models` bucket, and the weekly-limit handoff between primaries. Four work types move instead of five. When Claude's week or the run's budget is spent more than about 5 hours before its reset, work goes to the Claude API credits where the contract allows, else parks. The handoff mechanics in `host-t3.md` now serve moves between the Claude subscription and the API credits.
+  - Fix-ups on Claude tasks run Opus 5.6 (`high`, or `xhigh` when warranted) and never leave Claude. A fix-up on a task the user placed in a small or free pool may escalate to Opus 5.6 while Claude has room and a reviewer independent of every authoring family remains.
+  - Antigravity's budgets put `review-gate`'s expected Gemini reviews first and give Helium and Neon helpers only what is left, per run and per wave. Points measured on Ultra ($200) are named as a floor for Pro, not an estimate. `review-gate`'s reviewer routing is unchanged.
+- **`scripts/run-watch`:**
+  - The stopped-review cue says `fix-up keeps Claude` for a Claude task, whether or not Codex is short, and never names another model to switch to. Any other family may switch to `Claude (Opus)`, except a Gemini diff while Codex is short or already an author, which would leave no independent reviewer. OpenCode's DeepSeek, GLM, Beam and Kimi are now recognized as one `free-pool` family, so their tasks get the cue too.
+  - New optional `watch.json` key `"peer_primary_weeks"`, checked in `watch_key_faults` against `PEER_WEEKS` (`claude.weekly`, `codex.weekly`, `antigravity.gemini_models_weekly`), with hints for near names.
+- **`scripts/heartbeat`:** `peer_launch_cues` reads its weeks from `"peer_primary_weeks"` and says nothing with fewer than two, so by default no line asks to move launches to Antigravity. The last-5-hours mark line is unchanged for every weekly window.
+- Tests: `tests/run-watch-test` (the cue for Claude, Gemini, Codex, free-pool and mixed authors, with and without Codex short; the new key's validation) and `tests/orchestrator-scripts-test` (the same cue across model names; the expiring-peer line silent without the key, with one week or with only wrong entries, and spoken with two; the last-5-hours line without the key).
+- Why: with Antigravity on a $20 plan, a cue or rule that treats it as Claude's peer would move whole tasks onto a window sized for reviews and helpers, and starve the review gate's Gemini reviewers.
+
 ## 5.60.0 (2026-12-22)
 
 - **Claude tasks on `claudeAgent` default to Claude 5.6 (`SKILL.md`, `references/{routing,contract,integration,finish,host-t3,ledger,quota-recovery,provider-profile,final-report}.md`):**

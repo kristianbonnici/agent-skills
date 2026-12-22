@@ -114,7 +114,7 @@ Each line starts with a word saying what it is:
                    `stopped_reviews_seen`), so a running task that hits a stop rule and tries to self-chain
                    rework wakes the orchestrator within one heartbeat; when that stop is the task's latest
                    finalized review and it stopped on "review didn't converge", it ends "; next: ..." naming
-                   what is due (a Fable second opinion, the fix-up's peer-family switch, the split path)
+                   what is due (a Fable second opinion, the fix-up's model family, the split path)
   full-check:      emitted once per merged local task (marked `"status": "merged"` in `watch.json` or newly
                    observed as `merged <task>` in reflog, persisted in `full_check_warned` and cleared once
                    valid) whose existing regular non-symlink `<run>/<task>/handoff.md` lacks a valid non-fenced,
@@ -317,6 +317,7 @@ WATCH_KEYS = {
     "tasks": "object", "machines": "object", "next_run": "object", "leases": "string", "lease_prefix": "string",
     "vms": "array", "watcher": "string", "finishing": "string", "finished": "string", "fable_opinions": "object",
     "timezone": "string",   # L-J4JR: the run's IANA zone (optional: a run from before 5.59.0 has none)
+    "peer_primary_weeks": "array",   # optional, only for a run whose tasks may launch on 2 or more subscriptions
 }
 # keys written for one of WATCH_KEYS, said with the refusal or the wake's line (a near spelling is found as well)
 WATCH_KEY_HINTS = {
@@ -326,7 +327,9 @@ WATCH_KEY_HINTS = {
     "repository": ("repo",), "checkout": ("repo",), "start": ("started",), "queue": ("queued",),
     "computers": ("machines",), "keep_awake": ("keep_awake_pid",), "caffeinate_pid": ("keep_awake_pid",),
     "sampler": ("sampler_pid",), "lease": ("leases",), "lease_name": ("lease_prefix",), "vm": ("vms",),
-    "previous": ("previous_run",), "tz": ("timezone",), "time_zone": ("timezone",), "zone": ("timezone",),
+    "peer_weeks": ("peer_primary_weeks",), "primary_weeks": ("peer_primary_weeks",),
+    "peer_primaries": ("peer_primary_weeks",), "previous": ("previous_run",),
+    "tz": ("timezone",), "time_zone": ("timezone",), "zone": ("timezone",),
 }
 # L-XEXJ: canonical usage_marks keys ("<provider>.<window>") matching scripts/provider-usage and scripts/heartbeat,
 # one owner (heartbeat reads these from here via RUN_WATCH_SHARED, and tests hold them against provider-usage,
@@ -348,6 +351,15 @@ USAGE_MARK_KEYS = (
     "opencode_go.monthly",
     "copilot.monthly",
 )
+# the weeks "peer_primary_weeks" may name, each with its 5-hour window, one owner (heartbeat's peer_launch_cues reads
+# it from here): the weeks task_weekly_windows can tell a task draws on. Claude is the only primary subscription by
+# default, so none is a peer until a run names two. Left out: a model's own cap inside a week (Fable's, Argon's) and
+# Antigravity's claude_and_gpt_models_weekly (review-gate caps it at 80%, so its room is never tasks' to spend).
+PEER_WEEKS = {
+    "claude.weekly": "claude.five_hour",
+    "codex.weekly": "codex.five_hour",
+    "antigravity.gemini_models_weekly": "antigravity.gemini_models_five_hour",
+}
 USAGE_MARK_PROVIDER_ALIASES = {
     "opencode": "opencode_go",
     "agy": "antigravity",
@@ -530,6 +542,12 @@ def watch_key_faults(watch: dict, keys=None) -> list:
             if zone is None:
                 faults.append(f"\"timezone\" {json.dumps(watch[key])} is no IANA time zone this computer knows "
                               "(as \"Europe/Helsinki\"), so times show in this computer's own zone")
+        elif key == "peer_primary_weeks":
+            for week in watch[key]:
+                if not isinstance(week, str) or week not in PEER_WEEKS:
+                    hint = usage_mark_hint(week, PEER_WEEKS) if isinstance(week, str) else ""
+                    faults.append(f"\"peer_primary_weeks\" entry {json.dumps(week)} is no week tasks can launch on"
+                                  f"{hint or ' (one of ' + ', '.join(PEER_WEEKS) + ')'}")
     return faults
 
 
@@ -2399,10 +2417,14 @@ FAMILY_WORDS = {
     "claude": "Claude", "opus": "Claude", "sonnet": "Claude", "fable": "Claude", "haiku": "Claude",
     "gemini": "Gemini", "neon": "Gemini", "hydrogen": "Gemini", "helium": "Gemini", "argon": "Gemini", "carbon": "Gemini",
     "codex": "Codex", "gpt": "Codex", "sol": "Codex", "terra": "Codex",
+    # routing.md's free pool (OpenCode's free tier and Go): one family, since a task moves between its models
+    "deepseek": "free-pool", "glm": "free-pool", "beam": "free-pool", "kimi": "free-pool",
 }
-PEER_PRIMARY = {"Claude": "Gemini (Neon)", "Gemini": "Claude (Opus)"}
+# routing.md section 1: Claude is the only primary subscription, so a fix-up only ever moves to it, never off it
+PRIMARY_FAMILY = "Claude"
+PRIMARY_MODEL = "Claude (Opus)"
 # integration.md's escalation rule, said whole: a fix-up keeps the task's family unless all of it holds
-ESCALATE = ("it must switch to {peer} if it stalled on correctness, algorithm or parser blockers and that family's "
+ESCALATE = (f"it may switch to {PRIMARY_MODEL} if it stalled on correctness, algorithm or parser blockers and Claude's "
             "windows, run budget and an independent reviewer have room")
 FIXUP_DIR = re.compile(r"^review-fix(?:up)?(?:-?[1-9]\d*|-?[A-Za-z])?$")
 FIXUP_CAP = 2   # integration.md: at most two fix-ups per task, its milestones together
@@ -2517,17 +2539,17 @@ def stopped_review_next(run_dir: str, task_dir: str, task: dict, folder: str, da
     fams = model_families(data.get("author")) or model_families(task.get("model")) or model_families(task.get("harness"))
     if fixups >= FIXUP_CAP:
         due.append(f"no fix-up left ({fixups} used): waits for the owner")
-    elif len(fams) > 1:
-        due.append("fix-up keeps its families (" + " + ".join(sorted(fams)) + " already switched)")
     elif fams:
-        fam = next(iter(fams))
-        if fam in PEER_PRIMARY:
-            if short_codex():
-                due.append(f"fix-up keeps {fam} (Codex short)")
-            else:
-                due.append(f"fix-up keeps {fam}; {ESCALATE.format(peer=PEER_PRIMARY[fam])}")
+        said = " + ".join(sorted(fams))
+        if PRIMARY_FAMILY in fams:
+            due.append(f"fix-up keeps {PRIMARY_FAMILY}" + (f" ({said} already switched)" if len(fams) > 1 else ""))
+        # with Claude and Gemini both authors, only Codex is left to cross-review the diff
+        elif "Gemini" in fams and "Codex" in fams:
+            due.append(f"fix-up keeps {said} (no independent reviewer left beside Claude)")
+        elif "Gemini" in fams and short_codex():
+            due.append(f"fix-up keeps {said} (Codex short)")
         else:
-            due.append(f"fix-up keeps {fam}; {ESCALATE.format(peer='a roomy peer primary (Claude or Gemini)')}")
+            due.append(f"fix-up keeps {said}; {ESCALATE}")
     split_of = task.get("split_of")
     if (isinstance(split_of, str) and split_of.strip()) or folder.startswith("review-split"):
         of = f" (split of {single_line_safe(' '.join(split_of.split())[:60])})" if isinstance(split_of, str) and split_of.strip() else ""

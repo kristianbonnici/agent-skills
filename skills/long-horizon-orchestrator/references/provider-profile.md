@@ -24,19 +24,19 @@ The owner may edit it at any time, and their statements win over this reference.
 # Providers
 
 ## Plans
-- Claude: <plan, e.g. Max 20x — peer primary> (detected <date>); Fable <included, up to <n>% of the week, in its own week `weekly_fable` | not included: usage credits only> (Anthropic's help pages, <date>)
-- Antigravity: <plan, e.g. Google AI Ultra ($200) — peer primary> (owner, <date>); usage read live by `agy -p /usage`, with `gemini_models` (`five_hour` + `weekly`: Neon, Orchestrator Neon, Gemini Helium, Hydrogen, 3.8 Flash) and `claude_and_gpt_models` (`five_hour` + `weekly`: Opus 5.5 / Sonnet 5.5 up to `high`, never `xhigh`; never `GPT-OSS 120B`)
+- Claude: <plan, e.g. Max 20x — primary, the only one> (detected <date>); Fable <included, up to <n>% of the week, in its own week `weekly_fable` | not included: usage credits only> (Anthropic's help pages, <date>)
+- Antigravity: <plan, e.g. Google AI Pro ($20) — non-primary> (owner, <date>); usage read live by `agy -p /usage`, with `gemini_models` (`five_hour` + `weekly`: <the models the group's note lists>) and `claude_and_gpt_models` (`five_hour` + `weekly`: Opus 5.5 / Sonnet 5.5 up to `high`, never `xhigh`; never `GPT-OSS 120B`)
 - Codex: <plan, e.g. ChatGPT Plus — non-primary> (detected <date>)
 - OpenCode: free models (owner, <date>), rate-limited model by model; OpenCode Go <plan and price — non-primary>, Extra Usage off, as their backup (owner, <date>); the free tier's usage not readable
 - Copilot: <plan, e.g. student (free_educational_quota) — non-primary>, Auto routing only (<model it routes to>), <n> units a month (detected <date>); usage read by `gh api /copilot_internal/user`
 
 ## Preferences
-- Peer primary subscriptions: Claude Max 20x and Antigravity Ultra ($200) operate as peer primaries; route tasks across them by live capacity and model fit (`claude-opus-5-6` for highest-stakes logic/architecture or when Claude has room; plain `gemini-4-neon` at `high` — or `xhigh` with a named benefit — for all Antigravity primary tasks; never `gemini-pro-orchestrator-neon`) (owner, <date>)
-- Computer use: <e.g. Cua Driver from the task's own harness (Claude or Antigravity); Codex on GPT-6.1 Terra only as a fallback for a step that failed, while it has room> (owner, <date>)
-- Fast helpers inside tasks, for research, retrieval and simple steps: Antigravity's Gemini Helium at `high` first while `gemini_models_five_hour` < ~85% and the Gemini weekly budget has room, then OpenCode's <models good enough> at `high` (free tier then Go), then Copilot, never task agents unless the user asks (owner, <date>)
-- Advanced helpers inside non-Neon tasks, for bounded harder sub-tasks: plain Gemini 4 Neon at `high`, within the run's `gemini_models_weekly` budget (owner, <date>)
-- Antigravity `claude_and_gpt_models` bucket: use for Claude code reviews (`review-gate` while under ~80%, sparing Claude Max, especially for Gemini-authored changes or when Claude Max's week is tight) and optionally bounded Claude tasks (`high`, never `xhigh`) when calibrated room allows; never `GPT-OSS 120B` (owner, <date>)
-- Quotas: short 5-hour resets pause and resume on the same thread; weekly limits or run weekly budgets may spill queued or running tasks once per task between peer primary subscriptions via clean handoff (small plans never absorb primary tasks; the orchestrator never switches its own thread) (owner, <date>)
+- Primary subscription: Claude Max 20x runs all primary task agents (`claude-opus-5-6` by default, `claude-sonnet-5-6` for bounded tasks, `claude-fable-5-2` sparingly); Antigravity Pro ($20), ChatGPT Plus, OpenCode Go and Copilot are non-primary and give reviewers, bounded helpers and strength fallbacks only (owner, <date>)
+- Computer use: <e.g. Cua Driver from the task's own harness (Claude); Codex on GPT-6.1 Terra only as a fallback for a step that failed, while it has room> (owner, <date>)
+- Fast helpers inside tasks, for research, retrieval and simple steps: Antigravity's Gemini Helium at `high` first while `gemini_models_five_hour` < ~85% and the Gemini weekly budget has room beyond the expected reviews, then OpenCode's <models good enough> at `high` (free tier then Go), then Copilot, never task agents unless the user asks (owner, <date>)
+- Advanced helpers inside tasks, for bounded harder sub-tasks: plain Gemini 4 Neon at `high`, by counted calls, within what the run's `gemini_models_weekly` budget has left after the expected reviews (owner, <date>)
+- Antigravity `claude_and_gpt_models` bucket: use for Claude code reviews (`review-gate` while under ~80%, sparing Claude Max, especially for Gemini-authored changes or when Claude Max's week is tight; `high`, never `xhigh`), never for tasks; never `GPT-OSS 120B` (owner, <date>)
+- Quotas: short 5-hour resets pause and resume on the same thread; once Claude's week or the run's Claude budget is spent far from its reset, remaining tasks are parked, or go to the Claude API credits where the contract allows (small plans never absorb primary tasks; the orchestrator never switches its own thread) (owner, <date>)
 - On Claude, Opus 5.6 handles complex tasks too; Fable 5.2 only where Opus would probably fall short, never the default, never for helpers or reviewers, and stays the sole orchestrator second-opinion model (owner, <date>)
 
 ## Machine: <computer>
@@ -53,9 +53,9 @@ The owner may edit it at any time, and their statements win over this reference.
 - claude/<plan> five_hour: ~<n>% per task-hour (run <ledger name>)
 - claude/<plan> weekly: ~<n> points per Opus task-hour with its reviews, <m> tasks at once (run <ledger name>)
 - claude/<plan> weekly_fable: ~<n> points per Fable task-hour at <effort>, and ~<m> points of the all-models week (run <ledger name>)
-- antigravity/gemini_models_weekly: ~<n> points per Neon task-hour; ~<m> points per plain Neon `xhigh` review round (initial Ultra $200 default ~0.5 pt/task-hr, ~0.2–0.3 pt/review round; run <ledger name>)
+- antigravity/gemini_models_weekly: ~<n> points per Helium `xhigh` review round; ~<m> points per plain Neon `xhigh` review round (on <plan>: a figure from Ultra $200 doesn't hold on Pro $20; run <ledger name>)
 - antigravity/gemini_models: <n> Helium hand-offs took the 5-hour window from <a>% to <b>%; <k> Neon advanced helper hand-offs took the week from <c>% to <d>% (run <ledger name>)
-- antigravity/claude_and_gpt_models: ~<n> pt weekly (~<m> pt 5h) per Sonnet 5.5 `high` review round; ~<p> pt weekly (~<q> pt 5h) per Opus 5.5 `high` review round; <r> Claude tasks took the week from <a>% to <b>% (initial Ultra $200 observations ~0.8 / ~1.15 and ~3 / ~6; run <ledger name>)
+- antigravity/claude_and_gpt_models: ~<n> pt weekly (~<m> pt 5h) per Sonnet 5.5 `high` review round; ~<p> pt weekly (~<q> pt 5h) per Opus 5.5 `high` review round (on <plan>, as above; run <ledger name>)
 - copilot/<plan> monthly: <n> hand-offs of <kind>, <tokens> input tokens, took <a> units (run <ledger name>)
 - opencode/<model>: rate-limited after <n> requests in <m> minutes; switched to <model or provider> (run <ledger name>)
 - review-gate round time: Light ~<m>m, Standard ~<m>m, Deep ~<m>m per round (defaults when uncalibrated: Light ~10–15m, Standard ~20–30m, Deep ~30–60m; run <ledger name>)

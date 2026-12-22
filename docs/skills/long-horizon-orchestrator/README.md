@@ -8,10 +8,10 @@ agent, reviewed and merged by itself, and a plain-language report at the end. Ve
 
 ```mermaid
 flowchart TD
-  plan([Task list, or plan one]) --> contract["Contract: tasks, waves, peer primary routing,<br/>review levels, budgets, permissions"]
+  plan([Task list, or plan one]) --> contract["Contract: tasks on Claude, waves,<br/>review levels, budgets, permissions"]
   contract -->|one approval| prep["Prepare: ledger, warm-up,<br/>leases, usage sampler, common file"]
   prep --> launch["Launch a wave: one agent per task,<br/>own worktree, own brief"]
-  launch --> work["Task works; may hand research and<br/>simple steps to Hydrogen-first helpers"]
+  launch --> work["Task works; may hand research and<br/>simple steps to Helium-first helpers"]
   work --> gate["review-gate: level by what the diff touches,<br/>reviewers of another family (+ visual review)"]
   gate -->|review stopped converging| ready([Report ready: orchestrator decides])
   gate --> checks["Rebase, full checks, live UI check"]
@@ -22,11 +22,12 @@ flowchart TD
   wake -->|dependents now unblocked| launch
   wake -->|"limit: 5-hour window"| pause["Pause; resume on the same<br/>thread after the reset"]
   pause --> work
-  wake -->|"limit: weekly limit or budget on a peer primary"| spillover["Spill queued work or hand off<br/>a running task once to the peer primary"]
-  spillover --> work
-  wake -->|"limit: Claude's Fable week or its budget"| opus["A Fable task goes on<br/>on Opus 5.5, same thread"]
+  wake -->|"limit: Claude's week or budget, far from its reset"| weekly["Claude API credits if the contract<br/>allows them, else park the rest"]
+  weekly -->|on the credits| work
+  weekly -->|parked| finish
+  wake -->|"limit: Claude's Fable week or its budget"| opus["A Fable task goes on<br/>on Opus 5.6, same thread"]
   opus --> work
-  wake -->|"limit: free model"| move["Move on: OpenCode Go ⇄ free ⇄ Hydrogen,<br/>then Terra or Sonnet"]
+  wake -->|"limit: free model"| move["Move on: OpenCode Go ⇄ free ⇄ Helium,<br/>then Terra or Sonnet"]
   move --> work
   wake -->|"down to final tasks; a run waits behind"| nextrun["Start the waiting run:<br/>its start message"]
   wake -->|all tasks done or parked| finish["Finish: final checks, restore the<br/>user's state, run map and report"]
