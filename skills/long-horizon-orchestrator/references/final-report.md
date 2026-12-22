@@ -40,7 +40,7 @@ The reader is returning after hours away, and probably after several tasks' wort
 
 <With usage samples: the usage line from `summary.txt`, its second line (see "Usage graphs" below), for example: "Usage: Claude weekly 62% → 59% left, Fable weekly 90% → 71% left; Codex weekly 100% → 96% left; Antigravity Gemini weekly 100% → 94.6% left, Claude and GPT weekly 100% → 92% left; Copilot monthly 88% → 85% left; Claude API credits $314 → $200 left (estimate; $114 expired at 02:00). The Mac peaked at 72% CPU, 61% GPU and 49.8 of 64 GB memory, and free disk went from 168.6 to 151.2 GB.">
 
-<In T3, the cost line from `summary.txt` (see "Cost at API prices" below), for example: "Cost at API prices (estimate): $631 — what the run's tokens would have cost at the providers' API list prices, not what the subscriptions cost. By role: orchestrator $50.19, tasks $544, reviewers $36.02, helpers $0.33. By model: claude-opus-5-5 $423, claude-fable-5-2 $175, … Incomplete: its harness keeps no token counts that can be read (copilot): 1 thread. Prices: …">
+<In T3, the cost line from `summary.txt` (see "Cost at API prices" below), for example: "Cost at API prices (estimate): $631 — what the run's tokens would have cost at the providers' API list prices, not what the subscriptions cost. By role: orchestrator $50.19, tasks $544, reviewers $36.02, helpers $0.33. By model: claude-opus-5-6 $423, claude-fable-5-2 $175, … Incomplete: its harness keeps no token counts that can be read (copilot): 1 thread. Prices: …">
 
 <When `costs.json`, finished `review*/review.json` records, or `times.log` are present: the deterministic efficiency line from `summary.txt` (its last line, or with `--round` the one before the all-rounds line), for example: "Efficiency: reviews 24% of cost | gates 1 Deep, 3 Standard, 0 Light | avg 1.8 rounds/gate | 0 zero-blocker extra rounds | longest wait 14m".>
 
@@ -77,7 +77,7 @@ The reader is returning after hours away, and probably after several tasks' wort
 
 <One closing line: checks passed on <OS>, <other OSes> untested; when tasks left theoretical or negligible reviewer-held cases undone, "<N> narrow reviewer-held edge cases were left undone in task handoffs; ask if you want the list"; branches, worktrees and merged tasks' scratch and harness temp folders cleaned up (or what was kept, and how to restore; an unmerged task's folder holds `KEEP` until the user deletes it); ledger at <path>, run directory <size> (`prune-runs --size`, with what its second line counts of harness temp folders still left); run map at <path>/run-map.html, to open in a browser; detailed technical notes available on request. By how the offer went: offered with its tour, add "The report waits in the notch to listen to, with a tour of the run: press Tour."; offered without it, add "The report waits in the notch to listen to."; and either way without its tour, with OrbOS's walkthrough tool, add "Ask me to walk you through the run for a tour in the notch (its steps are in <run directory>/report/tour.json)." Not offered: nothing. Add this clause after report-offer has offered the saved copy, so the card's Full Text lacks only it.>
 
-<One usage line, for example: "Usage: Claude Max 20x went from 9% to 31% of the week, its Fable week from 10% to 29% (budget 40%); Codex Plus from 16% to 22%; Antigravity's Gemini week from 1% to 9% (budget 30), its Claude & GPT week from 5% to 13% (budget 25); Claude API credits $314 → $200 left (an estimate; $114 of it expired), when the run spent some, they expired or an estimate was incomplete." Add any pause for a reset (which tasks, from when to when), any Fable task that moved to Opus 5.5 when the Fable week ran out or passed its budget (which task, when, and the Fable week then), any task routed or moved to a peer primary subscription after a weekly limit or weekly budget (which task, when, from which subscription to which, and why), and any other run that used the same subscriptions meanwhile.>
+<One usage line, for example: "Usage: Claude Max 20x went from 9% to 31% of the week, its Fable week from 10% to 29% (budget 40%); Codex Plus from 16% to 22%; Antigravity's Gemini week from 1% to 9% (budget 30), its Claude & GPT week from 5% to 13% (budget 25); Claude API credits $314 → $200 left (an estimate; $114 of it expired), when the run spent some, they expired or an estimate was incomplete." Add any pause for a reset (which tasks, from when to when), any Fable task that moved to Opus 5.6 when the Fable week ran out or passed its budget (which task, when, and the Fable week then), any task routed or moved to a peer primary subscription after a weekly limit or weekly budget (which task, when, from which subscription to which, and why), and any other run that used the same subscriptions meanwhile.>
 ```
 
 ## Pictures
@@ -96,7 +96,7 @@ The run map, the charts and the run-time line are all drawn from one facts file 
 
 ### Where the facts come from
 
-- **Harness, model and reasoning level:** the host's record you saved at launch, never an agent's description of itself. Note every level change you made during the run. A task's `agent` is only that label (`"Claude Code (T3) · Opus 5.5"`): the map reads the card's maker icon from its model, so a label without one gets a letter instead. A trailing `(...)` in an agent or helper label is parsed as reasoning effort only when it names a recognized level (`above`, `above extra high`, `max`, `ultra`, `ultracode`, `ultrathink`, `xhigh`, `extra high`, `high`, `medium`, `low`) or a transition (`→` / `->`) between them; model codenames and tags such as `(Neon)`, `(Orchestrator)` or `(free)` stay in the model name.
+- **Harness, model and reasoning level:** the host's record you saved at launch, never an agent's description of itself. Note every level change you made during the run. A task's `agent` is only that label (`"Claude Code (T3) · Opus 5.6"`): the map reads the card's maker icon from its model, so a label without one gets a letter instead. A trailing `(...)` in an agent or helper label is parsed as reasoning effort only when it names a recognized level (`above`, `above extra high`, `max`, `ultra`, `ultracode`, `ultrathink`, `xhigh`, `extra high`, `high`, `medium`, `low`) or a transition (`→` / `->`) between them; model codenames and tags such as `(Neon)`, `(Orchestrator)` or `(free)` stay in the model name.
 - **Computer:** in a run on several computers, each task's `computer` (`"den-mac"`), from the ledger's tasks table; the map shows it after the model.
 - **Launch time:** the host's creation time for the task's thread or agent. Convert UTC to the run's clock (`watch.json`'s `"timezone"`, else the user's local time); every time in the facts is on that clock.
 - **Merge time:** the integration branch's reflog, which shows when each task's merge moved it (`TZ=<watch.json's "timezone"> git reflog show <branch> --date=format-local:'%H:%M:%S'`, on the run's clock; without a timezone, plain `git reflog`'s local time). A commit's own date is not its merge time: rebases rewrite it.
@@ -178,7 +178,7 @@ A top-down `flowchart TB`, built like this:
 
 - **Orchestrator:** one node at the top, with its harness, model and reasoning level, and the whole run's time (`whole run 6h 45m, worked 25m`). Add any pause as a line, such as `paused 04:17–05:55 · Claude limit`.
 - **Tasks:** one node per agent that worked on a task, labelled with the task ID and a plain name. Add a second line only for something the reader must notice, such as `blocked: needs API key`, `crashed twice` or `1 screen check left for you`.
-- **Harness and model:** if every task ran on the same harness and model, say it once at the start of the title (`All tasks: Claude Code · Opus 5.5`). Otherwise give each task node a line such as `Codex · GPT-6.1 Sol (High)`, because the same model at a different level is a different worker. The colour shows the level band either way.
+- **Harness and model:** if every task ran on the same harness and model, say it once at the start of the title (`All tasks: Claude Code · Opus 5.6`). Otherwise give each task node a line such as `Codex · GPT-6.1 Sol (High)`, because the same model at a different level is a different worker. The colour shows the level band either way.
 - **Launch arrows:** a thin arrow from the orchestrator to every task that started without waiting for another task, whenever it was launched. A task launched hours later because of a quota pause still gets one. Tasks that waited hang below what they waited for instead.
 - **Waits:**
   - **Needed its code:** a thick amber arrow (`==>`) from the prerequisite to the task that needed it.
@@ -191,11 +191,11 @@ A top-down `flowchart TB`, built like this:
 
 ```mermaid
 ---
-title: "All tasks: Claude Code · Opus 5.5 · grey dashed = waited for a free place · amber = needed its code · grey pill = helper · faint = merged into main · two-way = QA tested main, then merged its fixes · colour = effort at launch"
+title: "All tasks: Claude Code · Opus 5.6 · grey dashed = waited for a free place · amber = needed its code · grey pill = helper · faint = merged into main · two-way = QA tested main, then merged its fixes · colour = effort at launch"
 ---
 %%{init: {"theme": "base", "fontFamily": "Helvetica Neue, Helvetica, Arial, sans-serif", "themeVariables": {"titleColor": "#71717a", "textColor": "#71717a", "lineColor": "#8a8a93"}, "flowchart": {"curve": "basis", "nodeSpacing": 16, "rankSpacing": 46}}}%%
 flowchart TB
-  O(["Orchestrator<br/>Claude Code · Opus 5.5 (Extra High)<br/>whole run 6h 45m, worked 25m<br/>paused 04:17–05:55 · Claude limit"]):::orch
+  O(["Orchestrator<br/>Claude Code · Opus 5.6 (Extra High)<br/>whole run 6h 45m, worked 25m<br/>paused 04:17–05:55 · Claude limit"]):::orch
   A["A · Settings screen<br/>1 screen check left for you"]:::high
   B1["B · Word counts<br/>crashed twice"]:::xhigh
   D["D · Spell check<br/>blocked: needs API key"]:::ultra

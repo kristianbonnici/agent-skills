@@ -56,7 +56,7 @@ Signs:
 
 Then:
 0. **Check whether a weekly limit or weekly budget stopped it first:** if the stop came from a weekly window or run weekly budget (rather than a 5-hour reset), follow [A weekly limit](#a-weekly-limit) immediately instead of leaving the task paused for a 5-hour resume.
-1. Leave it exactly as it is: its thread, worktree and uncommitted changes. Don't relaunch it, and don't hand it to another provider. The four exceptions: a task on a free model ([below](#a-task-on-a-free-model)), Claude work between the subscription and the owner's API credits as the contract allows ([Claude API credits](#claude-api-credits-use-what-would-expire)), a Fable task stopped by the Fable week, which continues on Opus 5.5 ([Fable 5.2](routing.md#when-the-fable-week-runs-out-or-passes-its-budget)), and a primary task stopped by a weekly limit or weekly budget when a peer primary subscription has ample room ([below](#a-weekly-limit)).
+1. Leave it exactly as it is: its thread, worktree and uncommitted changes. Don't relaunch it, and don't hand it to another provider. The four exceptions: a task on a free model ([below](#a-task-on-a-free-model)), Claude work between the subscription and the owner's API credits as the contract allows ([Claude API credits](#claude-api-credits-use-what-would-expire)), a Fable task stopped by the Fable week, which continues on Opus 5.6 ([Fable 5.2](routing.md#when-the-fable-week-runs-out-or-passes-its-budget)), and a primary task stopped by a weekly limit or weekly budget when a peer primary subscription has ample room ([below](#a-weekly-limit)).
 2. Make sure the resume wake is scheduled (scoped to that provider and window), and mark the task `paused` in the ledger with the blocking provider, window/bucket, and its expected resume time.
 3. On the first wake after that window resets, check whether each task paused on that window is running again. If not, continue it on the same thread: "Your usage limit has reset. Continue the brief from where you stopped." This nudge doesn't count as the task's one nudge for silence.
 
@@ -84,7 +84,7 @@ You don't need a stand-in orchestrator on another provider for this, not even a 
 
 ### A weekly limit
 
-If a provider's weekly window runs out or passes its run weekly budget with work left (Claude's Fable week is different: its task continues on Opus 5.5 on the same thread, [Fable 5.2](routing.md#when-the-fable-week-runs-out-or-passes-its-budget)):
+If a provider's weekly window runs out or passes its run weekly budget with work left (Claude's Fable week is different: its task continues on Opus 5.6 on the same thread, [Fable 5.2](routing.md#when-the-fable-week-runs-out-or-passes-its-budget)):
 
 - **If the week resets within about 5 hours:** a passed run budget no longer binds it, and a week that ran out is waited out as a 5-hour window, then work goes on against the new week's fresh budget ([Expiring weekly room](#expiring-weekly-room-use-it-before-it-resets)).
 - **Peer primary spillover** (when one peer primary subscription — Claude Max 20x or Antigravity Ultra — runs out of its weekly window with reset many hours or days away, OR passes its run weekly budget more than about 5 hours before the reset, while the other peer primary subscription named in the profile has **ample room** — its 5-hour window is under about **50%**, its weekly window is under about **65%**, and its active run weekly budget still has room for the moved task plus its remaining reviews and helpers — enabled by default between peer primary subscriptions unless disabled in the contract):

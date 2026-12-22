@@ -31,13 +31,13 @@ The owner may edit it at any time, and their statements win over this reference.
 - Copilot: <plan, e.g. student (free_educational_quota) — non-primary>, Auto routing only (<model it routes to>), <n> units a month (detected <date>); usage read by `gh api /copilot_internal/user`
 
 ## Preferences
-- Peer primary subscriptions: Claude Max 20x and Antigravity Ultra ($200) operate as peer primaries; route tasks across them by live capacity and model fit (`claude-opus-5-5` for highest-stakes logic/architecture or when Claude has room; plain `gemini-4-neon` at `high` — or `xhigh` with a named benefit — for all Antigravity primary tasks; never `gemini-pro-orchestrator-neon`) (owner, <date>)
+- Peer primary subscriptions: Claude Max 20x and Antigravity Ultra ($200) operate as peer primaries; route tasks across them by live capacity and model fit (`claude-opus-5-6` for highest-stakes logic/architecture or when Claude has room; plain `gemini-4-neon` at `high` — or `xhigh` with a named benefit — for all Antigravity primary tasks; never `gemini-pro-orchestrator-neon`) (owner, <date>)
 - Computer use: <e.g. Cua Driver from the task's own harness (Claude or Antigravity); Codex on GPT-6.1 Terra only as a fallback for a step that failed, while it has room> (owner, <date>)
 - Fast helpers inside tasks, for research, retrieval and simple steps: Antigravity's Gemini Helium at `high` first while `gemini_models_five_hour` < ~85% and the Gemini weekly budget has room, then OpenCode's <models good enough> at `high` (free tier then Go), then Copilot, never task agents unless the user asks (owner, <date>)
 - Advanced helpers inside non-Neon tasks, for bounded harder sub-tasks: plain Gemini 4 Neon at `high`, within the run's `gemini_models_weekly` budget (owner, <date>)
 - Antigravity `claude_and_gpt_models` bucket: use for Claude code reviews (`review-gate` while under ~80%, sparing Claude Max, especially for Gemini-authored changes or when Claude Max's week is tight) and optionally bounded Claude tasks (`high`, never `xhigh`) when calibrated room allows; never `GPT-OSS 120B` (owner, <date>)
 - Quotas: short 5-hour resets pause and resume on the same thread; weekly limits or run weekly budgets may spill queued or running tasks once per task between peer primary subscriptions via clean handoff (small plans never absorb primary tasks; the orchestrator never switches its own thread) (owner, <date>)
-- On Claude, Opus 5.5 handles complex tasks too; Fable 5.2 only where Opus would probably fall short, never the default, never for helpers or reviewers, and stays the sole orchestrator second-opinion model (owner, <date>)
+- On Claude, Opus 5.6 handles complex tasks too; Fable 5.2 only where Opus would probably fall short, never the default, never for helpers or reviewers, and stays the sole orchestrator second-opinion model (owner, <date>)
 
 ## Machine: <computer>
 - Role: <daily | always-on>; <chip, e.g. Apple silicon | Intel>, <memory>; T3 environment label "<label>" (owner, <date>)
