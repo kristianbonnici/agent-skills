@@ -242,7 +242,7 @@ You may use them too, for the run's own chores: collecting thread times for the 
   1. **Helium first (default when Gemini has room):** if Helium is limited, move to OpenCode's free tier (`deepseek-v4.1-flash-free`, then `glm-5.3-flash-free`).
   2. **OpenCode's free tier:** on OpenCode's free tier, delegate the same prompt again to its other good free model, unless the error was "Free usage limit reached", which covers both.
   3. **Go:** then delegate it to `opencode-go/beam-free`, then to `opencode-go/deepseek-v4.1-flash`, then to `opencode-go/glm-5.3-flash`, as far as you need.
-  4. **Antigravity fallback (if OpenCode started first):** if OpenCode started first because Antigravity was busy earlier and `gemini_models_five_hour` now has room, try Helium before Copilot.
+  4. **Antigravity fallback (if OpenCode started first):** if OpenCode started first because Antigravity was busy earlier and **both** `gemini_models_five_hour` (under ~85%) **and** `gemini_models_weekly` now have positive reserve-adjusted helper room strictly beyond outstanding expected Gemini reviews ([The run's Antigravity budgets](#the-runs-antigravity-budgets)), try Helium before Copilot.
   5. **Backup:** when Antigravity and OpenCode are limited, delegate it to Copilot (see "Backup helper" below), if its budget has room.
   6. **Yourself:** when every helper is limited, do the work yourself.
 
@@ -323,7 +323,7 @@ Computer use works only while the Mac is awake and unlocked, and on windows the 
   - Give the expected consumption of the run, whether any window is within about a day of reset (usable up to ~95%, 100% in its final ~5 hours), whether Claude is likely to pause for a 5-hour reset (and until when), and what happens to work left if Claude's week or budget is spent (the Claude API credits, if the contract allows them, else parked).
   - Name any other active run that shares the subscriptions.
   - Give the reason for each task's Claude model, and for any task placed off Claude (only at the user's request).
-  - Say which tasks may use the fast helpers (Helium first while `gemini_models_five_hour` < ~85% and the helpers' part of the Gemini weekly budget has room), and for what.
+  - Say which tasks may use the fast helpers (Helium first while both `gemini_models_five_hour` under ~85% and the Gemini weekly budget have positive reserve-adjusted helper room beyond outstanding expected reviews, [The run's Antigravity budgets](#the-runs-antigravity-budgets)), and for what.
   - Say which tasks may use Neon advanced helpers, and give the run's `antigravity.gemini_models_weekly` budget (covering Helium and Neon reviews, Neon advanced helpers, and Helium fast helpers), with the part set aside for reviews.
   - Give the run's `antigravity.claude_and_gpt_models_weekly` budget when using Antigravity's Claude bucket for reviews, and state whether `claude_and_gpt_models` is preferred for Claude reviews.
   - Give the run's Claude estimate and pace-based weekly budget in points of the all-models week, sized against the week's elapsed share and time to reset rather than a flat fixed percentage ([The run's Claude estimate and budget](#the-runs-claude-estimate-and-budget)).
