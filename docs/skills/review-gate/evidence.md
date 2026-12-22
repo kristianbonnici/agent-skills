@@ -925,6 +925,22 @@ Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers
 
 → *review-gate 8.31.0 (owner, 2026-12-18, after `reviewer-benchmark` Set 1.12; `L-NALZ`).*
 
+## Claude 5.6 reviewers on `claudeAgent` (2026-12-22)
+
+`reviewer-benchmark` Set 1.13 measured Claude Opus 5.6 and Claude Sonnet 5.6 as reviewers on its past changes, scored blind (30 known blockers):
+
+| Reviewer | Recall | Blockers found (of 30) | False share | Minutes a review |
+|---|---|---|---|---|
+| Claude Opus 5.6, xhigh | 52.0% | 22.5 | 0% | 4.5 |
+| Claude Sonnet 5.6, xhigh | 45.3% | 19 | 0% | 5.0 |
+| Claude Sonnet 5.6, high | 42.0% | 17 | 0% | 2.9 |
+
+- **Opus 5.6 at `xhigh` on every look.** It finds the most of the three at under five minutes a review, well inside the smallest paid deadline (20 minutes), so later looks don't need a lower level.
+- **Sonnet 5.6 at `xhigh` on first reads, `high` later and at Light.** `xhigh` finds two more blockers and 3.3 points more of the known defects, which matters where the whole diff is read for the first time at Standard and Deep. A later look checks a fix, a conflict resolution or one question, and a Light change has no logic, so `high` takes 2.9 minutes there instead of 5.0. The benchmark reads whole diffs, so it doesn't measure later looks directly; using `high` there is a judgment from the time saved.
+- **Antigravity stays on 5.5.** Its `claude_and_gpt_models` bucket exposes no Claude 5.6, so Opus 5.5 and Sonnet 5.5 keep their `high` level there. A bucket failover now changes the version, so one rule (`claude_target`) gives the model and level for a bucket and a look, every fallback names the model it launches, and the record counts the two versions as two reviewers.
+
+→ *review-gate 8.35.0 (owner, 2026-12-22, after `reviewer-benchmark` Set 1.13).*
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change:

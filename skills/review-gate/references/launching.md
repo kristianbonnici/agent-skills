@@ -22,7 +22,7 @@ Launch every reviewer of a round at once, read-only, with the brief from [review
 
 ## Before a Go model or an Antigravity reviewer
 
-The Go targets below draw on the owner's OpenCode Go plan, and Antigravity reviewers draw on Antigravity's Gemini windows (Neon and Gemini Helium, shared with the run's helpers and the owner) or its separate `claude_and_gpt_models` bucket (Antigravity Claude Opus 5.5 and Sonnet 5.5), so read those windows first. It spends nothing and takes a second (Antigravity's reading a few):
+The Go targets below draw on the owner's OpenCode Go plan, and Antigravity reviewers draw on Antigravity's Gemini windows (Neon and Gemini Helium, shared with the run's helpers and the owner) or its separate `claude_and_gpt_models` bucket (Antigravity Claude Opus 5.5 and Sonnet 5.5; Antigravity has no Claude 5.6), so read those windows first. It spends nothing and takes a second (Antigravity's reading a few):
 
 ```sh
 <skills folder>/long-horizon-orchestrator/scripts/provider-usage --only opencode_go
@@ -72,8 +72,9 @@ The table's `providerInstanceId` values are single-instance defaults; replace an
 | Reviewer | target | Can open pictures |
 |---|---|---|
 | Codex GPT-6.2 Sol | `{providerInstanceId: "codex", model: "gpt-6.2-sol", options: [{id: "reasoningEffort", value: "medium"}]}` (set the level: Sol defaults to low) | Yes (read tool) |
-| Claude Sonnet 5.5 (`claudeAgent`) | `{providerInstanceId: "claudeAgent", model: "claude-sonnet-5-5", options: [{id: "effort", value: "high"}]}` | Yes (Read tool) |
-| Claude Opus 5.5 (`claudeAgent`) | `{providerInstanceId: "claudeAgent", model: "claude-opus-5-5", options: [{id: "effort", value: "high"}]}` | Yes (Read tool) |
+| Claude Opus 5.6, xhigh (`claudeAgent`; every look) | `{providerInstanceId: "claudeAgent", model: "claude-opus-5-6", options: [{id: "effort", value: "xhigh"}]}` | Yes (Read tool) |
+| Claude Sonnet 5.6, xhigh (`claudeAgent`; Standard and Deep R1, whole-diff fresh looks, visual looks, Deep 2nd opinion) | `{providerInstanceId: "claudeAgent", model: "claude-sonnet-5-6", options: [{id: "effort", value: "xhigh"}]}` | Yes (Read tool) |
+| Claude Sonnet 5.6, high (`claudeAgent`; Light, and every R2+ re-review, scoped fix-up look, rebase look and tag reply) | `{providerInstanceId: "claudeAgent", model: "claude-sonnet-5-6", options: [{id: "effort", value: "high"}]}` | Yes (Read tool) |
 | Claude Sonnet 5.5 (Antigravity) | `{providerInstanceId: "antigravity", model: "claude-sonnet-5-5", options: [{id: "thought_level", value: "high"}]}` (with `interactionMode: "plan"`; set the level, as Antigravity defaults it to `medium`) | Yes (read tool) |
 | Claude Opus 5.5 (Antigravity) | `{providerInstanceId: "antigravity", model: "claude-opus-5-5", options: [{id: "thought_level", value: "high"}]}` (with `interactionMode: "plan"`; set the level, as Antigravity defaults it to `medium`) | Yes (read tool) |
 | DeepSeek V4.1 Flash (free) | `{providerInstanceId: "opencode", model: "opencode/deepseek-v4.1-flash-free", options: [{id: "variant", value: "max"}]}` | No — omit pictures |
@@ -95,7 +96,7 @@ The Go targets start with `opencode-go/`. `opencode/deepseek-v4.1-flash`, `openc
 
 A subagent can't launch agents of its own: there, use the command-line forms for every reviewer, Claude's too (`claude -p`, as under "In Codex without T3"). Here, and in Codex without T3, reviewers get the diff-sized deadline only, without T3's per-step activity timestamps for the 10-minute stall check or 5-minute pace check: a background command's output and a subagent's progress carry no per-turn times to judge activity by. Note each reviewer's launch time for its deadline and `review.json` duration. From the main session:
 
-- **Claude reviewers:** the `Agent` tool, `model: "opus"`, `"sonnet"` or `"haiku"`, a general-purpose agent, run in the background so they work in parallel.
+- **Claude reviewers:** the `Agent` tool, `model: "opus"`, `"sonnet"` or `"haiku"`, a general-purpose agent, run in the background so they work in parallel, with `effort` set to the level [lineup.md](lineup.md#the-models)'s Claude slot gives on `claudeAgent` (`"xhigh"` for Opus, `"xhigh"` or `"high"` for Sonnet, `"high"` for Haiku). These names pick the host's current version: record the one that ran.
 - **Antigravity reviewers (Neon, Gemini Helium, and Antigravity Claude):** a background Bash command from the worktree, in Antigravity's `plan` mode, which holds back edits. Headless `agy` can't ask for a permission, so a shell command that no allow rule matches ends the whole session with no report. Rules match the start of the command line, so `--settings` gives this session the read-only commands, and the brief tells it how to call them:
 
   ```sh
@@ -126,12 +127,12 @@ A subagent can't launch agents of its own: there, use the command-line forms for
 - **Claude reviewers:** a background command:
 
   ```sh
-  claude -p --safe-mode --model claude-sonnet-5-5 --effort high --permission-mode dontAsk --setting-sources "" \
+  claude -p --safe-mode --model claude-sonnet-5-6 --effort <xhigh or high> --permission-mode dontAsk --setting-sources "" \
     --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*)" \
     --disallowedTools "Bash(*--output*)" < <a temporary file outside the record folder holding the brief>
   ```
 
-  (or `claude-opus-5-5`, or `claude-haiku-5-5` as the free order's last), run from the worktree. Keep that temporary prompt file outside the gate's record folder (for example in `scratch/` or `mktemp`), never inside `<run>/<task>/review*/`, and remove it once finished. The brief goes in on standard input, never as a last argument: `--allowedTools` takes every word after it as a tool's name, and the run ends with "Input must be provided". `--permission-mode dontAsk` refuses a tool outside the list; without it each such call waits on an approval from the owner, who may not be there. `--setting-sources ""` reads no settings file, the worktree's `.claude/settings.local.json` included: a tool any of them allows is allowed whatever the list says, so a file that allows writing would let the reviewer write. `--safe-mode` leaves out the owner's plugins, hooks and MCP servers, which could act during the review, and the project's `CLAUDE.md`: the brief names the project's rules, and the reviewer reads them from the base commit. The denied `--output` is the one way the three git commands write a file (`git diff --output=<path>`). These flags narrow what the reviewer can do; they aren't a sandbox. The allow rules match the start of a command, and `git -C <path>` is refused: in the brief, write the diff as `git diff <base>...<head>` and the rules as `git show <base>:<file>`, run from the worktree.
+  (or `claude-opus-5-6` at `xhigh`, or `claude-haiku-5-5` at `high` as the free order's last; Sonnet's level is the one [lineup.md](lineup.md#the-models)'s Claude slot gives the look), run from the worktree. Keep that temporary prompt file outside the gate's record folder (for example in `scratch/` or `mktemp`), never inside `<run>/<task>/review*/`, and remove it once finished. The brief goes in on standard input, never as a last argument: `--allowedTools` takes every word after it as a tool's name, and the run ends with "Input must be provided". `--permission-mode dontAsk` refuses a tool outside the list; without it each such call waits on an approval from the owner, who may not be there. `--setting-sources ""` reads no settings file, the worktree's `.claude/settings.local.json` included: a tool any of them allows is allowed whatever the list says, so a file that allows writing would let the reviewer write. `--safe-mode` leaves out the owner's plugins, hooks and MCP servers, which could act during the review, and the project's `CLAUDE.md`: the brief names the project's rules, and the reviewer reads them from the base commit. The denied `--output` is the one way the three git commands write a file (`git diff --output=<path>`). These flags narrow what the reviewer can do; they aren't a sandbox. The allow rules match the start of a command, and `git -C <path>` is refused: in the brief, write the diff as `git diff <base>...<head>` and the rules as `git show <base>:<file>`, run from the worktree.
 - **Free reviewers:** the OpenCode command above.
 - **Antigravity reviewers (Neon, Gemini Helium, and Antigravity Claude):** the `agy` command above.
 

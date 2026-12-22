@@ -1,5 +1,14 @@
 # review-gate changelog
 
+## 8.35.0 (2026-12-22)
+
+- **Claude 5.6 reviews on `claudeAgent`; Antigravity's Claude bucket stays on 5.5 (`scripts/choose-reviewers`, `SKILL.md` §2, `references/lineup.md`, `references/launching.md`, `references/visual-checks.md`):**
+  - One rule, the Claude slot (`claude_target`), gives the version and level of Opus and Sonnet from the bucket, the level and the look, as `gemini_pick` does for Gemini. On `claudeAgent`, Opus is `Claude Opus 5.6` at `xhigh` on every look; Sonnet is `Claude Sonnet 5.6` at `xhigh` on Standard's and Deep's first reads (round 1, whole-diff fresh looks, visual looks) and at `high` at Light and on every later look. On Antigravity, which has no 5.6, both stay 5.5 at `high`. `Claude Haiku 5.5` is unchanged.
+  - Why: on `reviewer-benchmark` Set 1.13, Opus 5.6 at `xhigh` had 52.0% recall and 22.5 of 30 blockers at 4.5 minutes a review; Sonnet 5.6 had 45.3%, 19 of 30 and 5.0 minutes at `xhigh`, and 42.0%, 17 of 30 and 2.9 minutes at `high`; none had a false finding ([evidence.md](evidence.md#claude-56-reviewers-on-claudeagent-2026-12-22)).
+- **A failover between the Claude buckets names the model it launches (`scripts/choose-reviewers`):** it printed "the same model on antigravity", which is false now that the buckets serve different versions. Every bucket fallback (round 1, Light's chain, re-reviews, scoped fix-up and rebase looks) comes from the same rule, in both directions, and names a custom `--instance`. The re-review chain has a step for each of Opus and Sonnet (`Opus: Antigravity Claude Opus 5.5, high`) instead of one for "a Claude reviewer". In `--json`, a bucket step's `use` holds that name.
+- **Recording a failover (`references/record.md`):** `review-records` groups by model and version, so Sonnet 5.6's two levels are one reviewer, while a failover between Opus 5.6 and Opus 5.5 is two: a defect both raised is unique to neither, and `reply_from` names the one that answered. `scripts/review-records` already did this; only its comments change. Records from before 8.35.0 count as they did.
+- **Tests (`tests/review-gate-test`):** the rule's table written out cell by cell; a sweep of every author, level, look, Claude state and instance naming that checks each printed Claude name, target and fallback against it; both failover directions; the docs' targets; and a record with a failover between versions through `table` and `totals`.
+
 ## 8.34.0 (2026-12-21)
 
 - **Custom `--instance` rendering in `cross_fallbacks()` (`scripts/choose-reviewers`):**
