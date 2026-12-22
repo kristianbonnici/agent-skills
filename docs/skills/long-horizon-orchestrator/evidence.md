@@ -367,7 +367,8 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   cache hit it would have been `$3.17` per 100 tool calls: `+$1.41` cache-miss tax vs. `-$1.46` discount).
   Both used ~0.4–0.6 points of `gemini_models_weekly` per task-hour on Ultra $200. → *plain `gemini-4-neon`
   (`high`, or `xhigh` with a named benefit) takes all Antigravity primary tasks; `gemini-pro-orchestrator-neon`
-  is retired from task routing (`long-horizon-orchestrator 5.20.0`).*
+  is retired from task routing (`long-horizon-orchestrator 5.20.0`; Antigravity primary tasks superseded
+  2026-12-22 by `5.61.0` after downgrading to Google AI Pro $20 — see above).*
 
 ### Leases and live flag-recovery checks (2026-11-27)
 
