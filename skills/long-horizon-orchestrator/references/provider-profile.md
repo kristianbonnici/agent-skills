@@ -37,6 +37,7 @@ The owner may edit it at any time, and their statements win over this reference.
 - Advanced helpers inside tasks, for bounded harder sub-tasks: plain Gemini 4 Neon at `high`, by counted calls, only while both `gemini_models_five_hour` (under ~85%) and the run's `gemini_models_weekly` budget have spare room beyond outstanding expected reviews (owner, <date>)
 - Antigravity `claude_and_gpt_models` bucket: use for Claude code reviews (`review-gate` while under ~80%, sparing Claude Max, especially for Gemini-authored changes or when Claude Max's week is tight; `high`, never `xhigh`), never for tasks; never `GPT-OSS 120B` (owner, <date>)
 - Quotas: short 5-hour resets pause and resume on the same thread; once Claude's week or the run's Claude budget is spent far from its reset, remaining tasks are parked, or go to the Claude API credits where the contract allows (small plans never absorb primary tasks; the orchestrator never switches its own thread) (owner, <date>)
+- Follow-ups a run finds: <the run may add relevant ones itself, with a brief, checks and the review gate | only listed in the report> (owner, <date>)
 - On Claude, Opus 5.6 handles complex tasks too; Fable 5.2 only where Opus would probably fall short, never the default, never for helpers or reviewers, and stays the sole orchestrator second-opinion model (owner, <date>)
 
 ## Machine: <computer>

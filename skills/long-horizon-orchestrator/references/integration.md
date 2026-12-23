@@ -72,7 +72,7 @@ Once the fix-up look clears, the fix-up follows steps 3 and 4 of the original br
 
 ## Follow-up findings
 
-The review gate's follow-ups are real defects that need rare timing or input, or missing hardening, and they don't hold back a merge. A task lists its open ones with their fixes in its handoff (`<run directory>/<task ID>/handoff.md`); read them there once it merges (under "leave on branch", once it is `ready`) and record them in the ledger. Give them to one follow-up task within the contract (from the reserve, or a new task with the same scope) while the run has room; otherwise list them under "What needs you" ("Worth doing") in the report. Its review follows the same non-blocker cap as every gate (review-gate, section 5: cheap follow-ups are fixed only in round 1 alongside a round-1 blocker, and remaining follow-ups are listed open). Make a further follow-up task of those only when the owner asks.
+The review gate's follow-ups are real defects that need rare timing or input, or missing hardening, and they don't hold back a merge. A task lists its open ones with their fixes in its handoff (`<run directory>/<task ID>/handoff.md`); read them there once it merges (under "leave on branch", once it is `ready`) and record them in the ledger. Give them to one follow-up task within the contract (from the reserve, or a new task with the same scope) while the run has room. Where the contract or the owner's profile lets the run add follow-ups it finds, do the same with other relevant defects tasks report: rank them into `"reserve"`. Each is a task like any other, with a brief, its checks and the review gate, and it widens nothing that leaves the computer: no new push, post, purchase or permission. Otherwise list them under "What needs you" ("Worth doing") in the report. Its review follows the same non-blocker cap as every gate (review-gate, section 5: cheap follow-ups are fixed only in round 1 alongside a round-1 blocker, and remaining follow-ups are listed open). Make a further follow-up task of those only when the owner asks.
 
 ## A reviewer that held on its blocker
 
@@ -161,6 +161,15 @@ A pause the owner asks for mid-run (to close a lid or move a computer) is not a 
 On their word to continue: switch the heartbeat, any recurring merge-cadence wake or one-shot merge-cadence wake whose `runAt` is still ahead (or calculate and schedule the next future opening if a one-shot cadence wake's `runAt` passed during the pause), and each resume wake whose reset is still ahead back on (and start the watcher again; a quota-paused task whose reset passed meanwhile continues now, as on its resume wake); check each computer's keep-awake and power (restart a keep-awake that ended); set the ledger back to `Status: running` and the tasks you stopped back to `running`, there and in `watch.json` (via `--update-watch`), and send each of them "continue".
 
 The steps name T3's tools. In Claude Code, the heartbeat, merge-cadence wake, and resume wakes are `CronCreate` jobs: delete them (`CronDelete`) and create them again on continuing, and send the stop and the "continue" with `SendMessage`. In Codex, send them with `send_input` (or `followup_task`) and wait for the tasks with `wait_agent`; your goal ([host-codex.md](host-codex.md#staying-in-control)) would keep the turn going, so clear it (or ask the owner to) before you end the turn, and on continuing set it again and go back to the `wait_agent` loop.
+
+## A restart of the computer
+
+For a restart the owner makes or asks for mid-run, or one you find on a wake (many tasks stopped at once, a short uptime):
+
+1. Before one you know of, pause **every** run on that computer as above, each through its own orchestrator.
+2. After it, bring back what doesn't start by itself, in this order: the T3 app, Docker (and VMs tasks use), the keep-awake, the usage sampler, the watcher, the heartbeat. New process IDs go in `watch.json`.
+3. `scripts/machine-check` ([machine.md](machine.md#3-the-warm-up), step 5), and compare the owner's app identity and login items ([machine.md](machine.md#5-the-users-own-things)): their app should be running if it was before.
+4. Clear leases whose process is gone (`lease status`), check each task's worktree and run folder are there, then continue the tasks as after a pause. `/tmp` is empty.
 
 ## A task the user stopped
 

@@ -46,6 +46,8 @@ The reader is returning after hours away, and probably after several tasks' wort
 
 <Outside T3 only: the dependency graph and the timeline; see "Run charts" below, and the usage charts when there are any ("Usage graphs"). In T3 the run map above the report shows all of them.>
 
+<With reserve tasks left that weren't run: which, how much of the budgets was left, and why the run ended anyway.>
+
 <One or two lines the map or charts can't say on their own, such as why the pauses happened, why effort levels changed, a helper that hit a rate limit and what its work switched to, or what you changed because the user asked during the run.>
 
 ## Side effects on your computer

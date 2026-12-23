@@ -45,7 +45,7 @@ Read [routing.md](references/routing.md) before routing, [quota-recovery.md](ref
 - Use supplied tasks or a planner portfolio; else run `long-horizon-task-planner` (or apply its intent inline: grounded, ready now, coherent objective, verifiable checks).
 - Split > ~800-line tasks (or large Deep tasks when > ~8 merge into one branch) into independently reviewed/merged milestones, starting with a thin working slice; send later milestones as follow-ups on the same thread (under "leave on branch", once `ready`, stacked `<task branch>-m<n>`). Reports name `milestone=k/n`; task stays `running` until last merges.
 - Draw the dependency graph and waves (dependents wait for prerequisite merge, `done`, or milestone).
-- Add a ranked reserve list if the user wants to spend an allowance (launched while running as slots open, never after the report).
+- Offer a ranked reserve, and whether the run may add follow-ups it finds ([contract.md](references/contract.md)): this is how a run meets a usage target, never by work after the report. List it in `watch.json`'s `"reserve"`; launch from it as slots open.
 - Assign each task an ID (A, B, C…) and branch name.
 
 ### 2. Present the run contract and get one approval
@@ -78,7 +78,7 @@ End your turn after launching (Codex keeps its turn open via `wait_agent`, [host
 
 1. **Re-read the ledger** (context may have been summarized).
 2. **Check what changed at the source:**
-   - **Heartbeat:** run `<skill folder>/scripts/heartbeat <run directory>` (`--live` while Antigravity reviews/helpers run heavily or Antigravity 5h > ~50%). On `watch-wait` exit, act on its lines without re-running `heartbeat`. If `nothing to act on`, no active `common.md` flag recovered, and your weekly window isn't > ~95% (or resets within ~5h), reply with its first line and end turn. Otherwise act on printed lines ([run-watch.md](references/run-watch.md), [T3 heartbeat](references/host-t3.md#heartbeat-a-backup-for-silent-tasks), [remote watching](references/computers.md#8-watching-it): `run-watch` alerts, `usage:`, `release`, `action:`, `pending settles:`, `approval-task`/`approval-subagent`, `t3-state unreadable`, `blind`, remote notes). Read `run-watch.md` when not in front of you (after summary too) and always before stopping a process: `hang`/`idle` alone isn't proof it's stuck.
+   - **Heartbeat:** run `<skill folder>/scripts/heartbeat <run directory>` (`--live` while Antigravity reviews/helpers run heavily or Antigravity 5h > ~50%). On `watch-wait` exit, act on its lines without re-running `heartbeat`. If `nothing to act on`, no active `common.md` flag recovered, and your weekly window isn't > ~95% (or resets within ~5h), reply with its first line and end turn. Otherwise act on printed lines ([run-watch.md](references/run-watch.md), [T3 heartbeat](references/host-t3.md#heartbeat-a-backup-for-silent-tasks), [remote watching](references/computers.md#8-watching-it)). Read `run-watch.md` when not in front of you (after summary too) and always before stopping a process: `hang`/`idle` alone isn't proof it's stuck.
    - **Other wakes:** run `<skill folder>/scripts/run-watch <run directory>` first and act on its lines.
    - **Verify:** check git (`git log`, `git merge-base --is-ancestor`), not just reports. Read a task's thread only if flagged, reported, or `blind`; a running task with a pending request and no child process is stuck on approval — interrupt and steer without that command.
 3. **Act** per [integration.md](references/integration.md):
@@ -87,19 +87,19 @@ End your turn after launching (Codex keeps its turn open via `wait_agent`, [host
    - **Ready (not merged):** handle by canonical `ready_reason` ([ready tasks](references/integration.md#a-task-that-is-ready-but-not-merged)).
    - **Blocked:** follow-up for mechanical in-contract issues; else Fable second opinion if budget remains ([second opinion](references/routing.md#a-fable-second-opinion-for-your-own-decisions)), then act in-contract or mark `blocked`, park dependents, and log decision.
    - **Paused by quota:** per [quota-recovery.md](references/quota-recovery.md#when-a-window-runs-short-or-runs-out) — Fable week/budget -> Opus 5.6 on same thread ([Fable stop](references/routing.md#when-the-fable-week-runs-out-or-passes-its-budget)); weekly limit/budget > ~5h from reset -> Claude API credits per contract, else `parked`; 5h stop or <= ~5h weekly reset -> `paused` with provider/window, resume wake scheduled, continue after reset if weekly budget remains (not counting as the one nudge; Claude API credits per contract).
-   - **Silent (no report, no quota):** read last messages; simultaneous stops = restart (nudge all, verify run dir). Else nudge once; if that fails (Fable second opinion first for non-mechanical causes), relaunch once fresh if no progress (retiring old thread/queue/wakes) or mark `failed` keeping worktree. Log nudges/relaunches.
+   - **Silent (no report, no quota):** read last messages; simultaneous stops = [restart](references/integration.md#a-restart-of-the-computer). Else nudge once; if that fails (Fable second opinion first for non-mechanical causes), relaunch once fresh if no progress (retiring old thread/queue/wakes) or mark `failed` keeping worktree. Log nudges/relaunches.
 4. **Check the computer** ([during run](references/machine.md#7-during-the-run)): kill any command behind a real system SecurityAgent dialog by PID and notify task; watch disk/swap; restart dead keep-awake/sampler via `scripts/detach` (sampler on `<run directory>/usage`); confirm heartbeat/watcher active; stop leftovers by PID.
 5. **Check windows, budgets, and review-gate states** ([review gate](references/routing.md#reviews-the-review-gate), [reset detection](references/quota-recovery.md#weigh-each-windows-reset-time-and-detect-resets-on-wake)):
    - Run live `provider-usage` when Antigravity runs/passes ~50% or Fable runs.
    - On weekly reset or final-24h notice, re-plan routing and recompute weekly flags/marks immediately (confirm live before withdrawing/stepping down any `common.md` flag; new week gets a fresh pace-sized budget).
    - Schedule resume wakes when an active 5h window nears 85% or will exhaust before next heartbeat; if your own weekly window passes ~95% (> ~5h to reset), park and finish cleanly on this wake.
    - Enforce Claude/Fable/Antigravity weekly budgets; keep `watch.json` `usage_marks` at each key's lowest uncrossed threshold (advance/remove once acted on); maintain `common.md` review-gate flags, steer tasks on state or Gemini helper-limit changes, and omit limited helpers from new briefs.
-6. **Launch what can start:** release `"waiting for merge window"` tasks when a window opens (or on `heartbeat`'s `release` cue), launch unblocked dependents (orchestrator owns chaining, never briefs), and launch reserve tasks within concurrency cap.
+6. **Launch what can start:** release `"waiting for merge window"` tasks when a window opens (or on `heartbeat`'s `release` cue), launch unblocked dependents (orchestrator owns chaining, never briefs), and launch reserve tasks within concurrency cap and budgets.
 7. **Update the ledger, then end the turn.**
 
 ### 7. Finish
 
-The run finishes when no task is running, paused, or launchable (pending tasks whose prerequisite won't finish are parked; `scripts/heartbeat` prints `action: all tasks terminal — ready for finish` once all tasks are terminal), after pre-finish retries, stacked merges, and dependents finish (Codex without wakes: leave `ready` and report):
+The run finishes when no task is running, paused, or launchable (pending tasks whose prerequisite won't finish are parked; `scripts/heartbeat` prints `action: all tasks terminal — ready for finish` once all tasks are terminal, with any reserve and usage left: launch from it or say in the report why not), after pre-finish retries, stacked merges, and dependents finish (Codex without wakes: leave `ready` and report):
 - `"waiting for merge window"` released at next window, or immediately once alone;
 - `"no reviewer available"` (or visual-look reviewer limit) retried if an eligible reviewer resets within ~6h (schedule resume wake);
 - `"checkout dirty"` retried once an hour later (or when `heartbeat` flags checkout clean);
@@ -108,8 +108,7 @@ The run finishes when no task is running, paused, or launchable (pending tasks w
 
 Then run [finish.md](references/finish.md) in order (set `"finishing"`, stop keep-awake/leftovers, verify end state/disk, restore owner state, final check, remote finishes, costs/charts, `skill-evolution` + calibration, external posts, report/offer, T3 sweep, mark `finished`, stop schedules, notify, post).
 
-- **Post the report in chat as your final message** on every ending (saved copy isn't enough; nothing after it).
-- **The report ends the run:** start nothing new after it; put further work under "What needs you".
+- **Post the report in chat as your final message** on every ending (saved copy isn't enough). **It ends the run:** start nothing new after it; put further work under "What needs you".
 
 ### 8. When the user comes back
 
@@ -117,11 +116,10 @@ Follow [when the user comes back](references/finish.md#when-the-user-comes-back)
 
 ## Ledger
 
-Stored outside the repo beside its run dir (append `-2` on same-minute collision; never `/tmp`):
+Stored outside the repo (never `/tmp`), beside its run dir of the same name without `.md` (append `-2` to both on same-minute collision):
 
 ```
 ${XDG_STATE_HOME:-$HOME/.local/state}/agent-skills/long-horizon-orchestrator/<repo-name>-<YYYYMMDD-HHMM>.md
-${XDG_STATE_HOME:-$HOME/.local/state}/agent-skills/long-horizon-orchestrator/<repo-name>-<YYYYMMDD-HHMM>/
 ```
 
 Line after title: `Status: running`, `Status: paused until <time>`, or `Status: finished`. Task `scratch/` prunes after merge; older runs shrink via `scripts/prune-runs` ([disk](references/machine.md#6-shared-resources-and-disk)).
@@ -137,12 +135,9 @@ Update on each state change; cite its path in contract and report.
 ## Principles
 
 - **Verify, don't trust.** Check reports against git and thread state before acting or reporting.
-- **One approval, no interruptions.** Never call blocking question tools after approval; put questions in the report (finish early if all remaining tasks block on one).
 - **Ask before, not during.** Passwords, permissions, and decisions belong in contract/warm-up; mid-run prompts are defects to stop.
-- **The report ends the run.** Meet usage targets via contract/reserve list, never post-report work.
 - **Isolation by default.** Separate worktree per writer, exclusive ports/dirs, fast-forward-only merges (rebase + re-validate on loss).
 - **Stop only what you started,** by recorded PID, never by name or pattern.
 - **Never run approval-prompting commands** (especially in your thread). In Claude Code, avoid `rm -rf` on variable paths or `rm` in `sh -c`/compound commands: use plain `rm` on literal absolute paths. Check tasks for approvals each wake; heartbeat <= 15m (30–40m with 5m `watch-wait`).
-- **Stay on assigned subscriptions.** 5h limits wait on the same thread; small plans never absorb primary tasks; only the four moves above cross limits; your own thread never switches model/subscription.
 - **Never push, publish, or force-update,** except provider profile/lessons to private state repo (or run branch), contract-named remote run/task/briefs branches (non-force, [remote commits](references/computers.md#6-commits-travel-through-the-remote)), and contract-authorized external posts (plus non-force push to exact canonical repo/ref for an authorized PR). Never delete branches/worktrees the run didn't create.
 - **Calibrate.** Record actual durations and usage rates so future estimates improve.
