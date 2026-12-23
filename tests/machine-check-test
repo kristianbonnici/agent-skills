@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """long-horizon-orchestrator's scripts/machine-check, with stand-ins for the file watcher, ps and the Cua Driver
-daemons: it starts no driver and takes no picture. On a Mac it also asks the real file-event service once."""
+daemons: it starts no driver and takes no picture. On a Mac it also asks the real file-event service, the screen's state
+and, without a driver, for the check's own window, once each."""
 from concurrent.futures import ThreadPoolExecutor
+import importlib.machinery
+import importlib.util
 import json
 import os
 import platform
@@ -69,6 +72,7 @@ while True:
         "losing": ("None if n % 4 == 0 else 0", True, "file-events: failed: 5 of 20 late or lost (5 never came)", 1),
         "mixed": ("None if n == 3 else 1.5 if n == 7 else 0", True, "file-events: failed: 2 of 20 late or lost (1 never came)", 1),
         "stuck": ("0", False, "file-events: failed: 20 of 20 late or lost (20 never came)", 1),
+        "deaf": ("None", True, "file-events: failed: 20 of 20 late or lost (20 never came)", 1),
     }
     def one(case):
         name, (rule, ready, start, code) = case
@@ -82,6 +86,13 @@ while True:
         list(pool.map(one, cases.items()))
     got, lines, _ = check("--only", "file-events", MACHINE_CHECK_WATCHER=os.path.join(work, "no-such-watcher"))
     assert got == 0 and lines[0].startswith("file-events: can't tell: it couldn't run"), lines   # says nothing of the Mac
+    # So does a watcher that ends by itself, before it is ready or while the files are written, whatever its exit code.
+    for name, body, said in (
+            ("refused", "sys.exit('FSEventStreamCreate made no stream')", "exit 1, FSEventStreamCreate made no stream"),
+            ("quiet", "sys.exit(0)", "exit 0"), ("crashed", "os.kill(os.getpid(), 6)", "exit -6"),
+            ("midway", "print('ready', flush=True); print('f0.txt', flush=True); time.sleep(0.5); sys.exit('lost the stream')", "exit 1, lost the stream")):
+        got, lines, took = check("--only", "file-events", MACHINE_CHECK_WATCHER=script(os.path.join(work, name), "import os, sys, time\n" + body))
+        assert (got, lines) == (0, [f"file-events: can't tell: the watcher ended by itself ({said})"]) and took < 6, (name, got, lines, took)
     # Stopped halfway, it still takes its watcher and its folder with it.
     path, pid_file = watcher("stopped", "0")
     os.unlink(pid_file) if os.path.exists(pid_file) else None
@@ -96,49 +107,61 @@ while True:
 
 
 def driver_screenshots(work):
-    # Stand-in daemons: rows in a made-up ps whose executable is a stand-in cua-driver. What each does is in modes.json, by
-    # its socket. "blocks": a screenshot hangs while a second daemon is listed, as two real ones did.
+    # Stand-in daemons: rows in a made-up ps, each (pid, ps's comm, ps's args). What each does is in modes.json, by its socket.
+    # "blocks": a screenshot hangs while a second daemon is listed, as two real ones did.
     rows, modes, calls = (os.path.join(work, n) for n in ("rows", "modes.json", "calls"))
     ps = script(os.path.join(work, "fake-ps"), f"""
 import json, sys
-for pid, program, words in json.load(open({rows!r})):
-    print(f"{{pid:5}} {{program}}{{'' if 'comm=' in sys.argv[-1] else ' ' + words}}")
+for pid, program, command in json.load(open({rows!r})):
+    print(f"{{pid:5}} {{program if 'comm=' in sys.argv[-1] else command}}")
 """)
     folder = os.path.join(work, "My Apps", "CuaDriver.app", "Contents", "MacOS")     # a space, as an app's path may have
     os.makedirs(folder)
     driver = script(os.path.join(folder, "cua-driver"), f"""
-import json, sys, time
+import json, os, sys, time
 a = sys.argv[1:]
 socket = a[a.index('--socket') + 1] if '--socket' in a else 'default'
 mode = json.load(open({modes!r}))[socket]
-asked = json.loads(a[2])
-open({calls!r}, 'a').write(' '.join(a[:2]) + ' ' + socket + ' ' + str(asked['pid']) + '\\n')
-if mode == 'hangs' or mode == 'blocks' and sum(r[1] == {os.path.join(folder, 'cua-driver')!r} for r in json.load(open({rows!r})) if r[2].startswith('serve')) > 1:
+asked, out = json.loads(a[2]), a[a.index('--screenshot-out-file') + 1]
+open({calls!r}, 'a').write(' '.join(a[:2]) + f" {{socket}} {{asked['pid']}} {{asked['window_id']}} {{os.path.dirname(out)}}\\n")
+if mode == 'hangs' or mode == 'blocks' and sum(r[0] >= 100 for r in json.load(open({rows!r}))) > 1:
     time.sleep(60)
+if mode == 'slow': time.sleep(0.5)
 if mode == 'refuses' or mode.startswith('only ') and asked['pid'] != int(mode[5:]):
     print('this app is not in the manifest'); sys.exit(1)
-open(a[a.index('--screenshot-out-file') + 1], 'w').write('png')
+open(out, 'w').write('png')
 """)
+    shown = os.path.join(work, "shown")
+    window = script(os.path.join(work, "window"), f"import os, sys\nopen({shown!r}, 'w').write(str(os.getpid()))\nprint('window 71', flush=True)\nsys.stdin.read()\n")
+    noise = [(90, "grep", "grep cua-driver serve"), (91, "/bin/zsh", "/bin/zsh -c cua-driver serve --socket /x"), (92, driver, f"{driver} mcp"),
+             (93, "/usr/bin/vim", "vim cua-driver serve"), (94, driver, f"{driver} call get_window_state serve")]
 
-    def run(daemons, code, *starts, windows="71:1,72:2", screen="awake", seconds="0.6"):
+    def run(daemons, code, *starts, args=(), listed=None, **env):
         with open(rows, "w") as f:
-            json.dump([[90, "grep", "cua-driver serve"], [91, "/bin/zsh", "-c cua-driver serve --socket /x"], [92, driver, "mcp"],
-                       [93, "/usr/bin/vim", "cua-driver serve"]] +
-                      [[100 + i, driver, "serve" + ("" if socket == "default" else f" --socket {socket} --permission-mode bounded")]
-                       for i, (socket, _) in enumerate(daemons)], f)
+            json.dump(noise + (listed or [(100 + i, driver, f"{driver} serve" + ("" if socket == "default" else f" --socket {socket} --permission-mode bounded"))
+                                          for i, (socket, _) in enumerate(daemons)]), f)
         with open(modes, "w") as f:
             json.dump(dict(daemons), f)
         open(calls, "w").close()
-        got, lines, took = check("--only", "driver-screenshots", MACHINE_CHECK_PS=ps, MACHINE_CHECK_WINDOWS=windows,
-                                 MACHINE_CHECK_SCREEN=screen, MACHINE_CHECK_SECONDS=seconds)
+        if os.path.exists(shown):
+            os.unlink(shown)
+        got, lines, took = check("--only", "driver-screenshots", *args, **{
+            "MACHINE_CHECK_PS": ps, "MACHINE_CHECK_WINDOW": window, "MACHINE_CHECK_SCREEN": "awake", "MACHINE_CHECK_SECONDS": "1.5", **env})
         assert got == code and len(lines) == len(starts), (daemons, got, lines)
         for line, start in zip(lines, starts):
             assert line.startswith("driver-screenshots: " + start), (line, start)
-        assert took < 15, took
+        assert took < 15 and (not os.path.exists(shown) or gone(shown)), ("its window stayed", took)
         return lines
 
+    def asked():
+        return [c.split(" ")[2:5] for c in open(calls).read().splitlines()]
+
     run([], 0, "ok (no Cua Driver daemon is running)")
+    assert not os.path.exists(shown)        # no window for nothing
     run([("default", "works")], 0, "ok (pid 100, the default socket: ")
+    # The one picture asked for is of its own window, and it only ever reads: no start, stop or click.
+    assert open(calls).read().startswith(f"call get_window_state default {open(shown).read()} 71 ") and len(asked()) == 1
+    assert not os.path.exists(open(calls).read().split(" ", 5)[5].strip())       # the picture went with its folder
     run([("default", "works"), ("/tmp/a b.sock", "works")], 0, "ok (pid 100, ", "ok (pid 101, socket /tmp/a b.sock: ")
     # One alone works; with a second one both hang, and each line names the other.
     run([("default", "blocks")], 0, "ok (")
@@ -147,21 +170,50 @@ open(a[a.index('--screenshot-out-file') + 1], 'w').write('png')
     run([("default", "hangs"), ("/s/2", "works")], 1, "failed: pid 100, ", "ok (pid 101, ")
     alone, = run([("default", "hangs")], 1, "failed: pid 100, ")
     assert "restart Cua Driver" in alone and "daemons run" not in alone, alone
-    # A daemon allowed one app's windows is asked until that one; one allowed none of them says nothing about the Mac.
-    run([("/s/2", "only 72")], 0, "ok (")
-    assert [c.split()[-1] for c in open(calls).read().splitlines()] == ["71", "72"]
-    run([("/s/2", "refuses")], 0, "can't tell: pid 100, socket /s/2: it answered, but gave no picture")
-    # Nothing is asked of a daemon while no window can be captured.
-    for state, word in (("asleep", "caffeinate -u"), ("locked", "unlock it")):
-        line, = run([("default", "hangs")], 0, f"can't tell: the screen is {state}", screen=state)
-        assert word in line and open(calls).read() == "", line
-    run([("default", "hangs")], 0, "can't tell: no window is open", windows="")
-    # It only ever reads: no start, stop or click.
-    run([("default", "works")], 0, "ok (")
-    assert open(calls).read() == "call get_window_state default 71\n"
-    got, lines, took = check("--only", "driver-screenshots", MACHINE_CHECK_PS=ps, MACHINE_CHECK_WINDOWS="71:1",
-                             MACHINE_CHECK_SCREEN="awake")     # five seconds, unless a test says otherwise
-    assert got == 0 and took < 5, (lines, took)
+    # Each has the whole time to itself, however many hang or are slow before it: only the ones that hang failed.
+    many = [("default", "hangs"), ("/s/2", "slow"), ("/s/3", "hangs"), ("/s/4", "slow"), ("/s/5", "slow"), ("/s/6", "works")]
+    run(many, 1, *(f"{'failed' if mode == 'hangs' else 'ok'}{': ' if mode == 'hangs' else ' ('}pid {100 + i}, " for i, (_, mode) in enumerate(many)))
+    # A daemon not allowed that window says nothing about the Mac, and no other window is tried.
+    run([("/s/2", "refuses")], 0, "can't tell: pid 100, socket /s/2: no picture, and no hang either (this app is not in the manifest)")
+    assert len(asked()) == 1
+    # The caller's own process instead: its window alone, and no window of the check's own.
+    owned = {"args": ("--window-of", "72"), "MACHINE_CHECK_WINDOWS": "70:1,72:5,72:6,73:7"}
+    run([("/s/2", "only 72"), ("default", "works")], 0, "ok (", "ok (", **owned)
+    assert asked() == [["/s/2", "72", "5"], ["default", "72", "5"]] and not os.path.exists(shown), asked()
+    run([("default", "works")], 0, "can't tell: process 72 has no window on the screen", args=("--window-of", "72"), MACHINE_CHECK_WINDOWS="70:1")
+    assert asked() == []
+    # Its own window doesn't open: that says nothing of a driver, and none is asked.
+    for name, body, said in (("no-window", "import sys; sys.exit('no window was made')", "exit 1, no window was made"),
+                             ("odd-window", "print('window none')", "exit 0")):
+        run([("default", "works")], 0, f"can't tell: its own window didn't open ({said})", MACHINE_CHECK_WINDOW=script(os.path.join(work, name), body))
+        assert asked() == []
+    # Nothing is opened or asked while no window can be captured; a session without a screen isn't called locked.
+    for state, word in (("asleep", "caffeinate -u"), ("locked", "the screen is locked"), ("none", "in that Mac's own session")):
+        line, = run([("default", "hangs")], 0, "can't tell: ", MACHINE_CHECK_SCREEN=state)
+        assert word in line and ("locked" in line) == (state == "locked") and asked() == [] and not os.path.exists(shown), line
+
+    # Whose daemon and which socket, however the command line names its program: comm is not always its first word.
+    link = os.path.join(work, "driver-link")
+    os.symlink(driver, link)
+    forms = [f"{driver} serve", "cua-driver serve", "./MacOS/cua-driver serve", f"{link} serve", "../My Apps/CuaDriver.app/Contents/MacOS/cua-driver serve",
+             "cua-driver-0.79 serve", "cua-driver --no-overlay serve"]
+    ends = [("", "default"), (" --no-overlay", "default"), (" --socket /tmp/a b.sock", "/tmp/a b.sock"), (" --socket=/tmp/a b.sock --no-overlay", "/tmp/a b.sock"),
+            (" --no-overlay --socket /tmp/a b.sock -v", "/tmp/a b.sock"), (" --socket /tmp/a-b.sock -v --embedded", "/tmp/a-b.sock")]
+    listed = [(100 + i, driver, form + end) for i, (form, (end, _)) in enumerate((f, e) for f in forms for e in ends)]
+    lines = run([(socket, "works") for _, socket in ends], 0, *(["ok ("] * len(listed)), listed=listed, MACHINE_CHECK_SECONDS="5")
+    for (pid, _, command), line, (_, socket) in zip(listed, lines, ends * len(forms)):
+        assert line.startswith(f"driver-screenshots: ok (pid {pid}, {'the default socket' if socket == 'default' else 'socket ' + socket}: "), (command, line)
+    # A comm that is no path: the program is found by the system or on PATH; one that isn't found is no failure.
+    run([("default", "works")], 0, "ok (", listed=[(99999999, "cua-driver", "cua-driver serve")], PATH=folder + os.pathsep + os.environ["PATH"])
+    run([("default", "works")], 0, "can't tell: pid 99999999, the default socket: no picture, and no hang either (its program can't be found",
+        listed=[(99999999, "cua-driver", "cua-driver serve")], PATH="/usr/bin:/bin")
+    # --json names each daemon apart from the words, for a caller that compares two looks.
+    with open(modes, "w") as f:
+        json.dump({"default": "works", "/s/2": "refuses"}, f)
+    with open(rows, "w") as f:
+        json.dump([(100, driver, "cua-driver serve"), (101, driver, "cua-driver serve --socket /s/2")], f)
+    got, lines, took = check("--only", "driver-screenshots", "--json", MACHINE_CHECK_PS=ps, MACHINE_CHECK_WINDOW=window, MACHINE_CHECK_SCREEN="awake")
+    assert [(r["result"], r["pid"], r["socket"]) for r in json.loads(lines[0])] == [("ok", 100, None), ("can't tell", 101, "/s/2")] and took < 5, lines
 
 
 def busy_processes(work):
@@ -175,6 +227,7 @@ def busy_processes(work):
         (302, "03:00:00", "170:00.00", "170:02.10", "/Applications/My Render.app/Contents/MacOS/render"),
         (303, "00:20", "0:18.00", "0:20.10", "/usr/local/bin/burst"),       # a burst
         (304, "02:00:00", "15:00.00", "15:00.50", "/usr/local/bin/quarter"),
+        (305, "03:00:00", "170:00.00", "170:02.10", "/opt/build/.app/run"),     # not an app: no name before .app
     ]
     ps = script(os.path.join(work, "busy-ps"), f"""
 import os
@@ -183,12 +236,12 @@ for pid, age, before, after, path in {table!r}:
     print(f'{{pid:5}} {{age}} {{after if n else before}} {{path}}')
 """)
     got, lines, _ = check("--only", "busy-processes", MACHINE_CHECK_PS=ps)
-    assert got == 0 and len(lines) == 2, lines
+    assert got == 0 and len(lines) == 3 and lines[2].startswith("busy-processes: found: pid 305 run, not part of an app: "), lines
     assert lines[0].startswith("busy-processes: found: pid 118 fseventsd, macOS's own service: ") and "480 h" not in lines[0], lines
     assert "20 days of processor time in 28 days; the Mac has been up 28 days" in lines[0], lines
     assert lines[1].startswith("busy-processes: found: pid 302 render, part of My Render: ") and "in 3 h" in lines[1], lines
     os.unlink(looks)
-    table[:] = [row for row in table if row[0] not in (118, 302)]
+    table[:] = [row for row in table if row[0] not in (118, 302, 305)]
     script(ps, f"for pid, age, before, after, path in {table!r}: print(pid, age, before, path)\n")
     assert check("--only", "busy-processes", MACHINE_CHECK_PS=ps)[1] == ["busy-processes: ok (none; the Mac has been up 28 days)"]
 
@@ -205,9 +258,30 @@ def command_line(work):
 
 
 def the_real_service(_work):
-    if platform.system() == "Darwin":   # FSEvents itself, on a Mac: an answer, whichever it is, and nothing left behind
-        got, lines, took = check("--only", "file-events")
-        assert lines[0].startswith(("file-events: ok (20 of 20", "file-events: failed: ")) and took < 20, (got, lines, took)
+    if platform.system() != "Darwin":
+        return
+    # FSEvents itself, on a Mac: healthy or not, the watcher must start and hear of a file, and nothing is left behind.
+    got, lines, took = check("--only", "file-events")
+    assert lines[0].startswith(("file-events: ok (20 of 20", "file-events: failed: ")) and "(20 never came)" not in lines[0] and took < 20, (got, lines, took)
+    # The screen's state is read once, whichever it is; and where there is a session, its own window opens and goes.
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("machine_check", CHECK)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("machine_check", loader))
+    loader.exec_module(module)
+    state = module.screen_state()
+    assert state in ("awake", "asleep", "locked", "none"), state
+    if state != "none":
+        said = []
+        own = module.Helper([sys.executable, "-I", CHECK, "--show-window"], said.append)
+        try:
+            end = time.monotonic() + 10
+            while not said and time.monotonic() < end and own.ended() is None:
+                time.sleep(0.02)
+            assert said and said[0] == f"window {module.window_of(own.p.pid)}", (said, own.ended())
+            own.p.stdin.close()     # as when the check itself is gone
+            assert own.p.wait(5) == 0 and module.window_of(own.p.pid) is None
+        finally:
+            own.close()
 
 
 def in_its_folder(part):
