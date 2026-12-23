@@ -108,7 +108,7 @@ map. `acp-mcp-call`, which the same task had used before, reaches every T3 tool 
 
   → *running one gate on the finished committed change rather than per-step checks, neutral reviewer briefs, and choosing reviewer models and reasoning levels from measured replay results (`reviewer-benchmark`).*
 - **Anthropic, [Getting the most out of Opus 5.6](https://claude.dev/blog/getting-the-most-out-of-opus-5-6/)**
-  (Addy Osmani, 21 December 2026), a vendor's guide to its own model, with few measured figures:
+  (Addy Osmani, 21 December 2026), a vendor's guide to its own model, with no measured figures on these points:
   - For work people will see, it advises fresh subagents "that hadn't worked on it" as reviewers and a limit on the rounds,
     "e.g., 'two rounds max.'"
   - "Sometimes when running with other agents, Opus 5.6 will stop if an agent objects, even if the objection isn't valid."

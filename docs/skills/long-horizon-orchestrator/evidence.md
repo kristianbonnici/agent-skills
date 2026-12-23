@@ -447,7 +447,7 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
 
   → *single-agent tasks without mandatory internal specialist delegation, final completion gates instead of per-step evaluators, general tools (git/shell), explicit `blocked` / `"Couldn't check"` problem reporting in unattended runs, and real budget/quota visibility in briefs and contracts.*
 - **Anthropic, [Getting the most out of Opus 5.6](https://claude.dev/blog/getting-the-most-out-of-opus-5-6/)**
-  (Addy Osmani, 21 December 2026), a vendor's guide to its own model, with few measured figures:
+  (Addy Osmani, 21 December 2026), a vendor's guide to its own model, with no measured figures on these points:
   - Opus 5.6 "does more checks than Opus 5.5 and waits for them to finish, so some tasks take longer". Its suggested
     project rule: "Run the tests for what you changed, once. Run the full suite once at the end. Don't benchmark, compare
     old and new, or re-run passing tests unless I ask.", and "For a bug that's hard to reproduce, or a risky change like a
