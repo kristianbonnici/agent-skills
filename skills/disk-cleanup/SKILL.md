@@ -48,7 +48,7 @@ Anything the scan was refused is unknown, not empty. Say so in the report.
 **A shared store is never one item.** Offer what's inside it, by the tool's own listing (`ollama list`, `docker image ls`), or leave it out: read "Shared stores" in [references/macos.md](references/macos.md) before you offer anything from one.
 
 **A tool's virtual disk is a shared store too, and never deleted as a file.** The scan lists these disks but can't see inside, and neither can the tool's own cleanup while its machine is stopped: a cleanup that ran then counts as not having run. "Virtual disks" in [references/macos.md](references/macos.md) has each tool's commands.
-- **In a conversation,** look inside with the tool's own listing. If the machine is stopped, start it, look, and leave it as you found it. List what's in there as items, not the disk.
+- **In a conversation,** look inside with the tool's own listing. If its machine is stopped, ask the owner before you start it, since a start can change which engine their other tools use; only a machine a tool keeps for itself, such as cua's, needs no question. Stop it again afterwards. List what's in there as items, not the disk.
 - **A whole computer** (a Lume, Tart or UTM VM) is one item, the owner's call, removed with its tool's own delete. Don't start one just to look.
 - **A scheduled run starts nothing.** It reports a stopped machine's disk as "not looked inside", with its size and growth.
 - **A disk image no tool claims,** such as one the owner made or downloaded, is the owner's work.
