@@ -87,6 +87,8 @@ Each line starts with a word saying what it is:
                    over SSH (or wasn't this wake): it reads nothing of that task
   hog <pid>        a process started since the run began, not the run's, above 80% of a core for
                    10 minutes
+  file-events:     macOS's file-event service (fseventsd) has held a core for 10 minutes: what machine-check found
+                   when it wrote 20 files (again after 30 minutes while it does, said when the answer changes)
   orphan <pid>     a process of a running task (it works in the task's worktree or run folder, or its command
                    line names one) above 80% of a core for 10 minutes whose parent has exited, or
                    that such a process started: said once. Nothing started through scripts/detach
@@ -227,7 +229,7 @@ times.log, so one that couldn't be added is added next time). Over SSH it writes
 usage error), whether or not it printed anything. For tests, RUN_WATCH_HANG_MINUTES,
 RUN_WATCH_QUIET_MINUTES, RUN_WATCH_HOG_MINUTES, RUN_WATCH_CLEANUP_MINUTES, RUN_WATCH_CLEANUP_REMIND_SECONDS,
 RUN_WATCH_SAMPLE_SECONDS, RUN_WATCH_CALL_START_SECONDS, RUN_WATCH_PS, RUN_WATCH_LSOF (the lsof a VM's disk is read with), RUN_WATCH_IOREG,
-RUN_WATCH_TOP, RUN_WATCH_SWAP_GB, RUN_WATCH_PMSET, RUN_WATCH_DISK_FREE_GB, RUN_WATCH_DISK_BUDGET_SECONDS, RUN_WATCH_RESIZE_SECONDS, RUN_WATCH_GROWTH_MB,
+RUN_WATCH_TOP, RUN_WATCH_MACHINE_CHECK, RUN_WATCH_SWAP_GB, RUN_WATCH_PMSET, RUN_WATCH_DISK_FREE_GB, RUN_WATCH_DISK_BUDGET_SECONDS, RUN_WATCH_RESIZE_SECONDS, RUN_WATCH_GROWTH_MB,
 RUN_WATCH_VM_DEBOUNCE_SECONDS, RUN_WATCH_LEASE_BACKPRESSURE_MINUTES and RUN_WATCH_SIBLING_FRESH_SECONDS change its thresholds and
 inputs, RUN_WATCH_SSH_SECONDS the SSH check's time limit, RUN_WATCH_COMPUTER this computer's name,
 RUN_WATCH_INVOCATION the heartbeat's ID for the run (kept with each other computer's reading),
@@ -274,6 +276,8 @@ HOG_MIN = float(os.environ.get("RUN_WATCH_HOG_MINUTES", 10))
 CLEANUP_MIN = float(os.environ.get("RUN_WATCH_CLEANUP_MINUTES", 30))
 CLEANUP_REMIND_S = float(os.environ.get("RUN_WATCH_CLEANUP_REMIND_SECONDS", 3600))
 HOG_SHARE = 0.8              # of one core
+FILE_EVENTS = "fseventsd"    # the service every file watcher on a Mac hears from
+FILE_EVENTS_AGAIN_S = 1800   # while it holds a core, machine-check looks again this often
 IDLE_SHARE = 0.02            # a call's processes below 2% of a core count as using no CPU
 BUSY_SHARE = 0.05            # a task's processes at 5% of a core or more are working
 PROOF_CPU_S = 0.5            # CPU seconds under which a process counts as having done nothing
@@ -3388,7 +3392,7 @@ def one_time(line: str) -> bool:
     """A line run-watch says once (a hog, an orphan, a blind task, a first VM or leftover, a sleep, a commit, merge,
     report, missing-review/full-check cue or throttled cleanup reminder, a fall of the disk), as
     against one it says on every wake while it holds (a hang, low disk, a stopped keep-awake, a reminder)."""
-    if line.startswith(("hog ", "orphan ", "blind ", "commit ", "merged ", "report ", "cleanup ", "review:", "full-check:", "disk: free disk fell")):
+    if line.startswith(("hog ", "orphan ", "blind ", "commit ", "merged ", "report ", "cleanup ", "review:", "full-check:", "file-events:", "disk: free disk fell")):
         return True
     if line.startswith(("vm ", "leftover ")):   # its reminder ends ": still running" or ": still running, <memory>"
         return not re.search(r": still running(, [^:]*)?$", line)
@@ -3400,7 +3404,7 @@ def local_one_time(line: str) -> bool:
     first vm/leftover, disk fall, completed sleep — locally or 'on <computer>')."""
     if line.startswith(("settings ", "hog ", "orphan ", "blind ", "commit ", "merged ", "report ", "cleanup ")):
         return True
-    if re.match(r"^(?:review|full-check)(?: on \S+)?:", line):
+    if re.match(r"^(?:review|full-check|file-events)(?: on \S+)?:", line):
         return True
     if re.match(r"^disk(?: on \S+)?: free disk fell ", line):
         return True
@@ -4542,13 +4546,31 @@ def main(argv: list[str]) -> int:
         return p["cpu"] / max(1.0, age - 1) if share is None else share     # ps gives the start to the second
 
     for pid, p in sorted(procs.items()):
-        if pid in hog_spared or p["start"] < started:
+        if pid in hog_spared or p["start"] < started or exe(p) == FILE_EVENTS:
             continue
         share = hog_share(pid)
         if share >= HOG_SHARE and key(pid, p) not in hogs_told:
             hogs_told.add(key(pid, p))
             lines.append(f"hog {pid} {short(exe(p), 40)}: {share * 100:.0f}% of a core for {HOG_MIN:g}+ min, started {hm(p['start'])}, "
                          "not the run's: don't stop it; find what a task does that drives it (and note it in the ledger)")
+
+    # The file-event service holding a core: whether file events still arrive decides whether it matters.
+    events = [pid for pid, p in procs.items() if exe(p) == FILE_EVENTS]
+    events_share = max((hog_share(pid) for pid in events), default=0.0)
+    looked = state.get("file_events") if isinstance(state.get("file_events"), dict) else {}
+    if events_share < HOG_SHARE:
+        state.pop("file_events", None)
+    elif t_now - looked.get("at", 0) >= FILE_EVENTS_AGAIN_S:
+        beside = os.environ.get("RUN_WATCH_MACHINE_CHECK") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "machine-check")
+        try:
+            found = json.loads(run([sys.executable, beside, "--only", "file-events", "--json"], timeout=25))[0]
+            result, detail = found["result"], found["detail"]
+        except (ValueError, LookupError, TypeError):
+            result, detail = "can't tell", f"machine-check gave no answer: run {beside} --only file-events"
+        if result != looked.get("result"):
+            lines.append(f"file-events: {detail if result == 'failed' else result + ': ' + detail} "
+                         f"({FILE_EVENTS} has held {events_share * 100:.0f}% of a core for {HOG_MIN:g}+ min)")
+        state["file_events"] = {"at": t_now, "result": result}
 
     # The run's own helpers, the keep-awake and the sampler, and what runs this check.
     infra_pids = descendants([p for p in (watch.get("keep_awake_pid"), watch.get("sampler_pid")) if isinstance(p, int)], kids) | self_chain_now
@@ -4574,6 +4596,7 @@ def main(argv: list[str]) -> int:
     # A running task's busy processes that nothing waits for any more: their parent has exited, so the task's
     # agent doesn't see them, and they are the run's, so no hog line names them.
     orphans_told = {k for k in state.get("orphans", []) if int(k.split("@")[0]) in procs}
+    older = set(events)     # processes whose processor use is followed however long ago they started
     meant = descendants(detached_pids(procs) | {q for q in procs if is_lease(q)}, kids) | infra_pids | sibling_owned_pids
     for tid, task in sorted(tasks.items()):
         if task.get("status", "running") != "running":
@@ -5016,7 +5039,7 @@ def main(argv: list[str]) -> int:
     # Keep samples of processes started since the run began, for the next run's comparisons.
     keep = {}
     for pid, p in procs.items():
-        if p["start"] < started - 60:
+        if p["start"] < started - 60 and pid not in older:
             continue
         k = key(pid, p)
         old = [s for s in samples.get(k, []) if t_now - s[0] <= KEEP_SAMPLES_S]

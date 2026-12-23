@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""long-horizon-orchestrator's scripts/machine-check, with stand-ins for the file watcher, ps and the Cua Driver
+daemons: it starts no driver and takes no picture. On a Mac it also asks the real file-event service once."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+import platform
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+CHECK = os.path.join(REPO, "skills", "long-horizon-orchestrator", "scripts", "machine-check")
+
+
+def script(path, body):
+    with open(path, "w") as f:
+        f.write(f"#!{sys.executable}\n{body}")
+    os.chmod(path, 0o755)
+    return path
+
+
+def check(*args, **env):
+    """Run it: (exit code, its lines, seconds). Its temp folder must be empty afterwards."""
+    with tempfile.TemporaryDirectory() as temp:
+        t0 = time.monotonic()
+        p = subprocess.run([sys.executable, CHECK, *args], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, "MACHINE_CHECK_SYSTEM": "Darwin", "TMPDIR": temp, **env})
+        assert p.stderr == "" or p.returncode == 64, p.stderr
+        assert os.listdir(temp) == [], ("left behind", os.listdir(temp))
+        return p.returncode, p.stdout.splitlines(), time.monotonic() - t0
+
+
+def gone(pid_file):
+    """Whether the stand-in that wrote its process ID there has ended."""
+    try:
+        os.kill(int(open(pid_file).read()), 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def file_events(work):
+    # A watcher that looks at the folder itself, and loses or delays what `rule` says.
+    def watcher(name, rule, ready=True):
+        pid_file = os.path.join(work, name + ".pid")
+        return script(os.path.join(work, name), f"""
+import os, sys, time
+open({pid_file!r}, 'w').write(str(os.getpid()))
+if {ready!r}: print('ready', flush=True)
+seen = {{}}
+while True:
+    now = time.time()
+    for f in ({ready!r} and os.listdir(sys.argv[1]) or []):
+        seen.setdefault(f, now)
+    for f, at in list(seen.items()):
+        n = int(f[1:-4])
+        wait = {rule}
+        if at and wait is not None and now - at >= wait:
+            print(f, flush=True); seen[f] = 0
+    time.sleep(0.005)
+"""), pid_file
+
+    cases = {   # what the watcher does with file n -> the start of the line, the exit code
+        "healthy": ("0", True, "file-events: ok (20 of 20 in time", 0),
+        "slow": ("1.2", True, "file-events: failed: 20 of 20 late or lost (0 never came)", 1),
+        "losing": ("None if n % 4 == 0 else 0", True, "file-events: failed: 5 of 20 late or lost (5 never came)", 1),
+        "mixed": ("None if n == 3 else 1.5 if n == 7 else 0", True, "file-events: failed: 2 of 20 late or lost (1 never came)", 1),
+        "stuck": ("0", False, "file-events: failed: 20 of 20 late or lost (20 never came)", 1),
+    }
+    def one(case):
+        name, (rule, ready, start, code) = case
+        path, pid_file = watcher(name, rule, ready)
+        got, lines, took = check("--only", "file-events", MACHINE_CHECK_WATCHER=path)
+        assert (got, len(lines)) == (code, 1) and lines[0].startswith(start), (name, got, lines)
+        assert took < 15 and gone(pid_file), (name, took)
+        assert ("restart the Mac" in lines[0]) == bool(code), lines
+
+    with ThreadPoolExecutor() as pool:      # each mostly waits
+        list(pool.map(one, cases.items()))
+    got, lines, _ = check("--only", "file-events", MACHINE_CHECK_WATCHER=os.path.join(work, "no-such-watcher"))
+    assert got == 0 and lines[0].startswith("file-events: can't tell: it couldn't run"), lines   # says nothing of the Mac
+    # Stopped halfway, it still takes its watcher and its folder with it.
+    path, pid_file = watcher("stopped", "0")
+    os.unlink(pid_file) if os.path.exists(pid_file) else None
+    temp = os.path.join(work, "stopped-temp")
+    os.mkdir(temp)
+    p = subprocess.Popen([sys.executable, CHECK, "--only", "file-events"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         env={**os.environ, "MACHINE_CHECK_SYSTEM": "Darwin", "MACHINE_CHECK_WATCHER": path, "TMPDIR": temp})
+    while not (os.path.exists(pid_file) and os.path.getsize(pid_file)):
+        time.sleep(0.02)
+    p.send_signal(signal.SIGTERM)
+    assert p.communicate(timeout=10) == (b"", b"") and p.returncode == 130 and gone(pid_file) and os.listdir(temp) == [], os.listdir(temp)
+
+
+def driver_screenshots(work):
+    # Stand-in daemons: rows in a made-up ps whose executable is a stand-in cua-driver. What each does is in modes.json, by
+    # its socket. "blocks": a screenshot hangs while a second daemon is listed, as two real ones did.
+    rows, modes, calls = (os.path.join(work, n) for n in ("rows", "modes.json", "calls"))
+    ps = script(os.path.join(work, "fake-ps"), f"""
+import json, sys
+for pid, program, words in json.load(open({rows!r})):
+    print(f"{{pid:5}} {{program}}{{'' if 'comm=' in sys.argv[-1] else ' ' + words}}")
+""")
+    folder = os.path.join(work, "My Apps", "CuaDriver.app", "Contents", "MacOS")     # a space, as an app's path may have
+    os.makedirs(folder)
+    driver = script(os.path.join(folder, "cua-driver"), f"""
+import json, sys, time
+a = sys.argv[1:]
+socket = a[a.index('--socket') + 1] if '--socket' in a else 'default'
+mode = json.load(open({modes!r}))[socket]
+asked = json.loads(a[2])
+open({calls!r}, 'a').write(' '.join(a[:2]) + ' ' + socket + ' ' + str(asked['pid']) + '\\n')
+if mode == 'hangs' or mode == 'blocks' and sum(r[1] == {os.path.join(folder, 'cua-driver')!r} for r in json.load(open({rows!r})) if r[2].startswith('serve')) > 1:
+    time.sleep(60)
+if mode == 'refuses' or mode.startswith('only ') and asked['pid'] != int(mode[5:]):
+    print('this app is not in the manifest'); sys.exit(1)
+open(a[a.index('--screenshot-out-file') + 1], 'w').write('png')
+""")
+
+    def run(daemons, code, *starts, windows="71:1,72:2", screen="awake", seconds="0.6"):
+        with open(rows, "w") as f:
+            json.dump([[90, "grep", "cua-driver serve"], [91, "/bin/zsh", "-c cua-driver serve --socket /x"], [92, driver, "mcp"],
+                       [93, "/usr/bin/vim", "cua-driver serve"]] +
+                      [[100 + i, driver, "serve" + ("" if socket == "default" else f" --socket {socket} --permission-mode bounded")]
+                       for i, (socket, _) in enumerate(daemons)], f)
+        with open(modes, "w") as f:
+            json.dump(dict(daemons), f)
+        open(calls, "w").close()
+        got, lines, took = check("--only", "driver-screenshots", MACHINE_CHECK_PS=ps, MACHINE_CHECK_WINDOWS=windows,
+                                 MACHINE_CHECK_SCREEN=screen, MACHINE_CHECK_SECONDS=seconds)
+        assert got == code and len(lines) == len(starts), (daemons, got, lines)
+        for line, start in zip(lines, starts):
+            assert line.startswith("driver-screenshots: " + start), (line, start)
+        assert took < 15, took
+        return lines
+
+    run([], 0, "ok (no Cua Driver daemon is running)")
+    run([("default", "works")], 0, "ok (pid 100, the default socket: ")
+    run([("default", "works"), ("/tmp/a b.sock", "works")], 0, "ok (pid 100, ", "ok (pid 101, socket /tmp/a b.sock: ")
+    # One alone works; with a second one both hang, and each line names the other.
+    run([("default", "blocks")], 0, "ok (")
+    first, second = run([("default", "blocks"), ("/s/2", "blocks")], 1, "failed: pid 100, ", "failed: pid 101, ")
+    assert "2 daemons run" in first and "pid 101 on /s/2" in first and "pid 100 on the default socket" in second, (first, second)
+    run([("default", "hangs"), ("/s/2", "works")], 1, "failed: pid 100, ", "ok (pid 101, ")
+    alone, = run([("default", "hangs")], 1, "failed: pid 100, ")
+    assert "restart Cua Driver" in alone and "daemons run" not in alone, alone
+    # A daemon allowed one app's windows is asked until that one; one allowed none of them says nothing about the Mac.
+    run([("/s/2", "only 72")], 0, "ok (")
+    assert [c.split()[-1] for c in open(calls).read().splitlines()] == ["71", "72"]
+    run([("/s/2", "refuses")], 0, "can't tell: pid 100, socket /s/2: it answered, but gave no picture")
+    # Nothing is asked of a daemon while no window can be captured.
+    for state, word in (("asleep", "caffeinate -u"), ("locked", "unlock it")):
+        line, = run([("default", "hangs")], 0, f"can't tell: the screen is {state}", screen=state)
+        assert word in line and open(calls).read() == "", line
+    run([("default", "hangs")], 0, "can't tell: no window is open", windows="")
+    # It only ever reads: no start, stop or click.
+    run([("default", "works")], 0, "ok (")
+    assert open(calls).read() == "call get_window_state default 71\n"
+    got, lines, took = check("--only", "driver-screenshots", MACHINE_CHECK_PS=ps, MACHINE_CHECK_WINDOWS="71:1",
+                             MACHINE_CHECK_SCREEN="awake")     # five seconds, unless a test says otherwise
+    assert got == 0 and took < 5, (lines, took)
+
+
+def busy_processes(work):
+    # pid: age, processor time before and after, program. Two looks at ps, about two seconds apart.
+    looks = os.path.join(work, "looks")
+    table = [
+        (1, "28-03:04:05", "10:00.00", "10:00.01", "/sbin/launchd"),
+        (118, "28-03:04:00", "20-00:00:00.00", "20-00:00:02.05", "/System/Library/CoreServices/fseventsd"),   # a system service, 28 days
+        (300, "23-00:00:00", "0:01.00", "0:01.00", "/opt/tools/swiftpm-testing-helper"),        # old and idle
+        (301, "10-00:00:00", "99:00:00.00", "99:00:00.00", "/Applications/Notes Plus.app/Contents/MacOS/Notes Plus"),   # idle now
+        (302, "03:00:00", "170:00.00", "170:02.10", "/Applications/My Render.app/Contents/MacOS/render"),
+        (303, "00:20", "0:18.00", "0:20.10", "/usr/local/bin/burst"),       # a burst
+        (304, "02:00:00", "15:00.00", "15:00.50", "/usr/local/bin/quarter"),
+    ]
+    ps = script(os.path.join(work, "busy-ps"), f"""
+import os
+n = os.path.exists({looks!r}); open({looks!r}, 'w').close()
+for pid, age, before, after, path in {table!r}:
+    print(f'{{pid:5}} {{age}} {{after if n else before}} {{path}}')
+""")
+    got, lines, _ = check("--only", "busy-processes", MACHINE_CHECK_PS=ps)
+    assert got == 0 and len(lines) == 2, lines
+    assert lines[0].startswith("busy-processes: found: pid 118 fseventsd, macOS's own service: ") and "480 h" not in lines[0], lines
+    assert "20 days of processor time in 28 days; the Mac has been up 28 days" in lines[0], lines
+    assert lines[1].startswith("busy-processes: found: pid 302 render, part of My Render: ") and "in 3 h" in lines[1], lines
+    os.unlink(looks)
+    table[:] = [row for row in table if row[0] not in (118, 302)]
+    script(ps, f"for pid, age, before, after, path in {table!r}: print(pid, age, before, path)\n")
+    assert check("--only", "busy-processes", MACHINE_CHECK_PS=ps)[1] == ["busy-processes: ok (none; the Mac has been up 28 days)"]
+
+
+def command_line(work):
+    never = os.path.join(work, "never")
+    trap = script(os.path.join(work, "trap"), f"open({never!r}, 'w').close()\n")
+    got, lines, took = check(MACHINE_CHECK_SYSTEM="Linux", MACHINE_CHECK_WATCHER=trap, MACHINE_CHECK_PS=trap)
+    assert got == 0 and [l.split(": ")[1] for l in lines] == ["can't tell"] * 3 and "isn't a Mac" in lines[0], lines
+    assert not os.path.exists(never) and took < 3
+    assert check("--only", "nothing")[0] == 64 and check("--bogus")[0] == 64 and check("--help")[0] == 0
+    out = json.loads(check("--json", "--only", "file-events", MACHINE_CHECK_SYSTEM="Linux")[1][0])
+    assert [sorted(r) for r in out] == [["check", "detail", "result"]] and out[0]["result"] == "can't tell", out
+
+
+def the_real_service(_work):
+    if platform.system() == "Darwin":   # FSEvents itself, on a Mac: an answer, whichever it is, and nothing left behind
+        got, lines, took = check("--only", "file-events")
+        assert lines[0].startswith(("file-events: ok (20 of 20", "file-events: failed: ")) and took < 20, (got, lines, took)
+
+
+def in_its_folder(part):
+    with tempfile.TemporaryDirectory() as folder:
+        part(folder)
+
+
+with ThreadPoolExecutor() as pool:
+    list(pool.map(in_its_folder, (driver_screenshots, busy_processes, command_line, the_real_service)))
+in_its_folder(file_events)
+print("machine-check-test: ok")

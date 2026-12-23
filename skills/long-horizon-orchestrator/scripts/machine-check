@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""Does this Mac still deliver what the tasks' tools wait for? Run it in the warm-up and after every restart.
+
+usage: machine-check [--only <check>]... [--json]
+
+  file-events          writes 20 files into a temporary folder watched through macOS's file events (FSEvents), as
+                       test runners, dev servers and builds watch theirs. A healthy Mac reports each within a few
+                       milliseconds; one that takes over 0.7 s is late, one that never comes is lost.
+  driver-screenshots   takes one small window screenshot through each running Cua Driver daemon, 5 s at most each. A
+                       second daemon on a Mac can block every daemon's screenshots, the first one's included. One line
+                       for each daemon. It starts and stops none, and needs an awake, unlocked screen with a window on it.
+  busy-processes       names each process that holds about a core now and has used 10 minutes of processor time or more,
+                       with its age, and says how long the Mac has been up. Often it is the owner's own work: a line to
+                       read, never a failure, and nothing here stops one.
+
+Each line is "<check>: ok (<what it saw>)", "<check>: failed: <what it saw; what to do>" or "<check>: can't tell: <why>",
+with "<check>: found: <a process>" for busy-processes. Exit 0: nothing failed; 1: a check failed; 64: a mistake in the
+command. On a computer that isn't a Mac it looks at nothing and says so. It takes at most about 20 seconds, and leaves no
+process and no folder behind. It never asks for a permission or a password.
+
+For tests: MACHINE_CHECK_SYSTEM stands in for the system's name, MACHINE_CHECK_WATCHER for the command that watches a
+folder (it prints "ready", then the name of each file it sees, one a line), MACHINE_CHECK_PS for ps,
+MACHINE_CHECK_WINDOWS for the open windows ("<pid>:<window>,..."), MACHINE_CHECK_SCREEN for the screen's state
+("awake", "asleep" or "locked"), and MACHINE_CHECK_SECONDS for a screenshot's 5 seconds.
+"""
+import argparse
+import ctypes
+import ctypes.util
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+FILES = 20
+GAP_S = 0.1           # between two files
+LATE_S = 0.7          # an event that takes longer is late: tests that wait for one give up around a second
+READY_S = 4           # for the watcher to start
+LINGER_S = 4          # after the last file, for late events
+SHOT_S = float(os.environ.get("MACHINE_CHECK_SECONDS", 5))   # one screenshot
+DRIVERS_S = 16        # every daemon together
+BUSY_SHARE = 0.8      # of one core
+BUSY_CPU_S = 600      # of processor time in all: less is a burst
+BUSY_LOOK_S = 2       # how long a process is watched
+CHECKS = ("file-events", "driver-screenshots", "busy-processes")
+
+
+class Stopped(Exception):
+    """A signal asked it to end: unwind, so the watcher and the folder go too."""
+
+
+def end_process(p):
+    """Stop a process this check started, and wait for it."""
+    if p.poll() is None:
+        p.kill()
+    try:
+        p.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+# ---------------------------------------------------------------- file events
+
+def cf():
+    """CoreFoundation, with the calls used here."""
+    lib = ctypes.CDLL(ctypes.util.find_library("CoreFoundation"))
+    ptr, index = ctypes.c_void_p, ctypes.c_long
+    for name, result, args in (
+            ("CFStringCreateWithCString", ptr, [ptr, ctypes.c_char_p, ctypes.c_uint32]),
+            ("CFArrayCreate", ptr, [ptr, ctypes.POINTER(ptr), index, ptr]),
+            ("CFArrayGetCount", index, [ptr]), ("CFArrayGetValueAtIndex", ptr, [ptr, index]),
+            ("CFDictionaryGetValue", ptr, [ptr, ptr]), ("CFNumberGetValue", ctypes.c_bool, [ptr, index, ptr]),
+            ("CFBooleanGetValue", ctypes.c_bool, [ptr])):
+        f = getattr(lib, name)
+        f.restype, f.argtypes = result, args
+    return lib
+
+
+def watch(folder):
+    """The watcher, a process of its own: print "ready", then each file's name as its event comes, until stdin ends.
+
+    A process of its own because a sick file-event service can hang the call that starts a watch."""
+    core, services = cf(), ctypes.CDLL(ctypes.util.find_library("CoreServices"))
+    system = ctypes.CDLL(None)
+    ptr = ctypes.c_void_p
+    callback = ctypes.CFUNCTYPE(None, ptr, ptr, ctypes.c_size_t, ctypes.POINTER(ctypes.c_char_p), ptr, ptr)
+
+    def seen(_stream, _info, count, paths, _flags, _ids):
+        for i in range(count):
+            print(os.path.basename(paths[i].decode("utf-8", "replace")), flush=True)
+
+    hold = callback(seen)
+    services.FSEventStreamCreate.restype = ptr
+    services.FSEventStreamCreate.argtypes = [ptr, callback, ptr, ptr, ctypes.c_uint64, ctypes.c_double, ctypes.c_uint32]
+    services.FSEventStreamSetDispatchQueue.argtypes = [ptr, ptr]
+    services.FSEventStreamStart.argtypes, services.FSEventStreamStart.restype = [ptr], ctypes.c_bool
+    system.dispatch_queue_create.restype, system.dispatch_queue_create.argtypes = ptr, [ctypes.c_char_p, ptr]
+    path = core.CFStringCreateWithCString(None, os.fsencode(folder), 0x08000100)
+    paths = core.CFArrayCreate(None, (ptr * 1)(path), 1, None)
+    # from now on, no added latency, each file by name (NoDefer | FileEvents)
+    stream = services.FSEventStreamCreate(None, hold, None, paths, 0xFFFFFFFFFFFFFFFF, 0.0, 0x02 | 0x10)
+    services.FSEventStreamSetDispatchQueue(stream, system.dispatch_queue_create(b"machine-check", None))
+    if not services.FSEventStreamStart(stream):
+        return 1
+    print("ready", flush=True)
+    sys.stdin.read()
+    os._exit(0)     # the stream's thread needs no goodbye
+
+
+def file_events():
+    folder = os.path.realpath(tempfile.mkdtemp(prefix="machine-check-"))
+    watcher = None
+    try:
+        stand_in = os.environ.get("MACHINE_CHECK_WATCHER")
+        argv = [stand_in, folder] if stand_in else [sys.executable, "-I", os.path.realpath(__file__), "--watch-folder", folder]
+        watcher = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        ready, seen, wrote = threading.Event(), {}, {}
+
+        def listen():
+            for line in watcher.stdout:
+                now, name = time.monotonic(), line.strip()
+                if name == "ready":
+                    ready.set()
+                else:
+                    seen.setdefault(name, now)
+
+        threading.Thread(target=listen, daemon=True).start()
+        if ready.wait(READY_S):
+            for i in range(FILES):
+                name = f"f{i}.txt"
+                wrote[name] = time.monotonic()
+                with open(os.path.join(folder, name), "w") as f:
+                    f.write(str(i))
+                time.sleep(GAP_S)
+            end = time.monotonic() + LINGER_S
+            while time.monotonic() < end and any(name not in seen for name in wrote):
+                time.sleep(0.02)
+            took = [seen[name] - at if name in seen else None for name, at in wrote.items()]
+        else:
+            took = [None] * FILES   # the watch itself never started
+    finally:
+        if watcher:
+            end_process(watcher)
+        shutil.rmtree(folder, ignore_errors=True)
+    late = [t for t in took if t is None or t > LATE_S]
+    if not late:
+        return [("ok", f"{FILES} of {FILES} in time, the slowest after {max(took) * 1000:.0f} ms")]
+    lost = sum(t is None for t in late)
+    return [("failed", f"{len(late)} of {FILES} late or lost ({lost} never came): tests, builds and dev servers that wait for file "
+             "events fail or hang here, whatever the code; restart the Mac, while its owner is there to unlock it, and run this again")]
+
+
+# ---------------------------------------------------------------- driver screenshots
+
+SOCKET = re.compile(r"\s--socket[= ](?P<socket>.+?)(?=\s--|$)")
+
+
+def daemons():
+    """Every running Cua Driver daemon: (pid, its executable, its socket or None for the default one)."""
+    def column(name):
+        out = subprocess.run([os.environ.get("MACHINE_CHECK_PS", "ps"), "-axww", "-o", f"pid=,{name}="], capture_output=True,
+                             text=True, errors="replace", timeout=10).stdout
+        return {int(pid): value.strip() for pid, _, value in (line.strip().partition(" ") for line in out.splitlines()) if pid.isdigit()}
+
+    # by its executable, never by words in a command line, which a grep, a shell or an editor can hold too
+    programs, commands, found = column("comm"), column("args"), []
+    for pid, program in sorted(programs.items()):
+        command = commands.get(pid, "")
+        if os.path.basename(program).startswith("cua-driver") and command.startswith(program):
+            words = command[len(program):]
+            if re.match(r"\s+serve(\s|$)", words):
+                socket = SOCKET.search(words)
+                found.append((pid, program, socket["socket"].strip() if socket else None))
+    return found
+
+
+def screen_state():
+    """Whether a window can be captured now: "awake", "asleep" or "locked"."""
+    if "MACHINE_CHECK_SCREEN" in os.environ:
+        return os.environ["MACHINE_CHECK_SCREEN"]
+    core, graphics = cf(), ctypes.CDLL(ctypes.util.find_library("CoreGraphics"))
+    graphics.CGMainDisplayID.restype = ctypes.c_uint32
+    graphics.CGDisplayIsAsleep.argtypes = [ctypes.c_uint32]
+    if graphics.CGDisplayIsAsleep(graphics.CGMainDisplayID()):
+        return "asleep"
+    graphics.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
+    session = graphics.CGSessionCopyCurrentDictionary()
+    if not session:
+        return "locked"     # no one is logged in at the screen
+    locked = core.CFDictionaryGetValue(session, core.CFStringCreateWithCString(None, b"CGSSessionScreenIsLocked", 0x08000100))
+    return "locked" if locked and core.CFBooleanGetValue(locked) else "awake"
+
+
+def open_windows():
+    """(pid, window ID) of the ordinary windows on the screen, front first, one for each program."""
+    if "MACHINE_CHECK_WINDOWS" in os.environ:
+        return [tuple(map(int, w.split(":"))) for w in os.environ["MACHINE_CHECK_WINDOWS"].split(",") if w]
+    core, graphics = cf(), ctypes.CDLL(ctypes.util.find_library("CoreGraphics"))
+    graphics.CGWindowListCopyWindowInfo.restype = ctypes.c_void_p
+    graphics.CGWindowListCopyWindowInfo.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    names = {k: core.CFStringCreateWithCString(None, k.encode(), 0x08000100)
+             for k in ("kCGWindowOwnerPID", "kCGWindowNumber", "kCGWindowLayer")}
+    listed = graphics.CGWindowListCopyWindowInfo(1 | 16, 0)     # on screen, without the desktop's own
+    windows = {}
+    for i in range(core.CFArrayGetCount(listed) if listed else 0):
+        entry, values = core.CFArrayGetValueAtIndex(listed, i), {}
+        for k, name in names.items():
+            number, at = ctypes.c_int64(-1), core.CFDictionaryGetValue(entry, name)
+            if at:
+                core.CFNumberGetValue(at, 4, ctypes.byref(number))      # kCFNumberSInt64Type
+            values[k] = number.value
+        if values["kCGWindowLayer"] == 0:
+            windows.setdefault(values["kCGWindowOwnerPID"], values["kCGWindowNumber"])
+    return list(windows.items())
+
+
+def screenshot(exe, socket, windows, folder, seconds):
+    """One screenshot through a daemon: ("ok", seconds it took), ("hung", None) or ("refused", what it said).
+
+    A daemon may be allowed only one app's windows, so a refusal goes on to the next window: refusing is quick."""
+    end, said = time.monotonic() + seconds, "no window is open"
+    for pid, window in windows:
+        out, t0 = os.path.join(folder, "shot.png"), time.monotonic()
+        left = end - t0
+        if left <= 0:
+            return "hung", None
+        call = subprocess.Popen([exe, "call", "get_window_state", json.dumps({
+            "pid": pid, "window_id": window, "include_accessibility_tree": False, "max_dimension": 200}),
+            "--screenshot-out-file", out] + (["--socket", socket] if socket else []),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        try:
+            text = call.communicate(timeout=left)[0]
+        except subprocess.TimeoutExpired:
+            return "hung", None
+        finally:
+            end_process(call)
+        if os.path.exists(out) and os.path.getsize(out):
+            os.unlink(out)
+            return "ok", time.monotonic() - t0
+        said = " ".join(text.split())[:120] or f"exit {call.returncode}"
+    return "refused", said
+
+
+def driver_screenshots():
+    running = daemons()
+    if not running:
+        return [("ok", "no Cua Driver daemon is running")]
+    state = screen_state()
+    if state != "awake":
+        return [("can't tell", f"the screen is {state}, so no window can be captured: " + (
+            "wake it (caffeinate -u -t 5) and run this again" if state == "asleep" else "unlock it and run this again"))]
+    windows = open_windows()
+    if not windows:
+        return [("can't tell", "no window is open on the screen to take a picture of")]
+    results, end = [], time.monotonic() + DRIVERS_S
+    folder = tempfile.mkdtemp(prefix="machine-check-")
+    try:
+        for pid, exe, socket in running:
+            who = f"pid {pid}, {'socket ' + socket if socket else 'the default socket'}"
+            left = end - time.monotonic()
+            if left < min(SHOT_S, 1):
+                results.append(("can't tell", f"{who}: no time left after the others"))
+                continue
+            got, detail = screenshot(exe, socket, windows, folder, min(SHOT_S, left))
+            if got == "ok":
+                results.append(("ok", f"{who}: {detail:.1f} s"))
+            elif got == "refused":
+                results.append(("can't tell", f"{who}: it answered, but gave no picture of any open window ({detail})"))
+            else:
+                others = [f"pid {p} on {s or 'the default socket'}" for p, _, s in running if p != pid]
+                results.append(("failed", f"{who}: no screenshot in {SHOT_S:g} s; " + (
+                    f"{len(running)} daemons run, and a second one can block them all: whoever started the later one stops it "
+                    f"(cua-driver stop --socket <its socket>), then run this again; the other{'s' if len(others) > 1 else ''}: "
+                    f"{'; '.join(others)}" if others else
+                    "no other daemon runs, so restart Cua Driver once no task is using it, and run this again")))
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    return results
+
+
+# ---------------------------------------------------------------- busy processes
+
+def cpu_seconds(text):
+    """ps's processor time ("[days-][hours:]minutes:seconds") in seconds."""
+    days, _, clock = text.rpartition("-")
+    seconds = 0.0
+    for part in clock.split(":"):
+        seconds = seconds * 60 + float(part)
+    return int(days or 0) * 86400 + seconds
+
+
+def span(seconds):
+    """A length of time in its largest whole unit."""
+    for unit, size in (("days", 86400), ("h", 3600), ("min", 60)):
+        if seconds >= 2 * size:
+            return f"{seconds / size:.0f} {unit}"
+    return f"{seconds:.0f} s"
+
+
+def process_times():
+    """pid -> (seconds since it started, processor seconds, its executable)."""
+    out = subprocess.run([os.environ.get("MACHINE_CHECK_PS", "ps"), "-axww", "-o", "pid=,etime=,time=,comm="], capture_output=True,
+                         text=True, errors="replace", timeout=10, env=dict(os.environ, LC_ALL="C")).stdout
+    table = {}
+    for line in out.splitlines():
+        f = line.split(None, 3)
+        if len(f) == 4 and f[0].isdigit():
+            try:
+                table[int(f[0])] = (cpu_seconds(f[1]), cpu_seconds(f[2]), f[3])
+            except ValueError:
+                continue
+    return table
+
+
+def busy_processes():
+    t0, before = time.monotonic(), process_times()
+    time.sleep(BUSY_LOOK_S)
+    after, passed = process_times(), time.monotonic() - t0
+    if not after:
+        return [("can't tell", "ps listed no process")]
+    up = f"the Mac has been up {span(after[1][0])}" if 1 in after else "ps didn't say how long the Mac has been up"
+    found = []
+    for pid, (age, cpu, path) in sorted(after.items()):
+        share = (cpu - before[pid][1]) / passed if pid in before else 0
+        if share >= BUSY_SHARE and cpu >= BUSY_CPU_S and pid != os.getpid():
+            whose = ("macOS's own service" if path.startswith(("/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/")) else
+                     f"part of {re.search(r'([^/]+)[.]app/', path)[1]}" if ".app/" in path else "not part of an app")
+            found.append(("found", f"pid {pid} {os.path.basename(path)}, {whose}: {share * 100:.0f}% of a core now, {span(cpu)} of processor "
+                          f"time in {span(age)}; {up}"))
+    return found or [("ok", f"none; {up}")]
+
+
+def main(argv):
+    if len(argv) == 2 and argv[0] == "--watch-folder":
+        return watch(argv[1])
+    parser = argparse.ArgumentParser(prog="machine-check", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--only", action="append", choices=CHECKS, metavar="<check>", help="run this check alone: " + " or ".join(CHECKS))
+    parser.add_argument("--json", action="store_true", help='one list of {"check", "result", "detail"}')
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as e:
+        return 64 if e.code else 0
+
+    def stop(_signum, _frame):
+        raise Stopped
+
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):    # so the watcher and the folder go too
+        signal.signal(signum, stop)
+    system = os.environ.get("MACHINE_CHECK_SYSTEM") or platform.system()
+    results = []
+    for check, run in zip(CHECKS, (file_events, driver_screenshots, busy_processes)):
+        if args.only and check not in args.only:
+            continue
+        if system != "Darwin":
+            found = [("can't tell", "this isn't a Mac, so it wasn't looked at")]
+        else:
+            try:
+                found = run()
+            except (OSError, AttributeError, ValueError, subprocess.SubprocessError) as e:   # it couldn't look, which says nothing of the Mac
+                found = [("can't tell", f"it couldn't run: {type(e).__name__}: {e}")]
+        results += [{"check": check, "result": result, "detail": detail} for result, detail in found]
+    if args.json:
+        print(json.dumps(results))
+    else:
+        for r in results:
+            print(f"{r['check']}: {r['result']}" + (f" ({r['detail']})" if r["result"] == "ok" else f": {r['detail']}"))
+    return 1 if any(r["result"] == "failed" for r in results) else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Stopped:
+        sys.exit(130)

@@ -60,6 +60,10 @@ Right after approval, while the user is still at the computer (about five minute
    Some permissions can't be added from a prompt: Developer Tools, a permission that needs the app restarted, or one denied before (Automation then fails with error -1743). For those, the user switches it on in System Settings → Privacy & Security.
 3. Run each check again and show the result, for example "7 of 7 granted". Record it in the ledger, and in the owner's profile under this computer's "Machine" section with the date.
 4. Start keeping the computer awake (section 4), or keep the one already running from before discovery.
+5. Run `<skill folder>/scripts/machine-check` on each computer the run uses, while the user can still act on it (about 10 seconds, Macs only; again after a restart). Each line is `ok`, `failed: <what to do>` or `can't tell: <why>`:
+   - `file-events`: file events arrive in time. Late or lost ones fail every check that waits for one, so ask for a restart of the Mac now.
+   - `driver-screenshots`: each running Cua Driver daemon gives a picture within 5 seconds. **Never start a second `cua-driver serve` on a Mac,** for a test or a benchmark either: a second daemon can block everyone's screenshots there, the first one's included. The tasks share the one that runs. A tool that must have its own (`computer-use-benchmark`) checks before and after it starts, and stops its own when either hangs.
+   - `busy-processes`: what holds a core now, how old it is, and how long the Mac has been up. It is mostly the user's own work: show it, stop nothing.
 
 If the user doesn't wait for the warm-up, launch anyway: the one-off wake you scheduled before posting the admin block ([prepare.md](prepare.md)) brings you back about 10 minutes later if nobody answers. Tasks then skip what isn't granted and list it under "Couldn't check" — except a `Live UI check: required` task missing a permission needed to capture its live window (such as Screen Recording), which stops at `ready` with `"live UI check pending"` rather than merging unverified UI.
 
