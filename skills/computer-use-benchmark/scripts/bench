@@ -805,33 +805,41 @@ def require_cua_daemon(manifest_path=None, run_status=None):
 MACHINE_CHECK = os.path.join(os.path.dirname(SKILL_DIR), "long-horizon-orchestrator", "scripts", "machine-check")
 
 
-def driver_screenshots(run=None):
+def driver_screenshots(window_of=None, run=None):
     """What each running Cua Driver daemon does with a screenshot: long-horizon-orchestrator's machine-check, the one
-    owner of that question, asked for its driver part alone. A list of {"check", "result", "detail"}."""
+    owner of that question, asked for its driver part alone. It captures its own small window, or that of `window_of`, a
+    process of ours. A list of {"check", "result", "detail"}, with "pid" and "socket" for each daemon."""
     if run is None:
         if not os.path.exists(MACHINE_CHECK):
-            raise Refused(f"no {MACHINE_CHECK}: install long-horizon-orchestrator too; without its check nobody notices when this "
-                          "daemon blocks another one's screenshots")
+            raise Refused(f"no {MACHINE_CHECK}: install long-horizon-orchestrator 5.63.0 or newer beside this skill; without its "
+                          "check nobody notices when this daemon blocks another one's screenshots")
         run = run_quiet
-    out = run(sys.executable, MACHINE_CHECK, "--only", "driver-screenshots", "--json").stdout
+    out = run(sys.executable, MACHINE_CHECK, "--only", "driver-screenshots", "--json",
+              *(["--window-of", str(window_of)] if window_of else [])).stdout
     try:
         return [dict(r, detail=str(r["detail"]), result=r["result"]) for r in json.loads(out)]
     except (ValueError, TypeError, KeyError) as e:
-        raise Refused(f"{MACHINE_CHECK} gave no answer ({e}): the Mac's Cua Driver can't be checked, so nothing was started")
+        raise Refused(f"{MACHINE_CHECK} gave no answer ({e}): the Mac's Cua Driver can't be checked, so nothing was started "
+                      "(it needs long-horizon-orchestrator 5.63.0 or newer)")
 
 
 def is_own(result):
     """Whether a machine-check line is about the benchmark's own daemon."""
-    return f"socket {SOCKET}:" in result["detail"]
+    return result.get("socket") == SOCKET
+
+
+def answering(results):
+    """The sockets (None: the default one) of the other daemons that gave a picture."""
+    return {r["socket"] for r in results if r["result"] == "ok" and "socket" in r and not is_own(r)}
 
 
 def screenshots_with_harbor_desk(bench_cls=None, check=driver_screenshots):
-    """The check with Harbor Desk open behind the other windows: the one app the bounded daemon may look at."""
+    """The check of Harbor Desk's window, opened behind the others: the one app the bounded daemon may look at."""
     os.makedirs(HOME, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=HOME) as folder:
         app = (bench_cls or Bench)("form", 1, os.path.join(folder, "check.events.jsonl"), True)
         try:
-            return check()
+            return check(app.pid)
         finally:
             app.close()
 
@@ -850,8 +858,9 @@ def start_cua(take_driver=False, check=driver_screenshots, check_own=screenshots
     """Start the bounded daemon only where every Cua Driver daemon on this Mac still gives screenshots with it running.
 
     A second daemon can block them all, this one's and the one every other task uses, so the check runs before the start
-    and after it. When one hangs, this daemon stops again and nothing runs. `take_driver` is the owner's word for this
-    batch: another daemon may hang meanwhile, never this one."""
+    and after it: each daemon that answered before must answer again. When one doesn't, whether it hangs, gives no picture
+    or is gone, this daemon stops again and nothing runs. `take_driver` is the owner's word for this batch: another
+    daemon may go without meanwhile, never this one."""
     _require_driver()
     expected_sha256 = verify_manifest_file(BUNDLED_MANIFEST)
     if not os.path.exists(MANIFEST):
@@ -882,7 +891,7 @@ def start_cua(take_driver=False, check=driver_screenshots, check_own=screenshots
     hung = [r["detail"] for r in before if r["result"] == "failed"]
     if hung and not take_driver:
         raise Refused("this Mac's Cua Driver gives no screenshots already, so nothing was started: " + "; ".join(hung))
-    blind = [r["detail"] for r in before if r["result"] == "can't tell" and not r["detail"].startswith("pid ")]
+    blind = [r["detail"] for r in before if r["result"] == "can't tell" and "socket" not in r]
     if blind:   # the screen itself, not one daemon's answer
         raise Refused("this Mac's Cua Driver can't be checked now, so nothing was started: " + "; ".join(blind))
     with open(os.path.join(HOME, "cua-serve.log"), "a", encoding="utf-8") as log:
@@ -895,7 +904,7 @@ def start_cua(take_driver=False, check=driver_screenshots, check_own=screenshots
         )
     for _ in range(50):
         if daemon_ready(run_quiet(DRIVER, "status", "--socket", SOCKET).stdout, expected_sha256):
-            return keep_or_stop(take_driver, check, check_own)
+            return keep_or_stop(take_driver, check, check_own, answering(before))
         if argv[0] != "open" and p.poll() is not None:
             raise SystemExit(f"Cua Driver's bounded daemon exited ({p.returncode}): see cua-serve.log")
         time.sleep(0.2)
@@ -914,13 +923,27 @@ def start_cua(take_driver=False, check=driver_screenshots, check_own=screenshots
     )
 
 
-def keep_or_stop(take_driver, check, check_own):
-    """After the start: 0 when every daemon gives screenshots, else this one stops again and it refuses."""
+def silent(results, answered):
+    """Why each daemon that hangs, and each in `answered` that gives no picture now, does so: hung, refusing or gone."""
+    now = {r["socket"]: r for r in results if "socket" in r}
+    whole = "; ".join(r["detail"] for r in results if "socket" not in r and r["result"] != "ok")     # the check itself couldn't look
+    out = [r["detail"] for r in results if r["result"] == "failed" and not is_own(r)]
+    for socket in sorted(answered - answering(results), key=str):
+        if socket not in now:
+            out.append(f"the one on {'socket ' + socket if socket else 'the default socket'} " + (f"can't be asked: {whole}" if whole else "is gone"))
+        elif now[socket]["result"] != "failed":
+            out.append(now[socket]["detail"])
+    return out
+
+
+def keep_or_stop(take_driver, check, check_own, answered):
+    """After the start: 0 when this daemon and every one that answered before give screenshots, else this one stops again
+    and it refuses."""
     problem = "this check didn't finish"
     try:
         found = check_own()
         own = [r for r in found if is_own(r)]
-        others = [r["detail"] for r in found if r["result"] == "failed" and not is_own(r)]
+        others = silent(found, answered)
         problem = ("the benchmark's own daemon gives no screenshot: " + "; ".join(r["detail"] for r in own or found)
                    if not any(r["result"] == "ok" for r in own) else
                    "with it running, another Cua Driver daemon gives no screenshots: " + "; ".join(others)
@@ -934,9 +957,9 @@ def keep_or_stop(take_driver, check, check_own):
     finally:
         if problem:
             stop_own()
-    still = [r["detail"] for r in check() if r["result"] == "failed"]
+    still = silent(check(), answered)
     raise Refused(f"{problem}. The benchmark's daemon was stopped again, and " + (
-        "the other one still gives none: " + "; ".join(still) if still else "no other daemon hangs now") + ". Two daemons can block "
+        "the other one still gives none: " + "; ".join(still) if still else "every other daemon answers again") + ". Two daemons can block "
         "each other: run the benchmark when nothing else on this Mac needs Cua Driver and its owner has let you stop the other one, "
         "or, on the owner's word that others may go without for this batch, with `bench start-cua --take-driver`")
 

@@ -2,8 +2,8 @@
 
 ## 1.2.0 (2026-12-23)
 
-- **`start-cua` no longer takes screenshots from every other task on the Mac (`scripts/bench`, `SKILL.md`, `references/setups.md`; `L-DBMU`):** it takes one screenshot through its own daemon and each other running one, before and after it starts. When one hangs it stops its own again and refuses, naming the other; `--take-driver` is for a batch whose owner allowed it. `stop-cua` checks that the others answer again. The check is `long-horizon-orchestrator`'s `machine-check` (5.63.0), not a copy: whether a daemon still gives screenshots has one owner. Why: two Cua Driver 0.73.6 daemons blocked each other for about three hours. No other task could take a screenshot, and two first runs took 89 and 66 seconds instead of 19 and 9.
-- **Tests:** start and stop with stand-in daemons that block each other, block one only, stay blocked, hang from the start or can't see Harbor Desk, a locked screen, and the owner's exception; no test starts a real driver.
+- **`start-cua` no longer takes screenshots from every other task on the Mac (`scripts/bench`, `SKILL.md`, `references/setups.md`; `L-DBMU`):** it takes one screenshot of Harbor Desk through its own daemon and each other running one, before and after it starts. Every daemon that answered before must answer again: when one hangs, gives no picture or is gone, it stops its own again and refuses, naming the other; `--take-driver` is for a batch whose owner allowed it. `stop-cua` checks that the others answer again. The check is `long-horizon-orchestrator`'s `machine-check` (needs 5.63.0), not a copy: whether a daemon still gives screenshots has one owner. Why: two Cua Driver 0.73.6 daemons blocked each other for about three hours. No other task could take a screenshot, and two first runs took 89 and 66 seconds instead of 19 and 9.
+- **Tests:** start and stop with stand-in daemons that block each other, block one only, stay blocked, stop answering, end, never answered, hang from the start or can't see Harbor Desk, a locked screen, and the owner's exception; no test starts a real driver.
 - Not reviewed yet.
 
 ## 1.1.1 (2026-12-22)
