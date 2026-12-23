@@ -55,22 +55,21 @@ Which tool it is decides what you may do:
 
 ### Other tools' machines
 
-1. **Is it running?** Ask with the first command of its row and no other, because some tools start their machine for anything else. If it isn't, report the disk's size and growth as "not looked inside", with how the owner can start it, and stop there.
-2. **Look.** For Docker's engines, take the one whose endpoint in `docker context ls` is this Mac's own file for that tool (`unix://…`, never `ssh://` or `tcp://`), and name it in every command. If two engines share a file, or you can't tell which is the disk's, it's "not looked inside".
-3. **Offer single things from its listing,** each with its ID: an old image, a whole container machine. Never a volume or a container: those hold data, so the owner clears them.
-4. **Clear by that ID, with the same engine named as when you listed it,** one command each and never with `--force`. For anything wider, such as every unused image or the build cache, give the owner the tool's own window or command to run themselves, and say what it removes.
+1. **Is it running?** Ask with the first command of its row and no other, because some tools start their machine for anything else. If it isn't, report the disk's size and growth as "not looked inside", say the owner can start the tool and ask for another look, and stop there.
+2. **Have the engine say who it is.** An address doesn't prove it: one tool's socket can link to another's, or lead to another computer. Use the tool's own named context from `docker context ls`, with a `unix://` endpoint and never `default`, and give it in every command. `docker --context <engine> info --format '{{.OperatingSystem}} / {{.Name}}'` must name the disk's tool: `Docker Desktop / docker-desktop`, `OrbStack / orbstack`, or for Colima its Linux and `colima` (`colima-<profile>` for another profile). For Podman, `podman --connection <name> info --format '{{.Host.Hostname}}'` must be what `podman machine ssh <name> hostname` prints, for `<name>` and `<name>-root` each. Any other answer, or none: "not looked inside". Not covered: another computer's engine of the same tool that the owner forwards onto this tool's own socket; the item still shows them which images go.
+3. **Offer single images from its listing,** each with that name and the image's ID in the item, so the owner chooses exactly what goes. Never a volume, a container or the whole machine: those hold data, so they are the owner's to clear.
+4. **Clear by that ID.** Right before it, run step 2's check and the listing again: the same name and the same ID, or leave the item. One command each, never with `--force`. Anything wider, such as every unused image or the build cache, is the owner's to run in the tool's own window; say what it removes, and that on the command line it acts on whichever engine and builder is selected.
 5. **Measure the disk's file with `du -k`.** If it didn't shrink, say so with the last column: that step is the owner's too.
 
 Versions these were written for: Docker 29.8, Colima 0.10.3, Lima 2.2.0, Lume 0.6.1. Check `--help` before you run one.
 
 | Tool, and its disk | Running? | Look inside | Clear one thing | How the space comes back |
 |---|---|---|---|---|
-| **Docker Desktop**, `~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw` | `docker desktop status` | `docker --context <engine> system df -v` | `docker --context <engine> image rm <ID>` | By itself within minutes. Lowering the disk's size in Settings deletes everything in it |
+| **Docker Desktop**, `~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw` | `docker desktop status` | `docker --context <engine> image ls` | `docker --context <engine> image rm <ID>` | By itself within minutes. Lowering the disk's size in Settings deletes everything in it |
 | **Colima**, `~/.colima/_lima/` | `colima list` | As Docker Desktop | As Docker Desktop | When Colima next starts |
 | **OrbStack**, `~/Library/Group Containers/HUAQ24HBR6.dev.orbstack/data/` | `orb status` | `orb list`, and as Docker Desktop | As Docker Desktop | By itself |
-| **Podman machine**, `~/.local/share/containers/podman/machine/` | `podman machine list` | `podman --connection <name> system df -v`, and the same for `<name>-root`: each has its own images. Its address in `podman system connection list` must be this Mac's (`127.0.0.1` or `localhost`) | `podman --connection <name> image rm <ID>` | `fstrim` inside the machine; Podman doesn't promise it |
-| **Lima**, `~/.lima/<instance>/`, `~/.lima/_disks/` | `limactl list` | `limactl disk list` | A whole instance or disk only, below | `fstrim` inside the instance |
-| **Apple's `container`**, its application data folder, though its name starts with `com.apple.` | `container system status` | `container system df`, `container image list` | `container image delete <name>` | By itself |
+| **Podman machine**, `~/.local/share/containers/podman/machine/` | `podman machine list` | `podman --connection <name> image list`, and the same for `<name>-root`: each has its own images | `podman --connection <the one that listed it> image rm <ID>` | `fstrim` inside the machine; Podman doesn't promise it |
+| **Apple's `container`**, its application data folder: its own commands may clear it, though its name starts with `com.apple.` | `container system status` | `container system df`, `container image list` | `container image delete <name>`, the name as listed | By itself |
 
 ### Whole computers and disk images
 
@@ -80,25 +79,25 @@ Each is one item: everything in it goes. Don't start one just to look.
 |---|---|---|
 | **Lume**, `~/.lume/<vm>/` | `lume ls` | `lume delete <vm>` |
 | **Tart**, `~/.tart/vms/` | `tart list` | `tart delete <vm>` |
-| **Lima**, as above | `limactl list`, `limactl disk list` | `limactl delete <instance>`, `limactl disk delete <disk>` |
+| **Lima**, `~/.lima/<instance>/`, `~/.lima/_disks/` | `limactl list`, `limactl disk list` | `limactl delete <instance>`, `limactl disk delete <disk>` |
 | **UTM**, `<name>.utm` | UTM's window | The owner deletes it in UTM |
-| **Android emulator**, `~/.android/avd/<name>.avd/` | `emulator -list-avds` | `avdmanager delete avd -n <name>`; a system image, `sdkmanager --uninstall "<package>"` |
+| **Android emulator**, `~/.android/avd/<name>.avd/` | `emulator -list-avds`, `sdkmanager --list` | `avdmanager delete avd -n <name>`; a system image, `sdkmanager --uninstall "<package>"` |
 | **A `.sparsebundle` or `.sparseimage`** | Only when the owner asks, never on a scheduled run: `hdiutil attach -readonly -nobrowse <image>`, then `hdiutil detach <mount point>`. A plain mount can write to it | The owner's work, often a backup |
 
 ### cua's Linux machine
 
 cua keeps its containers in a Colima machine of its own (profile `cua`) and stops it about two minutes after the last Linux Space ends. So its automatic cleanup, and `cua cache prune`, usually run while the images can't be seen. `cua cache du` then says "container engine not reachable: SDK container images and containers are not counted".
 
-Written for cua 0.31.18. `cua cache du` and `cua cache ls` list what it keeps. `cua cache prune` removes the least recently used cache down to its budget, and orphans; `--all` every unused entry; neither a sandbox or what one uses. To look, start the machine (its version folder's name changes with updates); it touches none of the owner's settings, so it needs no question:
+Written for cua 0.31.18. `cua cache du` and `cua cache ls` list what it keeps. `cua cache prune` removes the least recently used cache down to its budget, and orphans; `--all` every unused entry; neither a sandbox or what one uses. To look, start the machine (its version folder's name changes with updates); it touches none of the owner's settings, so it needs no question, but never on a scheduled run:
 
 ```sh
 r=~/.cua/runtimes/linux; c=$(ls -d "$r"/colima-*/ | sort -V | tail -1); : "${c:?no Colima here}"
 cua_colima() { env -u KUBECONFIG -u DOCKER_HOST -u DOCKER_CONTEXT -u COLIMA_PROFILE HOME="$r/home" DOCKER_CONFIG="$r/home/.docker" COLIMA_HOME="$r/vm" LIMA_HOME="$r/vm/_lima" PATH="${c}bin:${c}lima/bin:$PATH" "${c}bin/colima" "$@"; }
-cua_colima list                           # read-only: is it running?
+cua_colima list                           # read-only: is it running? If cua isn't listed, stop here: a start would make a new machine
 cua_colima start cua --activate=false --ssh-config=false --save-config=false
 cua cache du; cua cache prune --dry-run   # then, once the owner chose it: cua cache prune
 cua_colima ssh -p cua -- sudo fstrim -av   # frees the blocks on the Mac; that sudo is the machine's own
-cua_colima stop cua                       # only if it was stopped before
+cua_colima stop cua                       # only if it was stopped before, and also when a step failed
 ```
 
 cua's daemon stops a machine with no Space in it at its five-minute check, so a step may find it stopped: start it again. Never stop it while a Space runs (`cua sb ls`).
