@@ -36,6 +36,10 @@ from datetime import datetime, timezone
 here = os.path.dirname(os.path.abspath(__file__))
 script = os.path.join(here, "..", "skills", "long-horizon-orchestrator", "scripts", "run-watch")
 SYSTEM_DIALOG = "/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/Contents/MacOS/SecurityAgent"
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import run_watch_folders    # beside this file: the table of whose folders are, shared with run-watch-ssh-test
+
 work = os.path.realpath(tempfile.mkdtemp(prefix="run-watch-test."))
 started_lock = threading.Lock()
 all_started = []
@@ -195,6 +199,11 @@ def stop_procs(procs_list):
 
 def stamp(t):
     return datetime.fromtimestamp(t, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def linked(*folders):
+    """Makes plain folders given to tasks linked worktrees, as far as run-watch looks: another folder is nobody's."""
+    run_watch_folders.linked(os.path.join(work, "admin"), *folders)
 
 
 def claude_log(claude_root, worktree, session, entries):
@@ -863,6 +872,7 @@ def sc_core_hangs():
         for t, path in wt.items():
             os.makedirs(path, exist_ok=True)
             os.makedirs(os.path.join(run_dir, t), exist_ok=True)
+            linked(path)
         with open(os.path.join(wt["A"], "f"), "w") as f:
             f.write("2\n")
         git("commit", "-q", "-am", "the change", cwd=wt["A"])
@@ -1189,6 +1199,7 @@ def sc_disk_resize():
     wt_a = os.path.join(sub, "wt-A")
     os.makedirs(os.path.join(run_dir, "A"))
     os.makedirs(wt_a)
+    linked(wt_a)
     a_temp = os.path.join(sub, "tmp", f"claude-{os.getuid()}", "".join(c if c.isalnum() else "-" for c in wt_a))
     os.makedirs(os.path.join(a_temp, "s1", "scratchpad"))
     with open(os.path.join(a_temp, "s1", "scratchpad", "model.bin"), "wb") as f:
@@ -1224,6 +1235,7 @@ def sc_swap_holders():
     run_dir, wt = os.path.join(sub, "run"), {t: os.path.join(sub, "wt", t) for t in "AB"}
     for path in (os.path.join(run_dir, "A"), os.path.join(run_dir, "B"), *wt.values()):
         os.makedirs(path)
+    linked(*wt.values())
     tracked = []
     try:
         ready = os.path.join(sub, "ready")
@@ -2121,6 +2133,7 @@ def sc_cleanup_core():
     for name in ("M1", "M2", "M3", "M4", "M5", "R1", "RD1", "B1"):
         p = os.path.join(sub, "cl-wt-" + name)
         os.makedirs(p)
+        linked(p)
         os.utime(p, (old_cl, old_cl))
         cl_wts[name] = p
     m1_log = claude_log(claude_dir, cl_wts["M1"], "sess-m1", [result("c1", t_now_cl - 2400)])
@@ -2279,6 +2292,7 @@ def sc_cleanup_defer_and_m12():
     cl_wt_m12 = os.path.join(sub, "cl-wt-M12")
     for p in (cl_wt_m5, cl_wt_m12):
         os.makedirs(p)
+        linked(p)
         os.utime(p, (old_cl, old_cl))
     cl_watch = {
         "started": stamp(t_now_cl - 7200),
@@ -2347,6 +2361,30 @@ def sc_cleanup_defer_and_m12():
         os.killpg(m12_proc.pid, signal.SIGKILL)
         m12_proc.wait()
         assert lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M12"), "cleanup_told cleared on drop -> reminds immediately"
+
+        # One queued for a path the task no longer has isn't said of its new one, "cleaned" or not; that gets its own line.
+        moved = os.path.join(sub, "cl-wt-M12b")
+        os.makedirs(moved)
+        linked(moved)
+        os.utime(moved, (old_cl, old_cl))
+        for field, words in (({}, "still exists"), ({"cleaned": stamp(time.time())}, "exists again")):
+            for path in (cl_wt_m12, moved):
+                cl_watch["tasks"]["M12"] = {"worktree": path, "harness": "other", "launched": stamp(t_now_cl - 5400),
+                                            "merged": stamp(t_now_cl - 2400), "status": "merged", **field}
+                with open(os.path.join(cl_run, "watch.json"), "w") as f:
+                    json.dump(cl_watch, f)
+                got = [lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M12") for _ in range(2)]
+                assert all(f" {path} {words}" in l for lines in got for l in lines) and len(got[1]) == 1, (path, field, got)
+        # One queued by a version before 5.63.0, which says to remove the folder, goes; what is still true is said again.
+        st_path = os.path.join(cl_run, "run-watch.state.json")
+        with open(st_path) as f:
+            st_data = json.load(f)
+        assert st_data.pop("form")
+        st_data["local_once"] = [["1-1", f"cleanup M12: {'marked cleaned, but'} {moved} exists again: remove the folder"]]
+        with open(st_path, "w") as f:
+            json.dump(st_data, f)
+        got = lines_for(cl_run_watch({"RUN_WATCH_DEFER_ACK": ack_file}), "cleanup", "M12")
+        assert len(got) == 1 and "remove the folder" not in got[0] and "before anything is deleted" in got[0], got
     finally:
         stop_procs(tracked)
 
@@ -2361,6 +2399,8 @@ def sc_ended_and_orphans():
     short = sub[len("/private"):] if sub.startswith("/private/") else sub      # and as macOS's /var or /tmp, which a command line may
     for d in [run_dir, lho_state, *(p for t, p in wts.items() if t not in "GC"), os.path.join(sub, "live-wt-R"), os.path.join(sub, "live-wt-X"), os.path.join(sub, "away-wt-Z"), os.path.join(sub, "dead-wt-U"), os.path.join(sub, "dead-wt-W")]:
         os.makedirs(d)
+        if d not in (run_dir, lho_state):
+            linked(d)
     os.symlink(sub, link)
     now, DAY = time.time(), 86400
     rows_file, fake_ps = os.path.join(sub, "rows.json"), os.path.join(sub, "fake-ps")
@@ -2402,12 +2442,12 @@ def sc_ended_and_orphans():
         # started long before the run, by nothing of it: said once when a folder proves whose
         5300: [1, 23 * DAY, 0.0, f"{gone}/helper --idle"], 5301: [5300, 23 * DAY, 0.0, f"{gone}/helper --child"],
         5302: [1, 9 * DAY, 0.0, f"{sib_done}/T/tool watch"],
-        5303: [1, 9 * DAY, 0.0, f"{os.path.join(sub, 'old-wt-D')}/tool"], 5305: [1, 9 * DAY, 0.0, f"{os.path.join(sub, 'old-wt-E')}/tool"],
+        5303: [1, 9 * DAY, 0.0, f"{os.path.join(sub, 'worktrees', 'old-wt-D')}/tool"], 5305: [1, 9 * DAY, 0.0, f"{os.path.join(sub, 'worktrees', 'old-wt-E')}/tool"],
         5304: [1, 9 * DAY, 0.0, f"{os.path.join(sub, 'live-wt-X')}/tool"],
-        5306: [1, 9 * DAY, 0.0, f"{os.path.join(sub, 'gone-wt-Y')}/tool"],          # another run's ready task whose folder is gone
+        5306: [1, 9 * DAY, 0.0, f"{os.path.join(sub, 'worktrees', 'gone-wt-Y')}/tool"],          # another run's ready task whose folder is gone
         5307: [1, 9 * DAY, 0.0, f"{os.path.join(sub, 'live-wt-X')}/shared"],        # an ended run's too, but X still works there
         5308: [1, 9 * DAY, 0.0, f"{os.path.join(sub, 'away-wt-Z')}/tool"],          # the path of a task on another computer
-        5309: [1, 9 * DAY, 0.0, f"{link}/old-wt-D/linked"],
+        5309: [1, 9 * DAY, 0.0, f"{link}/worktrees/old-wt-D/linked"],
         # and silent when none does: the owner's idle app, a login service, a busy system service, an app whose own folder went,
         # a shell at its prompt, an agent's session, and all of another live run, whose own checks name its ended tasks'
         5310: [1, 9 * DAY, 0.0, "/Applications/Notes.app/Contents/MacOS/Notes"],
@@ -2427,12 +2467,12 @@ def sc_ended_and_orphans():
             "earlier": {"run": "earlier", "finished": stamp(now - 9 * DAY), "tasks": {
                 "T": {"worktree": None, "status": "merged"}, "V": {"worktree": os.path.join(sub, "live-wt-X"), "status": "merged"},
                 "Z": {"worktree": os.path.join(sub, "away-wt-Z"), "status": "merged", "computer": "den-mac"}}},
-            "stopped": {"run": "stopped", "tasks": {"D": {"worktree": os.path.join(sub, "old-wt-D"), "status": "failed"}}},
+            "stopped": {"run": "stopped", "tasks": {"D": {"worktree": os.path.join(sub, "worktrees", "old-wt-D"), "status": "failed"}}},
             "dead": {"run": "dead", "tasks": {"U": {"worktree": os.path.join(sub, "dead-wt-U"), "status": "merged"},
                                               "W": {"worktree": os.path.join(sub, "dead-wt-W"), "status": "running"}}},
-            "waits": {"run": "waits", "tasks": {"Y": {"worktree": os.path.join(sub, "gone-wt-Y"), "status": "ready"}}},
+            "waits": {"run": "waits", "tasks": {"Y": {"worktree": os.path.join(sub, "worktrees", "gone-wt-Y"), "status": "ready"}}},
             "beside": {"run": "beside", "tasks": {
-                "E": {"worktree": os.path.join(sub, "old-wt-E"), "status": "merged"},
+                "E": {"worktree": os.path.join(sub, "worktrees", "old-wt-E"), "status": "merged"},
                 "R": {"worktree": os.path.join(sub, "live-wt-R"), "status": "running"},
                 "X": {"worktree": os.path.join(sub, "live-wt-X"), "status": "ready"}}}}.items():
         os.makedirs(os.path.join(sub, name))
@@ -2468,7 +2508,7 @@ def sc_ended_and_orphans():
         f.write("#!/bin/sh\ncat <<'END'\nPID    MEM\n5231 30G\n5232 20G\n5200 10G\nEND\n")
     os.chmod(top, 0o755)
     with open(os.path.join(run_dir, "run-watch.state.json"), "w") as f:
-        json.dump({"worktrees": {"C": wts["C"]}}, f)            # an earlier wake saw it
+        json.dump({"worktrees": {"C": wts["C"]}, "worktree_notes": {wts["C"]: True, wts["G"]: True}}, f)     # an earlier wake saw them
     watch["tasks"]["C"]["worktree"] = None
 
     def go():
@@ -2507,21 +2547,25 @@ def sc_ended_and_orphans():
     w, u = os.path.join(sub, "dead-wt-W"), os.path.join(sub, "dead-wt-U")
     assert active(w) and active(os.path.join(link, "dead-wt-W", "src")) and active(os.path.join(short, "dead-wt-W")) and active("/", os.path.join(w, "bin", "tool"))
     assert not active(u) and not active("/", args=f"python3 {w}/x.py {sub}/dead") and not active(os.path.join(sub, "dead")) and not active(w + "2")
-    assert not active(os.path.join(sub, "gone-wt-Y"), folder="waits")
+    assert not active(os.path.join(sub, "worktrees", "gone-wt-Y"), folder="waits")
     # one task that still works in a folder keeps it, whatever ended run had it first, in either order and by either path
     rw = load_run_watch()
     ended = (os.path.join(sub, "a"), {"run": "a", "finished": "x", "tasks": {"V": {"worktree": wts["K"], "status": "merged"}}}, None)
     live = (os.path.join(sub, "b"), {"run": "b", "tasks": {"X": {"worktree": os.path.join(link, "wt-K"), "status": "ready"}}}, None)
+    def not_ours(path, siblings, runs_root, **watch):
+        rw["sibling_watches"] = lambda _: siblings
+        return rw["Folders"](watch, run_dir, {}).not_ours(path, runs_root)
     for siblings, want in (([ended, live], None), ([live, ended], None), ([ended], "run a's task V, and that run has finished"), ([live], None)):
         for path in (wts["K"], os.path.join(wts["K"], "x", "tool"), os.path.join(link, "wt-K", "tool")):
-            assert rw["not_ours"](path, rw["run_folders"](siblings), sub) == want, (siblings, path)
+            assert not_ours(path, siblings, sub) == want, (siblings, path)
+    assert not_ours(wts["K"], [ended], sub, repo=wts["K"]) is None       # this run's own checkout is no other's leftover
     # an ID or a path that names no folder gives none, and never the folder of every run
     odd = {t: {"worktree": w, "status": "merged"} for t, w in (("..", None), (".", None), ("", None), ("/etc", None), ("a/../..", None),
                                                                ("n\0", None), ("w", "/x\0y"), ("u", "/x\ud800"), ("ok", None))}
     assert {t: [f.path for f in fs] for t, fs in rw["task_folders"]({"tasks": odd}, sub).items()} == {**{t: [] for t in odd}, **{
         t: [os.path.join(sub, t)] for t in ("w", "u", "ok")}}
     for path in ("", "/", "node", wts["K"] + "2"):
-        assert rw["not_ours"](path, rw["run_folders"]([ended]), "/nowhere") is None, path
+        assert not_ours(path, [ended], "/nowhere") is None, path
     state_path = os.path.join(run_dir, "run-watch.state.json")
     with open(state_path) as f:
         state = json.load(f)
@@ -2560,111 +2604,97 @@ def sc_ended_and_orphans():
         assert said("orphan 5100 node: task R's, 95%") and said("leftover 5200 tail: task M's") and not said("leftover 5200 tail: still running")
 
 
-def sc_main_checkout_is_nobodys():
-    """Whose a folder is, from the folder itself: a repository's main checkout given to a task as its worktree is nobody's, so
-    no line claims what stands there or says to remove it; a linked worktree, nested in it too, gets every line."""
-    sub = os.path.join(work, "sc-main-checkout")
-    repo, second, link, plain, clones = (os.path.join(sub, n) for n in ("repo", "second", "repo-link", "plain", "clones"))
-    git_env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
-               "GIT_AUTHOR_DATE": "2026-01-05T10:00:00Z", "GIT_COMMITTER_DATE": "2026-01-05T10:00:00Z"}     # long before the run
-    def git(folder, *args):
-        subprocess.run(["git", "-C", folder, "-c", "user.name=t", "-c", "user.email=t@example.com", *args], check=True, capture_output=True, env=git_env)
-    for d in (repo, second, os.path.join(clones, "one")):
-        os.makedirs(d)
-        git(d, "init", "-q")
-        git(d, "commit", "-q", "--allow-empty", "-m", "first")
-        os.makedirs(os.path.join(d, "web"))
-    os.makedirs(plain)
-    os.symlink(repo, link)
-    nested = {n: os.path.join(repo, ".worktrees", n) for n in ("L", "L2", "N", "gone")}
-    for n in ("L", "L2", "N"):
-        git(repo, "worktree", "add", "-q", nested[n], "-b", n)
-    os.makedirs(os.path.join(nested["L"], "web"))
-    rw = load_run_watch()
-    own = rw["own_folder"]
-    for path, watch, mine in (
-            (nested["L"], {}, True), (os.path.join(nested["L"], "web"), {}, True), (plain, {}, True), (nested["gone"], {}, True),
-            (repo, {}, False), (repo + "/", {}, False), (link, {}, False), (os.path.join(repo, "web"), {}, False), (second, {"repo": repo}, False),
-            (clones, {}, False), (os.path.join(sub, "gone"), {"repo": repo}, True), (os.path.join(sub, "gone"), {"repo": os.path.join(sub, "gone")}, False),
-            (os.path.join(sub, "gone"), {"checkout": os.path.join(sub, "gone")}, False), (nested["L"], {"repo": nested["L"]}, True)):
-        assert own(path, watch) == (path if mine else ""), (path, watch)
+def sc_whose_folder():
+    """Whose a task's folder is, as run_watch_folders' table has it: nobody's without proof that it is a linked worktree."""
+    sub = os.path.join(work, "sc-whose-folder")
+    run_dir = os.path.join(sub, "runs", "a")
+    os.makedirs(run_dir)
 
-    run_a, run_b, tracked_here = os.path.join(sub, "runs", "a"), os.path.join(sub, "runs", "b"), []
-    for d in (os.path.join(run_a, "M"), run_b):
-        os.makedirs(d)
-    places = {"dev": os.path.join(repo, "web"), "dev2": os.path.join(second, "web"), "own": os.path.join(run_a, "M"), "L": nested["L"], "N": nested["N"]}
-    procs = {n: spawn(["sleep", "600"], d, tracked_here) for n, d in places.items()}
+    def wake(tasks, repo):
+        with open(os.path.join(run_dir, "watch.json"), "w") as f:
+            json.dump({"started": stamp(time.time() - 9000), "repo": repo, "integration_branch": "main", "tasks": {
+                t: {k: stamp(v) if isinstance(v, float) else v for k, v in entry.items()} for t, entry in tasks.items()}}, f)
+        return run_watch(run_dir, env, timeout=60)
+
+    table = run_watch_folders.Table(os.path.join(sub, "at"), run_dir, wake)
+    env = base_env(sub, **table.env(os.environ["PATH"]))
+    table.check()
+
+
+def sc_neighbouring_runs():
+    """Two runs of one repository, their worktrees nested in its main checkout: each reports its own leftovers, and the other's
+    once that is over; the checkout, where the owner works too, is neither's."""
+    sub = os.path.join(work, "sc-neighbours")
+    git_there, tracked_here = run_watch_folders.git, []
+    repo, second = (run_watch_folders.repository(os.path.join(sub, n)) for n in ("repo", "second"))
+    os.makedirs(os.path.join(repo, "web"))
+    nested = {n: os.path.join(repo, ".worktrees", n) for n in ("L", "N", "F")}
+    for n, path in nested.items():
+        git_there(repo, "worktree", "add", "-q", path, "-b", n)
+    run_a, run_b = os.path.join(sub, "runs", "a"), os.path.join(sub, "runs", "b")
+    os.makedirs(run_a), os.makedirs(run_b)
+    procs = {n: spawn(["sleep", "600"], d, tracked_here) for n, d in {"dev": os.path.join(repo, "web"), "L": nested["L"], "N": nested["N"]}.items()}
     top = os.path.join(sub, "fake-top")
     env = base_env(sub, RUN_WATCH_SWAP_GB="25", RUN_WATCH_TOP=top)
-    ended, now = {"harness": "other", "status": "merged", "launched": stamp(time.time() - 9000), "merged": stamp(time.time() - 7200)}, time.time()
-    for d in (nested["L2"], os.path.join(repo, ".git", "worktrees", "L2"), repo, second, os.path.join(repo, "web")):    # nothing written lately
-        for root, dirs, files in os.walk(d):
-            for n in [root] + [os.path.join(root, f) for f in files]:
-                os.utime(n, (now - 7200,) * 2)
+    now = time.time()
+    ended = {"harness": "other", "status": "merged", "launched": stamp(now - 9000), "merged": stamp(now - 7200)}
+    rw = load_run_watch()
 
-    def go(run_dir, watch, *big, state=None, age=0):
+    def go(run_dir, watch, *big):
         with open(os.path.join(run_dir, "watch.json"), "w") as f:
             json.dump(watch, f)
         with open(os.path.join(run_dir, "run-watch.state.json"), "w") as f:
-            json.dump(state or {}, f)
+            f.write("{}")
         with open(top, "w") as f:
             f.write("#!/bin/sh\ncat <<'END'\nPID    MEM\n" + "".join(f"{procs[n].pid} {30 - i}G\n" for i, n in enumerate(big)) + "END\n")
         os.chmod(top, 0o755)
         out = run_watch(run_dir, env, timeout=60)
         names = {p.pid: n for n, p in procs.items()}
-        said = {names.get(int(l.split()[1])) for l in out if l.startswith(("leftover ", "orphan "))}
         swap = next(l for l in out if l.startswith("swap: "))
-        whose = {n: m.group(1) for n in big if (m := re.search(rf"\b{procs[n].pid} sleep [0-9.]+ GB \(([^)]*)\)", swap))}
-        return out, said, whose, {l.split()[1].rstrip(":") for l in out if l.startswith("cleanup ")}
+        return (out, {names.get(int(l.split()[1])) for l in out if l.startswith(("leftover ", "orphan "))},
+                {n: m[1] for n in big if (m := re.search(rf"\b{procs[n].pid} sleep [0-9.]+ GB \(([^)]*)\)", swap))})
 
     try:
         sleep_cancellable(0.15)
-        for given, dev in ((repo, "dev"), (link, "dev"), (os.path.join(repo, "web"), "dev"), (second, "dev2"), (None, "dev")):
-            for extra in ({}, {"cleaned": stamp(now)}, {"status": "running"}, {"status": "paused"}):
-                watch = {"started": stamp(now - 9000), "repo": repo, "tasks": {
-                    "M": {"worktree": given, **ended, **extra}, "L": {"worktree": nested["L"], **ended}, "L2": {"worktree": nested["L2"], **ended}}}
-                out, said, whose, cleanup = go(run_a, watch, dev, "L", state={"worktrees": {"M": repo}})
-                case = (given, extra, out)
-                assert dev not in said and "L" in said and ("own" in said) == (extra.get("status") != "running"), case
-                assert whose == {dev: "not the run's", "L": "task L"}, (whose, *case)
-                assert cleanup == {"L2"}, case
-        # said by both cleanup lines for the linked worktree, and one that a task still works under is never to be removed
-        watch["tasks"] = {"L2": {"worktree": nested["L2"], **ended, "cleaned": stamp(now)}}
-        assert any("marked cleaned, but" in l for l in go(run_a, watch, "L")[0] if l.startswith("cleanup L2")), watch
-        watch["tasks"] = {"L2": {"worktree": plain, **ended}, "M": {"worktree": os.path.join(plain, "x"), **ended, "status": "running"}}
-        os.makedirs(os.path.join(plain, "x"))
-        git(os.path.join(plain, "x"), "init", "-q")
-        for root, dirs, files in os.walk(plain):
-            os.utime(root, (now - 7200,) * 2)
-        assert go(run_a, watch, "L")[3] == set()
-        # Two runs of one repository, their worktrees nested in it: each reports its own, whether the other is live or not,
-        # and what the other left once it isn't.
-        mine, theirs = ({"started": stamp(now - 9000), "run": r, "repo": repo, "tasks": {n: {"worktree": nested[n], **ended}, "R": {"worktree": None, "status": "running"}}}
-                        for r, n in (("a", "L"), ("b", "N")))
+        mine, theirs = ({"started": stamp(now - 9000), "run": r, "repo": repo, "tasks": {
+            n: {"worktree": nested[n], **ended}, "C": {"worktree": repo, **ended}, "R": {"worktree": None, "status": "running"}}} for r, n in (("a", "L"), ("b", "N")))
         go(run_b, theirs, "N")
-        out, said, whose, _ = go(run_a, mine, "L", "N")
-        assert said == {"L"} and whose == {"L": "task L", "N": "another run's"}, (out, whose)
-        out, said, whose, _ = go(run_b, theirs, "L", "N")
-        assert said == {"N"} and whose == {"L": "another run's", "N": "task N"}, (out, whose)
+        out, said, whose = go(run_a, mine, "L", "N", "dev")
+        assert said == {"L"} and whose == {"L": "task L", "N": "another run's", "dev": "not the run's"}, (out, whose)
+        out, said, whose = go(run_b, theirs, "L", "N", "dev")
+        assert said == {"N"} and whose == {"L": "another run's", "N": "task N", "dev": "not the run's"}, (out, whose)
         for name in ("watch.json", "run-watch.state.json"):
             os.utime(os.path.join(run_b, name), (now - 9 * 86400,) * 2)
-        out, said, _, _ = go(run_a, mine, "L")
+        out, said, _ = go(run_a, mine, "L")
         assert said == {"L", "N"}, out
         assert any(l.startswith(f"leftover {procs['N'].pid} sleep: not this run's: likely run b's task N (merged)") for l in out), out
+        # A task of either run given the checkout, by any path, in any state, finished or not: what stands there is nobody's leftover.
+        link = os.path.join(sub, "repo-link")
+        os.symlink(repo, link)
+        for given in (repo, link):
+            for status in ("running", "merged", "paused"):
+                watch = {"started": stamp(now - 60), "repo": repo, "tasks": {"A": {"worktree": given, "status": status}}}
+                for beside in (watch, {**watch, "finished": "x"}, {**watch, "repo": None}, {**watch, "repo": None, "finished": "x"}):
+                    rw["sibling_watches"] = lambda _: [(run_b, beside, None)]
+                    land = rw["Folders"]({}, run_a, {})
+                    assert land.not_ours(os.path.join(repo, "web"), os.path.join(sub, "runs")) is None, (given, beside)
+                    assert land.not_ours(os.path.join(repo, "web", "removed"), os.path.join(sub, "runs")) is None, (given, beside)
+                    assert "folder is gone" in land.not_ours(os.path.join(repo, ".worktrees", "old"), os.path.join(sub, "runs")), (given, beside)
         # A running task's own calls are still judged by what runs for them there: one at work isn't said to wait for approval.
+        shutil.rmtree(run_b)
         log = os.path.join(sub, "session.jsonl")
         with open(log, "w") as f:
             f.write(json.dumps({"type": "assistant", "timestamp": stamp(now - 1), "message": {"content": [
                 {"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "sleep 600"}}]}}) + "\n")
         env["RUN_WATCH_HANG_MINUTES"] = "0.01"
-        for given, runs in ((repo, True), (second, True), (nested["L2"], False)):
+        for given, runs in ((repo, True), (nested["F"], False)):
             out = go(run_a, {"started": stamp(now - 60), "repo": repo, "tasks": {"R": {
                 "worktree": given, "harness": "claude-code", "session_log": log, "launched": stamp(now - 60), "status": "running"}}}, "L")[0]
             assert any(l.startswith("approval R") for l in out) != runs and not any(l.startswith("blind") for l in out), (given, out)
         # clearing the "worktree" of a task that had the main checkout ends no reminder, since there is none
         before = {"repo": repo, "tasks": {"M": {"worktree": repo, **ended}, "L": {"worktree": nested["L"], **ended}}}
         patch = {"tasks": {t: {"worktree": None} for t in "ML"}}
-        warned = rw["uncleaned_worktree_warnings"](patch, before, rw["merge_watch_patch"](before, patch))
+        warned = rw["uncleaned_worktree_warnings"](patch, before, rw["merge_watch_patch"](before, patch), run_a)
         assert len(warned) == 1 and "task 'L'" in warned[0], warned
     finally:
         stop_procs(tracked_here)
@@ -2763,6 +2793,7 @@ def sc_cleanup_live_and_own():
         for name in ("M6", "M7", "M8", "M11", "CX1", "CX2"):
             p = os.path.join(sub, "cl-wt-" + name)
             os.makedirs(p)
+            linked(p)
             os.utime(p, (old_cl, old_cl))
             wts[name] = p
         with open(os.path.join(wts["M6"], "build.out"), "w") as f:
@@ -4218,6 +4249,7 @@ def sc_sibling_vm_and_hog():
     beta_wt = os.path.join(sub, "x", "beta-worktrees", "wt-a")
     for d in (alpha_run, beta_run, os.path.join(shared_leases, "locks"), bin_dir, alpha_repo, alpha_wt, beta_repo, beta_wt):
         os.makedirs(d, exist_ok=True)
+    linked(alpha_wt, beta_wt)
     with open(os.path.join(shared_leases, "leases.json"), "w") as f:
         json.dump({"cpu": {"slots": 2, "max_minutes": 15}, "vm": {"slots": 1, "max_minutes": 30}}, f)
 
@@ -5596,6 +5628,8 @@ def sc_cleared_worktree():
     ):
         with open(os.path.join(warn_dir, "watch.json"), "w") as f:
             json.dump({"tasks": base}, f)
+        with open(os.path.join(warn_dir, "run-watch.state.json"), "w") as f:
+            json.dump({"worktree_notes": {f"/wt/{t}": True for t in "abc"}}, f)
         r = update_watch(warn_dir, env, {"tasks": patch})
         assert r.returncode == 0 and r.stdout == "", (patch, r.returncode, r.stdout, r.stderr)   # it warns and still writes
         said = r.stderr.splitlines()
@@ -5845,7 +5879,7 @@ def main():
         sc_owner_settings_forget_ack,
         sc_blind_and_other_computer,
         sc_cleanup_live_and_own,
-        sc_ended_and_orphans, sc_main_checkout_is_nobodys,
+        sc_ended_and_orphans, sc_whose_folder, sc_neighbouring_runs,
         sc_file_event_service,
         sc_cleanup_reflog_and_update,
         sc_disk_resize,
