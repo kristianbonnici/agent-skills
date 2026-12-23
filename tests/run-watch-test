@@ -312,6 +312,7 @@ def base_env(sub_work, **extra):
         RUN_WATCH_PS=HERMETIC_PS,             # this test's processes only, never the host's
         RUN_WATCH_TEST_FOREIGN=FOREIGN_ROWS,  # and host-like rows it must drop, in every scenario
         RUN_WATCH_IOREG="true",
+        RUN_WATCH_TOP="true",                 # no top: memory comes from the ps above
         RUN_WATCH_PMSET="true",
         RUN_WATCH_DISK_FREE_GB="150",
         RUN_WATCH_SWAP_GB="0",
@@ -1214,6 +1215,57 @@ def sc_disk_resize():
         with open(state_path, "w") as f:
             json.dump(st, f)
         assert any(l.startswith("disk:") and ("tasks' folders" in l or "grew most" in l) for l in run_watch(run_dir, low))
+
+
+def sc_swap_holders():
+    """L-YWF5: the swap line names the three largest processes with their memory and whose they are: from top, which counts
+    what is swapped out, else from ps; nothing when neither answers, and top isn't asked while swap is low."""
+    sub = os.path.join(work, "sc-swap")
+    run_dir, wt = os.path.join(sub, "run"), {t: os.path.join(sub, "wt", t) for t in "AB"}
+    for path in (os.path.join(run_dir, "A"), os.path.join(run_dir, "B"), *wt.values()):
+        os.makedirs(path)
+    tracked = []
+    try:
+        ready = os.path.join(sub, "ready")
+        model = spawn([sys.executable, "-c", f"import time; held = b'x' * (90 << 20); open({ready!r}, 'w'); time.sleep(600)"], wt["A"], tracked)
+        for _ in range(100):
+            if os.path.exists(ready):
+                break
+            sleep_cancellable(0.1)
+        named = spawn(["sh", "-c", "sleep 600; :", os.path.join(run_dir, "B", "eval.json")], sub, tracked)
+        other = spawn(["sleep", "600"], sub, tracked)
+        own = spawn(["sleep", "600"], run_dir, tracked)
+        with open(os.path.join(run_dir, "watch.json"), "w") as f:
+            json.dump({"started": stamp(time.time() - 60), "tasks": {
+                "A": {"worktree": wt["A"], "status": "running", "harness": "x"}, "B": {"worktree": wt["B"], "status": "merged", "cleaned": "x"}}}, f)
+        asked = os.path.join(sub, "asked")
+        top = os.path.join(sub, "fake-top")
+
+        def top_says(*rows):
+            with open(top, "w") as f:
+                f.write(f"#!/bin/sh\necho \"$*\" >> {shlex.quote(asked)}\ncat <<'END'\nProcesses: 9 total\nPID    MEM\n" + "\n".join(rows) + "\nEND\n")
+            os.chmod(top, 0o755)
+
+        def swap_line(**extra):
+            return [line for line in run_watch(run_dir, base_env(sub, **extra)) if line.startswith("swap:")]
+
+        top_says(f"{named.pid}  31G", f"999999 20G", f"{other.pid}* 9216M+", f"{own.pid} 1048576K-", f"{model.pid} 90M")
+        line = swap_line(RUN_WATCH_SWAP_GB="25", RUN_WATCH_TOP=top)
+        assert len(line) == 1 and line[0].startswith(
+            f"swap: 25.0 GB in swap, above 20 GB; largest: {named.pid} sh 31.0 GB (task B), {other.pid} sleep 9.0 GB (not the run's), "
+            f"{own.pid} sleep 1.0 GB (the run's): "), line
+        assert open(asked).read() == "-l 1 -o mem -n 20 -stats pid,mem\n", open(asked).read()
+        # Without top (another system), ps's resident sizes: the process that holds 90 MB comes first.
+        line = swap_line(RUN_WATCH_SWAP_GB="25")
+        first = re.search(r"; largest: (\d+) \S+ (\S+) GB \(task A\), ", line[0])
+        assert first and int(first.group(1)) == model.pid and float(first.group(2)) >= 0.1, line
+        # Swap within its limit: no line, and top isn't run.
+        assert swap_line(RUN_WATCH_SWAP_GB="20", RUN_WATCH_TOP=top) == [] and open(asked).read().count("\n") == 1
+        # Nothing answers: the line as before.
+        line = swap_line(RUN_WATCH_SWAP_GB="25", RUN_WATCH_TOP="/nowhere/top", RUN_WATCH_PS="true")
+        assert len(line) == 1 and "largest" not in line[0], line
+    finally:
+        stop_procs(tracked)
 
 
 def sc_no_watch_and_often():
@@ -5256,6 +5308,7 @@ def main():
         sc_cleanup_live_and_own,
         sc_cleanup_reflog_and_update,
         sc_disk_resize,
+        sc_swap_holders,
         sc_times_retry,
         sc_ready_reason,
         sc_watch_keys,
