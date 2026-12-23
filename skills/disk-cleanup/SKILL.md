@@ -48,9 +48,10 @@ Anything the scan was refused is unknown, not empty. Say so in the report.
 **A shared store is never one item.** Offer what's inside it, by the tool's own listing (`ollama list`, `docker image ls`), or leave it out: read "Shared stores" in [references/macos.md](references/macos.md) before you offer anything from one.
 
 **A tool's virtual disk is a shared store too, and never deleted as a file.** The scan lists these disks but can't see inside, and neither can the tool's own cleanup while its machine is stopped: a cleanup that ran then counts as not having run. "Virtual disks" in [references/macos.md](references/macos.md) has each tool's commands.
-- **In a conversation,** look inside with the tool's own listing. If its machine is stopped, ask the owner before you start it, since a start can change which engine their other tools use; only a machine a tool keeps for itself, such as cua's, needs no question. Stop it again afterwards. List what's in there as items, not the disk.
+- **Look inside with the tool's own listing,** and offer what's in there as items, not the disk. Start only cua's private machine, in a conversation, and stop it again. Any other tool's machine you find stopped stays stopped: report its disk as "not looked inside", with how the owner can start it.
+- **Clear single things by their ID.** A wider cleanup of another tool's machine is the owner's to run: give them the command and what it removes.
 - **A whole computer** (a Lume, Tart or UTM VM) is one item, the owner's call, removed with its tool's own delete. Don't start one just to look.
-- **A scheduled run starts nothing.** It reports a stopped machine's disk as "not looked inside", with its size and growth.
+- **A scheduled run starts nothing,** cua's machine included.
 - **A disk image no tool claims,** such as one the owner made or downloaded, is the owner's work.
 
 **Skip what's kept:** anything this computer's section or the shared one says to keep, unless it changed a lot since.
@@ -87,7 +88,7 @@ Do these in order for each chosen item:
 2. **Note the free space before starting** (`df -k ~`).
 3. **Use the tool's own way when it has one and it removes only what the owner chose** (`uv cache clean`, `brew cleanup`, `ollama rm`). If they chose part of what a command would clear, remove just that part. See [references/macos.md](references/macos.md).
 4. **Keep the parts that matter.** Write-ups stay when a working folder goes; the version in use stays when old ones go. Unload a LaunchAgent (`launchctl bootout`) before removing it.
-5. **Give a virtual disk's space back.** Clearing inside one can leave its file on the Mac as big as before: trim it ([references/macos.md](references/macos.md)), then stop the machine if you started it.
+5. **Give a virtual disk's space back.** Clearing inside one can leave its file on the Mac as big as before: follow that tool's row in [references/macos.md](references/macos.md), and stop the machine if you started it.
 6. **Stop the source only if the owner chose that.** "Clear it" alone changes no setting, and "stop it" alone clears nothing: then do only steps 1 and 6. Note the old value first, and read the new one back.
 7. **Check it worked, on the Mac:** the folder is gone, or the folder or disk file is smaller (`du -k`), not just that the command returned or what the tool says it freed.
 
