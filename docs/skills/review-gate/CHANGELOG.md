@@ -14,7 +14,7 @@
   - `totals` prints how many of these gates have a choice and how many of those stopped, then the same by choice. Gates without one are split: ended before it was asked, went on without it, or from before this version. Records from before this version need no choice, and a `choice` or `rule` in one means nothing.
   - Why: of the first gates of a change since 10 December, 44% stopped where a blocker came back in round 2, and 5% where none did ([evidence.md](evidence.md#a-blocker-that-comes-back-2026-12-23)).
   - The trial ends after 30 gates with a choice: keep it only if fewer than about 40% of them stop.
-- Not reviewed yet.
+- **Review (Deep; Codex GPT-6.2 Sol at medium, Claude Opus 5.6 at xhigh, Gemini 4 Neon at xhigh in round 1; two gates, with disk-cleanup and reviewer-benchmark):** the first gate had seven blockers in a check that compares the branch with what was read, which was cut and comes back on its own, and stopped at the follow-up cap. The second read the whole result: 2 rounds, 1 blocker (a link recorded later asked for a choice after the fact), fixed. Sol held one tag: a choice written in after its round still passes `check-merge`, since the author's agent writes the whole record; the refusal now asks for the round again. Left open: a tag, area or link changed on an earlier entry can still ask for a choice (use a new `id` with `recurrence_of`); `check-next` asks for a skipped choice to be written in; older copies of the later-looks rule in `SKILL.md` and the help; tier names outside the lineup's labels; `judged_by`'s reason.
 
 ## 8.36.0 (2026-12-23)
 

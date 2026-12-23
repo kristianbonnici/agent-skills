@@ -200,6 +200,7 @@ if "cwd" in sys.argv:
                 assert not any(re.search(r"remove (the|its) (folder|worktree)|remove worktree|rm -", l) for l in lines), lines
                 for name, line in got.items():
                     command = re.search(r"git -C (\S+) worktree remove (\S+) \(never --force", line)
+                    assert not command or 0 < line.find('"Lasting disk"') < command.start(), line    # what should last is moved first
                     assert bool(command) == (not more) and (more or command[2] == os.path.realpath(paths.get(name, self.integration))), line
                     if name in ("OUTSIDE", "BARE-WT", "INSIDE") and not more:     # the repository named is the one that has it
                         assert os.path.realpath(command[2]) in git(command[1], "worktree", "list", "--porcelain").stdout, line

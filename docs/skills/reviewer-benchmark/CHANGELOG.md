@@ -3,7 +3,7 @@
 ## 1.11.1 (2026-12-23)
 
 - **Opus 5.6 at `high` carries the `gate` badge.** `review-gate 8.37.0` runs it on first reads of a full diff, so `ACTIVE_GATE_MODELS` in `scripts/chart_meta.py` has `"opus56-high"` beside `"opus56-xhigh"`, and the heatmap keeps its row whatever its share. The test that compares the set with the gate's lineups caught the difference. The public charts still show that row without the badge until they are next rebuilt.
-- Not reviewed yet.
+- **Review:** with review-gate 8.37.0 (its changelog); nothing found.
 
 ## 1.11.0 (2026-12-22)
 
