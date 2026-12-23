@@ -88,7 +88,7 @@ SINGLETON_HIDE_VARIANT = frozenset({
 # Active review-gate reviewers (marked with the `gate` badge on recall-chart and
 # kept on the default heatmap even below the default 15% floor).
 ACTIVE_GATE_MODELS = frozenset({
-    "neon-orch", "helium-xhigh", "helium-high", "sol-medium", "opus56-xhigh",
+    "neon-orch", "helium-xhigh", "helium-high", "sol-medium", "opus56-xhigh", "opus56-high",
     "sonnet56-xhigh", "sonnet56-high", "opus", "sonnet", "haiku", "kimi31", "deepseek-max", "glm-max",
 })
 
