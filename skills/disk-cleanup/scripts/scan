@@ -11,7 +11,8 @@ Usage:
 The first form measures and prints: free space; the biggest folders (up to three levels down),
 each with the date its newest file changed, marked NEW or with its growth since the last scan of an
 earlier day, and what's left in a parent beyond the folders listed; build folders with their
-project's last commit; big single files; app data whose app seems gone; LaunchAgents whose program
+project's last commit; virtual disks and VM images, hidden folders and ~/Library included, with what
+each uses here, its cap and its change since that scan; other big single files; app data whose app seems gone; LaunchAgents whose program
 is missing; and what it couldn't read, so a refused folder is never taken for an empty one. It saves
 the measurements to scans/<date>.tsv and keeps the last 12 scans. The folder is
 ${XDG_STATE_HOME:-~/.local/state}/agent-skills/disk-cleanup.
@@ -22,7 +23,11 @@ unless given) of the disk. It measures nothing else, so a weekly trigger costs a
 
 DISK_CLEANUP_DISK_KB=<free_kb>:<total_kb> overrides the volume's free and total KiB (tests use it).
 
-Sizes come from du, which counts a file with several hard links once per run and an iCloud file
+A virtual disk is told by its name or by its first bytes, not by its tool, so an unknown tool's is
+found too. What's inside it isn't read: that takes the tool's own listing.
+
+Sizes are space used on this Mac, not a file's length, which for a sparse file is only its cap. They
+come from du, which counts a file with several hard links once per run and an iCloud file
 that isn't downloaded as nothing, so a size is an estimate of what deleting would free.
 
 Exit 0: done; 1: invalid DISK_CLEANUP_DISK_KB, nothing could be measured, or the scan could not be saved (the report still printed).
@@ -32,8 +37,10 @@ import os
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 
 SCANS_KEPT = 12
@@ -44,6 +51,24 @@ BIG_FILES = 15
 DU_PATHS = 500  # paths per du, so thousands of build folders can't overflow the command line
 LAST_CHANGE_FILES = 200000  # files looked at per folder, so one huge tree can't stall the scan
 GROWTH_KB = 1024 * 1024  # growth worth marking
+VIRTUAL_DISKS = 20
+DISK_CHANGE_KB = 100 * 1024  # there are few virtual disks, so a smaller change than a folder's is shown
+SPARSE = 0.9  # a file using less of its length than this has holes in it
+# always a virtual disk, by name; and by name only when the file is sparse or its first bytes agree
+DISK_NAMES = {"datadisk", "diffdisk", "disk.img", "disk.raw", "docker.raw"}
+DISK_SUFFIXES = (".qcow", ".qcow2", ".vhd", ".vhdx", ".vmdk", ".vdi", ".hds", ".sparseimage", ".asif")
+MAYBE_DISK_SUFFIXES = (".raw", ".img", ".ext4")
+DISK_PACKAGES = (".sparsebundle", ".vmwarevm", ".pvm")  # folders that hold one disk in many files
+GROWING_FORMATS = (b"QFI\xfb", b"vhdxfile", b"conectix", b"KDMV", b"sprs", b"shdw")  # the length isn't the cap
+RAW_SIGNS = (  # where a partition table or file system says what it is
+    (510, b"\x55\xaa"), (512, b"EFI PART"), (32, b"NXSB"), (1080, b"\x53\xef"), (0, b"XFSB"), (65600, b"_BHRfS_M"),
+)
+NOT_DOWNLOADED = 0x40000000  # SF_DATALESS: reading such a file would download it
+DISKS_MARK = "# virtual disks measured"  # in a saved scan, so an older one isn't read as having had none
+TOOL_PARENTS = (  # the next folder names the tool
+    "Library/Application Support", "Library/Containers", "Library/Group Containers", "Library/Caches", "Library",
+    ".local/share", ".local/state", ".config", ".cache",
+)
 BUILD_NAMES = {"node_modules", ".venv", "venv", ".build", ".next", ".turbo", ".gradle", "DerivedData"}
 APP_DATA_PARENTS = ("Library/Application Support", "Library/Caches", "Library/Containers")
 BUNDLE_ID = re.compile(r"^[a-z][a-z0-9-]*\.[A-Za-z0-9-]+\.[A-Za-z0-9.-]+$")
@@ -94,15 +119,16 @@ def saved_scans():
 
 
 def read_scan(path):
-    sizes = {}
+    sizes, has_disks = {}, False
     with open(path, errors="replace") as handle:
         for line in handle:
             if line.startswith("#"):
+                has_disks = has_disks or line.strip() == DISKS_MARK
                 continue
             kb, _, name = line.rstrip("\n").partition("\t")
             if name and re.fullmatch(r"-?\d+", kb):
                 sizes[name] = int(kb)
-    return sizes
+    return sizes, has_disks
 
 
 def due(days, floor_percent, home):
@@ -154,6 +180,10 @@ def listed(sizes, home, floor_kb):
     return sorted(shown, key=lambda item: -item[0])
 
 
+def day(seconds):
+    return datetime.fromtimestamp(seconds).strftime("%Y-%m-%d")
+
+
 def last_change(path):
     newest, seen = 0, 0
     for root, _, files in os.walk(path):
@@ -164,10 +194,10 @@ def last_change(path):
                 continue
             seen += 1
             if seen >= LAST_CHANGE_FILES:
-                return "at least " + datetime.fromtimestamp(newest).strftime("%Y-%m-%d")
+                return "at least " + day(newest)
     if not newest:
         return "no files read"  # the folder's own date proves nothing, so don't print one
-    return datetime.fromtimestamp(newest).strftime("%Y-%m-%d")
+    return day(newest)
 
 
 def build_folders(home):
@@ -206,22 +236,99 @@ def last_commit(folder):
     return done.stdout.strip() or "no commits"
 
 
-def big_files(home, min_file_mb):
-    done = subprocess.run(
-        ["find", home, "-xdev", "(", "-path", os.path.join(home, "Library"), "-o",
-         "-path", os.path.join(home, ".Trash"), ")", "-prune", "-o",
-         "-type", "f", "-size", f"+{int(min_file_mb)}M", "-print0"],
-        capture_output=True,
-    )
-    found = []
-    for raw in done.stdout.split(b"\0"):
-        path = raw.decode(errors="replace")
-        if path:
+def large_files(sizes, home, floor_kb):
+    """Files and disk packages using floor_kb or more here, as (kb, path, stat), biggest first, not
+    in the Trash. Only folders du found that big are searched, so it costs a fraction of du."""
+    trash = os.path.join(home, ".Trash")
+    found, roots, packages = [], [], []
+    for path, kb in sizes.items():
+        inside = path[len(home) + 1:].split("/") if path != home else []
+        if kb < floor_kb or path == trash or path.startswith(trash + "/"):
+            continue
+        if any(part.lower().endswith(DISK_PACKAGES) for part in inside[:-1]):
+            continue
+        if inside and inside[-1].lower().endswith(DISK_PACKAGES):
+            packages.append(path)
+        elif len(inside) == DEPTH:
+            roots.append(path)
+        else:  # its folders are in sizes themselves, so only its own files are left
             try:
-                found.append((os.lstat(path).st_size // 1024, path))
+                with os.scandir(path) as entries:
+                    found += [entry.path for entry in entries if entry.is_file(follow_symlinks=False)]
             except OSError:
                 continue
-    return sorted(found, reverse=True)
+    names = [word for suffix in DISK_PACKAGES for word in ("-o", "-iname", "*" + suffix)][1:]
+    for start in range(0, len(roots), DU_PATHS):
+        done = subprocess.run(
+            ["find", *roots[start:start + DU_PATHS], "-xdev", "(", "-type", "d", "(", *names, ")", "-prune", "-print0", ")",
+             "-o", "(", "-type", "f", "-size", f"+{max(floor_kb * 1024 - 1, 0)}c", "-print0", ")"],
+            capture_output=True,
+        )
+        found += [raw.decode(errors="replace") for raw in done.stdout.split(b"\0") if raw]
+    files, seen = [], set()
+    for path in found:
+        try:
+            status = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISDIR(status.st_mode):
+            packages.append(path)
+            continue
+        kb = status.st_blocks // 2  # st_blocks counts 512 bytes
+        if kb >= floor_kb and (status.st_dev, status.st_ino) not in seen:
+            seen.add((status.st_dev, status.st_ino))
+            files.append((kb, path, status))
+    for path, kb in sizes_of(packages).items():
+        if kb >= floor_kb:
+            files.append((kb, path, os.lstat(path)))
+    return sorted(files, key=lambda item: (-item[0], item[1]))
+
+
+def disk_cap(path, kb, status):
+    """Whether this is a virtual disk, and its cap in KiB, None when its format doesn't tell us."""
+    name = os.path.basename(path).lower()
+    if stat.S_ISDIR(status.st_mode):
+        try:
+            with open(os.path.join(path, "Info.plist"), "rb") as handle:
+                return True, int(plistlib.load(handle)["size"]) // 1024  # a sparse bundle says it here
+        except Exception:  # other packages, or a damaged plist: plistlib raises many kinds
+            return True, None
+    head = b""
+    if not getattr(status, "st_flags", 0) & NOT_DOWNLOADED:
+        try:
+            with open(path, "rb") as handle:
+                head = handle.read(66000)
+        except OSError:
+            pass
+    raw = any(head.startswith(sign, at) for at, sign in RAW_SIGNS)
+    growing = head.startswith(GROWING_FORMATS) or (name.endswith(DISK_SUFFIXES) and not raw)
+    maybe = name.endswith(MAYBE_DISK_SUFFIXES)
+    sparse = kb * 1024 < SPARSE * status.st_size
+    if not (growing or name in DISK_NAMES or name.endswith(DISK_SUFFIXES) or (raw and (sparse or maybe)) or (sparse and maybe)):
+        return False, None
+    if head.startswith(b"QFI\xfb"):
+        return True, int.from_bytes(head[24:32], "big") // 1024
+    return True, None if growing else status.st_size // 1024
+
+
+def virtual_disks(files):
+    disks = []
+    for kb, path, status in files:
+        found, cap = disk_cap(path, kb, status)
+        if found:
+            changed = last_change(path) if stat.S_ISDIR(status.st_mode) else day(status.st_mtime)
+            disks.append((kb, path, cap, changed))
+    return disks
+
+
+def tool_of(name):
+    """The tool a ~/ path belongs to, from the folder that usually carries its name."""
+    inside = name[2:].split("/")
+    for parent in TOOL_PARENTS:
+        depth = parent.count("/") + 1
+        if "/".join(inside[:depth]) == parent:
+            return inside[depth] if len(inside) > depth + 1 else "tool unknown"
+    return inside[0][1:] if inside[0].startswith(".") and len(inside) > 1 else "tool unknown"
 
 
 def app_data_without_app(sizes, home, floor_kb):
@@ -269,14 +376,14 @@ def broken_launch_agents(home):
     return broken
 
 
-def save(sizes, home, free, total, floor_kb):
+def save(sizes, disks, home, free, total, floor_kb):
     folder = state_dir()
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, date.today().isoformat() + ".tsv")
     temporary = path + ".tmp"
     with open(temporary, "w") as handle:
-        handle.write(f"# free_kb {free} total_kb {total}\n")
-        for name, kb in sorted(sizes.items()):
+        handle.write(f"# free_kb {free} total_kb {total}\n{DISKS_MARK}\n")
+        for name, kb in sorted({**sizes, **{path: kb for kb, path, _, _ in disks}}.items()):
             if kb >= min(SAVE_MIN_KB, floor_kb):
                 handle.write(f"{kb}\t{short(name, home)}\n")
     os.replace(temporary, path)
@@ -288,13 +395,17 @@ def scan(min_mb, min_file_mb, home):
     floor_kb = int(min_mb * 1024)
     # an earlier day's: a second scan today shouldn't compare with the first and lose what's new
     earlier = [path for path in saved_scans() if os.path.basename(path)[:10] < date.today().isoformat()]
-    previous = read_scan(earlier[-1]) if earlier else None
+    previous, had_disks = read_scan(earlier[-1]) if earlier else (None, False)
     sizes, refused = measure(home)
     if not sizes:
         print(f"scan: nothing could be measured under {home}", file=sys.stderr)
         return 1
     free, total = disk_kb(home)
     percent = 100 * free / total if total else 0.0
+
+    # beside the other walks below, which take as long, so listing the disks adds no waiting
+    file_floor_kb = int(min_file_mb * 1024)
+    search = ThreadPoolExecutor(1).submit(large_files, sizes, home, min(SAVE_MIN_KB, floor_kb, file_floor_kb))
 
     print(f"Disk: {gb(free)} free of {gb(total)} ({percent:.0f}%)")
     print(f"Measured: {gb(sizes.get(home, 0))} under {short(home, home)}")
@@ -328,8 +439,32 @@ def scan(min_mb, min_file_mb, home):
         print(f"  {gb(folders[path]):>9}  last commit {last_commit(project)}  {short(path, home)}")
     print(f"  {gb(sum(folders[p] for p in kept)):>9}  in all" if kept else "  none")
 
-    print(f"\nSingle files over {min_file_mb:g} MB (not in ~/Library):")
-    found = big_files(home, min_file_mb)
+    files = search.result()
+    disks = virtual_disks(files)
+    print(f"\nVirtual disks and VM images ({min_mb:g} MB or more; also counted in the folders above):")
+    big_disks = [disk for disk in disks if disk[0] >= floor_kb]
+    for kb, path, cap, changed in big_disks[:VIRTUAL_DISKS]:
+        name = short(path, home)
+        full = f"of {gb(cap)} cap ({100 * kb / cap:.0f}%)" if cap else "cap unknown"
+        mark = ""
+        if had_disks:
+            before = previous.get(name)
+            if before is None:
+                mark = "  NEW"
+            elif abs(kb - before) >= DISK_CHANGE_KB:
+                mark = f"  {'+' if kb > before else '-'}{gb(abs(kb - before))}"
+        print(f"  {gb(kb):>9}  {full}  changed {changed}  {tool_of(name)}  {name}{mark}")
+    if len(big_disks) > VIRTUAL_DISKS:
+        print(f"  and {len(big_disks) - VIRTUAL_DISKS} more")
+    if not big_disks:
+        print("  none")
+    elif previous is not None and not had_disks:
+        print("  not compared: the last scan didn't list them")
+
+    print(f"\nSingle files over {min_file_mb:g} MB (not in ~/Library, nor a virtual disk above):")
+    listed_above = {path for _, path, _, _ in big_disks}
+    outside = [(kb, path) for kb, path, _ in files if not path.startswith(home + "/Library/")]
+    found = [(kb, path) for kb, path in outside if kb >= file_floor_kb and path not in listed_above]
     for kb, path in found[:BIG_FILES]:
         print(f"  {gb(kb):>9}  {short(path, home)}")
     if len(found) > BIG_FILES:
@@ -360,7 +495,7 @@ def scan(min_mb, min_file_mb, home):
         print("  nothing")
 
     try:
-        save(sizes, home, free, total, floor_kb)
+        save(sizes, disks, home, free, total, floor_kb)
     except OSError as problem:
         print(f"\nNot saved, so the next scan can't compare with this one: {problem}", file=sys.stderr)
         return 1

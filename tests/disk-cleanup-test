@@ -2,7 +2,8 @@
 # Checks disk-cleanup's scan script in a made-up home folder: it deletes nothing, finds big folders
 # and what's left in their parents, build folders with their own repository's last commit, big files,
 # app data with no app and LaunchAgents with a missing program, marks what's new or grew since an
-# earlier day's scan, says what it was refused, keeps 12 scans, and answers the due check. Then checks
+# earlier day's scan, finds virtual disks and VM images of any tool (in ~/Library, hidden, by name,
+# by first bytes, in many files) with what they use rather than their length, says what it was refused, keeps 12 scans, and answers the due check. Then checks
 # its decisions script: two made-up computers share one decisions file through links and neither sees
 # the other's entries, a new computer starts clean, and an older single list is migrated unchanged
 # under the computer the owner named, and only then.
@@ -131,6 +132,7 @@ saved_first = os.path.join(scans, f"{date.today()}.tsv")
 assert os.path.exists(saved_first), "the scan was saved"
 with open(saved_first) as handle:
     assert handle.readline().strip() == "# free_kb 524288000 total_kb 1048576000"
+assert section(first, "Virtual disks").endswith("none"), first
 
 # compared with an earlier scan: new folders and growth are marked
 os.rename(os.path.join(scans, f"{date.today()}.tsv"), os.path.join(scans, f"{date.today() - timedelta(days=30)}.tsv"))
@@ -191,6 +193,95 @@ for days in range(40, 60):
 run("--min-mb", "1", "--min-file-mb", "5000")
 names = sorted(os.listdir(scans))
 assert len(names) == 12 and names[-1] == f"{date.today()}.tsv", names
+
+# virtual disks: found wherever they are and whatever made them, with the space they use here
+home = os.path.realpath(os.path.join(work, "disks"))
+state = os.path.join(work, "disks-state")
+scans = os.path.join(state, "agent-skills", "disk-cleanup", "scans")
+env = {**env, "HOME": home, "XDG_STATE_HOME": state}
+mb = 1024 * 1024
+mbr, gpt, ext4 = bytes(510) + b"\x55\xaa", bytes(512) + b"EFI PART", bytes(1080) + b"\x53\xef"
+
+
+def disk(path, used, length=None, head=b""):
+    path = f"{home}/{path}"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(head + b"A" * (used * mb - len(head)))
+        handle.truncate((length or used) * mb)
+
+
+def bundle(path, cap_gb):
+    disk(f"{path}/bands/0", 2)
+    disk(f"{path}/bands/1", 2)
+    with open(f"{home}/{path}/Info.plist", "wb") as handle:
+        plistlib.dump({"size": cap_gb * 1024 * mb}, handle)
+
+
+disk("Library/Containers/com.example.engine/Data/vm/Engine.raw", 3, 60, mbr)
+disk("Library/Application Support/Vendor/images/rootfs.img", 3, None, ext4)
+disk("Library/Group Containers/group.example/data/data.img", 3, 60)  # sparse, with nothing at its start
+disk(".boxes/runtimes/linux/vm/_disks/box/datadisk", 3, 60)
+disk(".boxes/runtimes/linux/vm/box/disk", 3, 60, gpt)  # no telling name: only its first bytes say it
+disk("VMs/phone.avd/userdata-qemu.img.qcow2", 6, None, b"QFI\xfb" + bytes(20) + (30 * 1024 * mb).to_bytes(8, "big"))
+disk("VMs/Windows.VHDX", 3)
+disk("VMs/unnamed-format", 3, None, b"vhdxfile")
+bundle("Backups/Old.sparsebundle", 40)
+bundle("Archive/one/two/three/four/Deep.sparsebundle", 40)
+disk("VMs/Split.vmwarevm/Split-s001.vmdk", 1)
+disk("VMs/Split.vmwarevm/Split-s002.vmdk", 1)
+disk(".tiny/vm/disk.img", 1, 60, gpt)
+disk(".Trash/old/thrown/disk.img", 3, 60, gpt)
+disk("Movies/clip.raw", 6)
+disk("Data/archive.bin", 6)
+disk("Logs/serve.log", 3, 60)  # sparse and long, but no disk
+os.link(f"{home}/VMs/Windows.VHDX", f"{home}/VMs/same-file.vhdx")
+before = tree()
+text = run("--min-mb", "2", "--min-file-mb", "5")
+assert tree() == before, "the scan changed no disk"
+found = section(text, "Virtual disks")
+rows = {row.split("  ")[-1]: row for row in found.splitlines()[1:]}
+expected = {
+    "~/Library/Containers/com.example.engine/Data/vm/Engine.raw": ("cap (5%)", "com.example.engine"),
+    "~/Library/Application Support/Vendor/images/rootfs.img": ("cap (100%)", "Vendor"),
+    "~/Library/Group Containers/group.example/data/data.img": ("cap (5%)", "group.example"),
+    "~/.boxes/runtimes/linux/vm/_disks/box/datadisk": ("cap (5%)", "boxes"),
+    "~/.boxes/runtimes/linux/vm/box/disk": ("cap (5%)", "boxes"),
+    "~/VMs/phone.avd/userdata-qemu.img.qcow2": ("of 30.0 GB cap", "tool unknown"),
+    "~/VMs/unnamed-format": ("cap unknown", "tool unknown"),
+    "~/Backups/Old.sparsebundle": ("of 40.0 GB cap", "tool unknown"),
+    "~/Archive/one/two/three/four/Deep.sparsebundle": ("of 40.0 GB cap", "tool unknown"),
+    "~/VMs/Split.vmwarevm": ("cap unknown", "tool unknown"),
+}
+for path, (cap, tool) in expected.items():
+    assert cap in rows.get(path, "") and f"  {tool}  " in rows[path], (path, found)
+    assert f"changed {date.today()}" in rows[path], rows[path]
+hard_linked = {"~/VMs/Windows.VHDX", "~/VMs/same-file.vhdx"} & set(rows)
+assert len(hard_linked) == 1 and len(rows) == len(expected) + 1, "each disk once, and nothing else: " + found
+singles = section(text, "Single files")
+assert "~/Movies/clip.raw" in singles and "~/Data/archive.bin" in singles, "large files that aren't disks stay here: " + singles
+assert "userdata-qemu" not in singles, "a disk listed above isn't listed again: " + singles
+assert "serve.log" not in text, "a sparse file counts by what it uses: " + text
+assert "~/.tiny/vm/disk.img" in section(run("--min-mb", "3", "--min-file-mb", "1"), "Single files"), "a disk too small for its section still counts as a file"
+
+# compared with the scan before: growth, a shrink, a new one, and a scan from before disks were listed
+saved = os.path.join(scans, f"{date.today() - timedelta(days=30)}.tsv")
+run("--min-mb", "2", "--min-file-mb", "5")
+os.rename(os.path.join(scans, f"{date.today()}.tsv"), saved)
+with open(saved) as handle:
+    lines = handle.read()
+assert "\t~/.boxes/runtimes/linux/vm/_disks/box/datadisk\n" in lines, "disks are saved: " + lines
+with open(saved, "a") as handle:  # as if 2 GB had been added to one and cleared from another
+    handle.write("-2097152\t~/.boxes/runtimes/linux/vm/_disks/box/datadisk\n")
+    handle.write("2100224\t~/Library/Containers/com.example.engine/Data/vm/Engine.raw\n")
+disk(".fresh/vm/one/disk.img", 3, 60)
+found = section(run("--min-mb", "2", "--min-file-mb", "5"), "Virtual disks")
+assert "/datadisk  +2.0 GB" in found and "/Engine.raw  -2.0 GB" in found, found
+assert "~/.fresh/vm/one/disk.img  NEW" in found and "box/disk\n" in found and found.count("NEW") == 1, found
+with open(saved, "w") as handle:
+    handle.write("# free_kb 1 total_kb 2\n2048\t~/VMs\n")
+found = section(run("--min-mb", "2", "--min-file-mb", "5"), "Virtual disks")
+assert "not compared" in found and "NEW" not in found, "an older scan had no disks to compare with: " + found
 
 # nothing to measure
 gone = {**env, "HOME": os.path.join(work, "no-such-home")}

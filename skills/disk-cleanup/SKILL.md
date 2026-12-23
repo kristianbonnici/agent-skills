@@ -2,7 +2,7 @@
 name: disk-cleanup
 description: Find what is wasting disk space on the owner's Mac and clear only what the owner picks. Measure with a read-only scan, sort each find into leftover, rebuildable, old version or the owner's own work, prove it is unused, and report sizes and what would be lost. Remember the owner's decisions in private state, per computer, so later rounds show only what's new. Never deletes anything the owner didn't choose in the conversation, and a scheduled run only reports. Use on its schedule, and when the user asks to free up disk space, find what's taking up space, clean up leftovers or caches, or do another cleanup round.
 metadata:
-  version: 2.0.2
+  version: 2.1.0
 ---
 
 # Disk Cleanup
@@ -13,7 +13,7 @@ You find what is wasting space and the owner decides what goes. Measuring is the
 
 - **Delete only what the owner chose, in this conversation, naming that item.** "Clean it all up" with no list yet means report first. A choice covers the item as you described it, nothing wider: if a check finds more than you listed, or something different, ask again.
 - **Nobody watching means no deleting.** A scheduled run ends with its report, whatever it finds, and never asks a question it waits on.
-- **Never touch:** credentials and tokens, anything needing `sudo`, the Trash, Time Machine snapshots, system folders, macOS's own data (`com.apple.*`), git history, a repository's tracked files, or a skill's own state (`~/.local/state/agent-skills`: run ledgers and decisions may exist nowhere else). Report them if they matter; the owner handles them, and a skill with a pruning tool of its own, such as the orchestrator's `prune-runs`, is named instead.
+- **Never touch:** credentials and tokens, anything needing `sudo` on the Mac itself, the Trash, Time Machine snapshots, system folders, macOS's own data (`com.apple.*`), git history, a repository's tracked files, or a skill's own state (`~/.local/state/agent-skills`: run ledgers and decisions may exist nowhere else). Report them if they matter; the owner handles them, and a skill with a pruning tool of its own, such as the orchestrator's `prune-runs`, is named instead.
 - **Unsure means it's the owner's work.** Leave it out of the deletable list, and say so if it's big.
 
 ## 1. Set up
@@ -45,9 +45,17 @@ Anything the scan was refused is unknown, not empty. Say so in the report.
 | **Big, the owner's call** | Works today but maybe isn't needed: models, sample data, a large unused app | Offer it, plainly as a choice |
 | **The owner's work** | Projects, documents, task outputs, history, anything you can't place | Leave out; mention it if it's big |
 
-A shared store is never one item. Offer what's inside it, by the tool's own listing (`ollama list`, `docker image ls`), or leave it out: see "Shared stores" in [references/macos.md](references/macos.md), and read that before you offer anything from one.
+**A shared store is never one item.** Offer what's inside it, by the tool's own listing (`ollama list`, `docker image ls`), or leave it out: read "Shared stores" in [references/macos.md](references/macos.md) before you offer anything from one.
 
-Skip anything this computer's section or the shared one says to keep, unless it changed a lot since. Something cleared before that came back isn't news when it's a cache that refills: offer it only if it's worth the rebuild, and from 5 GB.
+**A tool's virtual disk is a shared store too, and never deleted as a file.** The scan lists these disks but can't see inside, and neither can the tool's own cleanup while its machine is stopped: a cleanup that ran then counts as not having run. "Virtual disks" in [references/macos.md](references/macos.md) has each tool's commands.
+- **In a conversation,** look inside with the tool's own listing. If the machine is stopped, start it, look, and leave it as you found it. List what's in there as items, not the disk.
+- **A whole computer** (a Lume, Tart or UTM VM) is one item, the owner's call, removed with its tool's own delete. Don't start one just to look.
+- **A scheduled run starts nothing.** It reports a stopped machine's disk as "not looked inside", with its size and growth.
+- **A disk image no tool claims,** such as one the owner made or downloaded, is the owner's work.
+
+**Skip what's kept:** anything this computer's section or the shared one says to keep, unless it changed a lot since.
+
+**Waste that comes back needs its source stopped, not another round.** For each find, look in this computer's Cleared list and the shared section for the same tool or the same kind of waste, wherever it lay then: it can return in another folder or disk. If it's there, or if several generations of one thing sit side by side, find what makes them: the tool's settings, its own cleanup and why that didn't catch it, a schedule, or another skill. Then put the source fix into that item: the exact setting or change, and what it costs. If you can't find the source, say so in the item. A plain cache that is meant to refill is not this: offer it only if it's worth the rebuild, and from 5 GB.
 
 ## 4. Prove it's unused
 
@@ -63,9 +71,9 @@ A name isn't proof, and neither is an old date alone. Before listing anything as
 
 ## 5. Report
 
-Each item gets a number, so the owner can answer in one line, in this form: the size, where it is, when it last changed, how you know it's unused, what deleting it loses, and how it comes back if it can. When a tool's command would clear it, the item is everything that command removes: describe all of it, not just the part that caught your eye. Group by kind, biggest first, and total it. Plain words: the owner shouldn't need to know what a pack file is.
+Each item gets a number, so the owner can answer in one line, in this form: the size, where it is, when it last changed, how you know it's unused, what deleting it loses, and how it comes back if it can. An item that keeps coming back also names what makes it and what stopping that costs, so the owner can choose "clear", "stop it" or both. When a tool's command would clear it, the item is everything that command removes: describe all of it, not just the part that caught your eye. Group by kind, biggest first, and total it. Plain words: the owner shouldn't need to know what a pack file is.
 
-Sizes before deleting are estimates, so write "about". Say what you left out and why, what you couldn't measure, and anything that needs the owner, such as Docker's virtual disk, which is cleaned from inside Docker.
+Sizes before deleting are estimates, so write "about". Say what you left out and why, what you couldn't measure or look inside, and anything that needs the owner.
 
 Worth keeping short: when the items total under 5 GB and free space is above 15%, say so in a line or two rather than listing them.
 
@@ -79,7 +87,9 @@ Do these in order for each chosen item:
 2. **Note the free space before starting** (`df -k ~`).
 3. **Use the tool's own way when it has one and it removes only what the owner chose** (`uv cache clean`, `brew cleanup`, `ollama rm`). If they chose part of what a command would clear, remove just that part. See [references/macos.md](references/macos.md).
 4. **Keep the parts that matter.** Write-ups stay when a working folder goes; the version in use stays when old ones go. Unload a LaunchAgent (`launchctl bootout`) before removing it.
-5. **Check it worked:** the folder is gone or smaller, not just that the command returned.
+5. **Give a virtual disk's space back.** Clearing inside one can leave its file on the Mac as big as before: trim it ([references/macos.md](references/macos.md)), then stop the machine if you started it.
+6. **Stop the source only if the owner chose that.** "Clear it" alone changes no setting. Note the old value first, and read the new one back.
+7. **Check it worked, on the Mac:** the folder is gone, or the folder or disk file is smaller (`du -k`), not just that the command returned or what the tool says it freed.
 
 Name each path exactly, and quote it. Never build a deletion from a variable that could be empty, or from a broad pattern.
 
@@ -110,10 +120,8 @@ Name each path exactly, and quote it. Never build a deletion from a variable tha
   - `<path>` (<date>): <what's waiting on the owner>
 
   ### Cleared
-  - `<path>` (<date>): <what it was, about how much it freed>
+  - `<path>` (<date>): <what it was, about how much it freed>. Made by: <tool and setting, schedule or skill>; <stopped: what was changed | not stopped: why | refills by design>.
   ```
 
-  Whatever the owner saw and declined goes under Keep. Something they haven't answered yet goes under Undecided.
+  Whatever the owner saw and declined goes under Keep. Something they haven't answered yet goes under Undecided. A Cleared entry always says what makes the waste and whether that was stopped, or "source not found", so a later round can tell a source that was left on from a fix that didn't hold.
 - **Share it,** after every round that changed the file, a migration alone included. If the file is in the private state repository, commit that file alone and push: `git -C <repository> add disk-cleanup/decisions.md`, `git -C <repository> commit -m "disk-cleanup: <computer>: <what was decided>" -- disk-cleanup/decisions.md`, then `git -C <repository> push`. Other skills keep their state there too, so never commit anything else in it. If the push is rejected because another computer pushed first, `git -C <repository> pull --rebase` and push again. Never force-push. If the rebase stops on a conflict, `git -C <repository> rebase --abort`, so the repository and the file are as they were with your commit kept, and leave it to the owner. If the pull or push fails for any reason (no network, a conflict), leave the local file and your commit as they are and say so in the report. Nothing from `decisions.md` goes into the public skills repository.
-
-If a tool or skill keeps causing the same waste, say which one and what would stop it at the source: a cleanup only treats the symptom.

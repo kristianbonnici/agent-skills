@@ -9,7 +9,7 @@ The scan covers three levels of the home folder. For a closer look:
 | `~/.local/state`, `~/.local/share` | Tools' working copies and backups, the likeliest place for forgotten gigabytes |
 | `~/Library/Application Support` | App data, including apps no longer installed, and backups named after them |
 | `~/Library/Caches`, `~/.cache` | Caches, downloaded browsers, models |
-| `~/Library/Containers` | Sandboxed apps' data; Docker's virtual disk lives here |
+| `~/Library/Containers` | Sandboxed apps' data, some apps' virtual disks included |
 | Folders named like `backup`, `backups_<date>`, `<name>.backup-<date>`, `pre-<version>` | One-off backups nobody came back to |
 | Tool version folders | Playwright, Puppeteer, editor extensions, runtimes: several versions side by side |
 | `$TMPDIR`, `/private/tmp` | Temporary files; only those not touched for days |
@@ -29,7 +29,7 @@ A command removes all it says below, not just what you listed, so describe that 
 | Bun | `bun pm cache rm` | Refuses to work outside a project. Run it from one, or remove `~/.bun/install/cache`, which is purely a cache. |
 | Cargo | Remove `~/.cargo/registry/cache` and `~/.cargo/registry/src` | Keep the index. |
 | Ollama | `ollama rm <model>` | Never delete from `~/.ollama/models/blobs`: blobs are shared between models. |
-| Docker | `docker image prune`, `docker builder prune` | Unused images, and the build cache. `docker system prune` also removes every stopped container and unused network, so a stopped container's data goes too: use it only when the owner chose that. All need Docker running. The virtual disk may not shrink by itself afterwards. Never delete `Docker.raw`: it holds every image and container. |
+| Docker | `docker image prune`, `docker builder prune` | Unused images, and the build cache. `docker system prune` also removes every stopped container and unused network, so a stopped container's data goes too: use it only when the owner chose that. All need Docker running; its disk is under "Virtual disks" below. |
 | Hugging Face | Remove `~/.cache/huggingface/hub/models--<org>--<name>` | Each model is its own folder. An app may load from here: check first. |
 
 ## Shared stores
@@ -41,7 +41,54 @@ These hold many things under one folder, and deleting the folder isn't a choice 
 | `~/.ollama/models/blobs` | Every Ollama model lives here, sharing files | Each model from `ollama list` that's unused, one item each |
 | pnpm's store (`~/Library/pnpm/store`) | Hard-linked into projects, so deleting it frees little | `pnpm store prune` |
 | `~/.npm/_npx` | MCP servers may be running from it | All of it, only when no process runs from it |
-| Docker's `Docker.raw` | Holds every image and container | What `docker image ls` shows as unused |
+| A tool's virtual disk, such as `Docker.raw` | Holds every image, container and volume, or a whole computer | What the tool lists inside it: "Virtual disks" below |
+
+## Virtual disks
+
+One file holds everything a tool's Linux machine, or a whole VM, keeps. On this Mac it uses what was ever written inside and not trimmed since, up to its cap: a plain listing shows the cap (`ls -l`), `du -k` what it uses. The scan finds these by general signs, so expect tools not listed here: find such a tool's own `list`, `df` and `prune` in its `--help`.
+
+1. **Is its machine running?** Note it, so you can leave it that way.
+2. **Look with the tool's listing.** A tool's cleanup sees only what its running machine tells it.
+3. **Clear with the tool's command,** never by deleting the file.
+4. **Trim,** so the freed blocks leave the file: `sudo fstrim -av` inside the Linux machine. That `sudo` is the machine's, not the Mac's.
+5. **Stop the machine if you started it,** and measure the file with `du -k`.
+
+The commands come from the tools' own help (cua 0.31.18, with its Colima 0.10.3 and Lima 2.2.0; Lume 0.6.1; Docker 29.8) and, for the rest, their official documentation, read on 2026-12-23. Only the listings of cua, Colima and Lima were run while writing this, so check `--help` before you run another.
+
+| Tool, and its disk | Look inside | Clear, and what it removes | Start, stop and trim |
+|---|---|---|---|
+| **cua**, `~/.cua/runtimes/linux/vm/_lima/_disks/colima-cua/datadisk` | `cua cache du`, `cua cache ls`. "container engine not reachable" means its images were not counted | `cua cache prune --dry-run`, then `cua cache prune`: least recently used cache down to its budget, and orphans. `--all` removes every unused entry. Neither removes a sandbox or what one uses | See "cua's Linux machine" below |
+| **Docker Desktop**, `~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw` | `docker system df -v` | `docker image prune` removes untagged images, `-a` every image no container uses; `docker builder prune` the build cache. `docker volume prune` deletes data: only as an item of its own | `docker desktop start`, `docker desktop stop`. Shrinks after images are deleted, within minutes; `docker run --privileged --pid=host docker/desktop-reclaim-space` forces it. Lowering the disk's size in Settings deletes everything in it |
+| **Colima**, `~/.colima/_lima/` | `colima list`, then `docker system df -v` | Docker's commands above. `colima prune` removes only cached downloads; `colima delete --data` everything | `colima start`, `colima stop`. Trims when it starts, or `colima ssh -- sudo fstrim -av`; `-p <profile>` for another profile |
+| **Lima**, `~/.lima/<instance>/`, `~/.lima/_disks/` | `limactl list`, `limactl disk list`; inside, `limactl shell <instance> df -h` | `limactl delete <instance>` and `limactl disk delete <disk>` remove all of it; `limactl prune` cached downloads | `limactl start <instance>`, `limactl stop <instance>`, `limactl shell <instance> sudo fstrim -av` |
+| **OrbStack**, `~/Library/Group Containers/HUAQ24HBR6.dev.orbstack/data/` | `orb list`, `docker system df -v` | Docker's commands above; `orb delete <machine>` a whole Linux machine | `orb start`, `orb stop`. Shrinks by itself |
+| **Podman machine**, `~/.local/share/containers/podman/machine/` | `podman machine list`, `podman system df -v` | `podman system prune` removes stopped containers, unused networks and untagged images, `--all` every unused image, `--volumes` data too; `podman machine rm <name>` the whole machine | `podman machine start`, `podman machine stop`, `podman machine ssh <name> sudo fstrim -av` (not in Podman's documentation, so measure) |
+| **Apple's `container`**, its application data folder | `container system df` | `container image prune` removes untagged images, `--all` every unused one; `container prune` stopped containers | `container system start`, `container system stop` |
+| **Lume**, `~/.lume/<vm>/` | `lume ls`, `lume images` | `lume delete <vm>` a whole VM, the owner's call; `lume prune` every cached image | Each VM is its own disk: nothing to trim unless files were cleared inside |
+| **Tart**, `~/.tart/vms/`, `~/.tart/cache/` | `tart list` | `tart delete <vm>` a whole VM; `tart prune --older-than=<days>` pulled images and installers not used since | As for Lume |
+| **UTM**, `<name>.utm` | UTM's window, or its AppleScript `virtual machines` | Delete the VM in UTM: its data goes too | Trim in the guest, shut it down, then "Reclaim Space" in the drive's settings (experimental: back up first, and no snapshots) |
+| **Android emulator**, `~/.android/avd/<name>.avd/` | `emulator -list-avds`; `sdkmanager --list` for system images | `avdmanager delete avd -n <name>` a whole device; `emulator @<name> -wipe-data` its apps and data; `sdkmanager --uninstall "<package>"` a system image | Nothing to start |
+| **A `.sparsebundle` or `.sparseimage`** | Mount it and look: it's often a backup | The owner's work | `hdiutil compact <image>` once unmounted |
+
+### cua's Linux machine
+
+cua keeps its containers in a Colima machine of its own (profile `cua`) and stops it about two minutes after the last Linux Space ends. So its automatic cleanup, and `cua cache prune`, usually run while the images can't be seen. `cua cache du` then says "container engine not reachable: SDK container images and containers are not counted".
+
+To look, start the machine (its version folder's name changes with updates):
+
+```sh
+r=~/.cua/runtimes/linux; c=$(ls -d "$r"/colima-*/ | tail -1)
+cua_colima() { env HOME="$r/home" COLIMA_HOME="$r/vm" LIMA_HOME="$r/vm/_lima" PATH="${c}bin:${c}lima/bin:$PATH" "${c}bin/colima" "$@"; }
+cua_colima list                           # read-only: is it running?
+cua_colima start cua
+cua cache du; cua cache prune --dry-run   # then, once the owner chose it: cua cache prune
+cua_colima ssh -p cua -- sudo fstrim -av
+cua_colima stop cua                       # only if it was stopped before
+```
+
+cua's daemon stops a machine with no Space in it at its five-minute check, so a step may find it stopped: start it again. Never stop it while a Space runs (`cua sb ls`).
+
+**What fills it:** the warm pool. With `pool.auto` on (the default), cua prepares images so a new Linux Space opens at once, and makes them again each time the base image updates, which can be several times a day; the old ones stay while the cleanup can't see them. `cua config set pool.auto off` stops that. The cost: the first Linux Space takes a minute or two to start. `cua config list` shows the setting and where it comes from, and `cua config unset pool.auto` brings the default back.
 
 ## Editor extensions
 
@@ -52,7 +99,7 @@ VS Code, Cursor and their forks keep old versions beside the new. Each extension
 - **"Operation not permitted" is not empty.** macOS privacy controls hide folders such as `~/.Trash`, and `du` carries on past them. Report what it couldn't read.
 - **`du` shows 0 for iCloud files that aren't downloaded,** and a folder can look almost empty on this Mac while holding gigabytes in iCloud. Removing an iCloud folder removes it from iCloud too, so look at what's in it, not its local size.
 - **New iCloud files stay downloaded.** "Remove Download" in Finder (`brctl evict <path>`) frees this Mac and keeps the file in iCloud. It isn't deletion.
-- **Hard links and clones:** the same data can show up under several paths, as in pnpm projects. Measure what a deletion freed with `df -k ~` before and after, not by adding up `du`.
+- **Hard links and clones:** the same data can show up under several paths, as in pnpm projects, or as VMs cloned from one another, whose disks each count in full. Measure what a deletion freed with `df -k ~` before and after, not by adding up `du`.
 - **`df` moves by itself:** macOS and running apps use and release space while you work, and iCloud frees purgeable space, so small differences mean nothing.
 - **zsh aborts the whole command when any pattern matches nothing:** `rm -f a b*` then deletes nothing, not even `a`. Expect it, or pass exact paths.
 - **Temp folders hold macOS's own service folders** (`com.apple.*`, `TemporaryItems`). Filter by your own items and by age, and don't delete those.

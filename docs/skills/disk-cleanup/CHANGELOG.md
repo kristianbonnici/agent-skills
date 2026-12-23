@@ -1,5 +1,14 @@
 # disk-cleanup changelog
 
+## 2.1.0 (2026-12-23)
+
+- `scripts/scan` lists virtual disks and VM images of 500 MB or more (`--min-mb`), `~/Library` and hidden folders included: what each uses on this Mac, its cap and how full that is, when it last changed, the tool its path names, and its change since the last scan of an earlier day. It knows them by name, extension or first bytes, not by product, so a disk from a tool nobody listed is found too, and disks kept in many files (sparse bundles, VMware and Parallels packages) count once. It starts nothing. A sandbox tool's private Linux machine had filled one 60 GB sparse file with old generations of prepared images until the disk was full, and the scan had shown only a folder of about 55 GB.
+- Disks are saved with the scan, so the next one can compare; the first scan after this update says they aren't compared yet.
+- Single big files are counted by what they use, not by their length, so a sparse or not downloaded file no longer looks huge, and a disk listed in the new section isn't listed there again. This search looks only in folders already measured as big enough, and runs beside the scan's other walks.
+- A tool's virtual disk is treated as a shared store: never one item, never deleted as a file. In a conversation the round starts a stopped machine, looks inside with the tool's own listing and leaves the machine as it was; a scheduled run starts nothing and reports "not looked inside". A tool's cleanup that ran while its machine was stopped counts as not having run: that is how the tool's own cleanup missed all of it. After clearing inside, the round trims the disk and measures the file on the Mac.
+- Waste that comes back, or several generations of one thing side by side, now needs its source found: the report puts the setting or change that stops it, and its cost, into the item, so the owner can choose "clear" and "stop it" together, and the round changes a tool's setting only when the owner chose that. A Cleared entry records what makes the waste and whether it was stopped. About four weeks earlier a round had cleared about 54 GB of the same tool's images from another disk, and nothing recorded what made them. This replaces the closing advice to name such a tool.
+- `references/macos.md` has the listing, cleanup, start, stop and trim commands for cua, Docker Desktop, Colima, Lima, OrbStack, Podman, Apple's `container`, Lume, Tart, UTM, the Android emulator and sparse images, from each tool's help or official documentation, and how cua's own Linux machine is started and what fills it.
+
 ## 2.0.2 (2026-12-12)
 
 - `scripts/scan` now accepts `DISK_CLEANUP_DISK_KB=<free_kb>:<total_kb>` (for tests) to override the volume's free and total KiB instead of reading the host disk via `shutil.disk_usage`, rejecting invalid or inconsistent values cleanly with exit 1 instead of falling back to the host volume, and guards against `total == 0` division when computing free percentage.
