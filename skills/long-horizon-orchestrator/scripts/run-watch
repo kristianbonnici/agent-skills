@@ -1013,16 +1013,17 @@ def folder_sizes(paths: list[str], seconds: float) -> tuple[dict, bool]:
     return sizes, False
 
 
-def growing_folder(state: dict, tasks: dict, run_dir: str, t_now: float) -> str:
+def growing_folder(state: dict, tasks: dict, run_dir: str, t_now: float, watch: dict) -> str:
     """Names the running tasks' folder that grew most since it was last sized (or the largest), for a
-    disk line: worktrees, task folders and their Claude Code temp folders."""
+    disk line: the worktrees they own (own_folder), task folders and their Claude Code temp folders."""
     paths, scratch = [], []
     for tid, task in tasks.items():
         if task.get("status", "running") != "running":
             continue
         own = os.path.join(run_dir, tid)
-        forms = {f(x) for x in (task["worktree"], own) for f in (os.path.abspath, os.path.realpath)}
-        paths += [claude_temp(x) for x in sorted(forms)] + [task["worktree"], own]   # the session named either form
+        folders = [p for p in (own_folder(task["worktree"], watch), own) if p]
+        forms = {f(x) for x in folders for f in (os.path.abspath, os.path.realpath)}
+        paths += [claude_temp(x) for x in sorted(forms)] + folders   # the session named either form
         scratch += [os.path.basename(claude_temp(os.path.join(f(own), "scratch"))) for f in (os.path.abspath, os.path.realpath)]
     if not paths:
         return ""
@@ -2136,18 +2137,19 @@ def run_infra_pids(watch: dict, run_dir: str, procs: dict, strict: bool = False)
 
 
 def run_paths_for(watch: dict, run_dir: str, include_repo: bool = True, exclude_paths: set | None = None) -> list:
-    """Canonical local filesystem roots owned by a run (its run_dir, local task worktrees, and optionally repo)."""
+    """Canonical local filesystem roots owned by a run: its run_dir, and its local tasks' worktrees and (optionally) its
+    repo where own_folder says they are its own. A main checkout isn't: other runs' worktrees may lie in it."""
     all_tasks = dict_tasks(watch)
     _, elsewhere = where_tasks_run(watch, all_tasks) if isinstance(watch, dict) else (None, {})
     raw = [run_dir]
     for tid, task in all_tasks.items():
         if tid in elsewhere:
             continue
-        if worktree_of(task):
+        if worktree_of(task) and own_folder(worktree_of(task), watch):
             raw.append(worktree_of(task).strip())
     if include_repo and isinstance(watch, dict):
         repo = watch.get("repo")
-        if isinstance(repo, str) and repo.strip():
+        if isinstance(repo, str) and repo.strip() and possible_path(repo) and own_folder(repo, watch):
             raw.append(repo.strip())
     skip = set(exclude_paths or ())
     out = []
@@ -2264,14 +2266,12 @@ class TaskFolder:
     since lsof gives a working folder resolved, and in the other forms a command line may show: the one watch.json gives,
     and the one through a link in / (macOS's /tmp and /var)."""
 
-    def __init__(self, tid: str, task: dict, path: str, checkout: str = ""):
+    def __init__(self, tid: str, task: dict, path: str):
         given = os.path.abspath(os.path.expanduser(path.strip()))
         self.tid, self.path, self.status = tid, os.path.realpath(given), str(task.get("status", "running"))
         self.forms = tuple(dict.fromkeys([self.path, given] + [
             link + self.path[len(target):] for link, target in root_links() if inside(self.path, target)]))
         there = not folder_gone(self.path)
-        # the run's own checkout, given to a task as its worktree: what stands there may be the owner's, so none of it is a leftover
-        self.checkout = bool(checkout) and same_place(self.path, checkout)
         self.works = there and self.status in WORKS_ON
         self.needed = there and self.status not in DONE - {"ready"}   # a paused task's processes stop, and its worktree stays
 
@@ -2283,12 +2283,36 @@ class TaskFolder:
         return any(form in args and names_path(args, form) for form in self.forms)
 
 
-def same_place(a: str, b: str) -> bool:
-    """Whether two paths name one folder, by any link or spelling."""
+def own_folder(path: str, watch: dict) -> str:
+    """A path given as a task's worktree (or a run's "repo") when that folder is its own, else "": the one answer to whose a
+    folder is, from the folder itself. A linked worktree, or a folder in one, is its own (the nearest .git is a file), and
+    so is a folder in no repository that holds none. A repository's main working tree (its .git is a folder), a folder
+    inside one and a folder that repositories lie in are nobody's: their owner works there too, so nothing there may be
+    stopped, removed or claimed. A folder that is gone counts by its path, except the run's own checkout."""
+    place = os.path.realpath(os.path.expanduser(path.strip()))
+    if folder_gone(place):
+        repo = watch.get("repo") or watch.get("checkout")     # "checkout": what a run-watch over SSH is told of it
+        known = isinstance(repo, str) and repo.strip() and possible_path(repo)
+        return "" if known and os.path.realpath(os.path.expanduser(repo.strip())) == place else path
+
+    def git_at(folder: str) -> str:
+        """"file" or "folder" for its .git, "" without one, "?" when it can't be told."""
+        try:
+            return "folder" if stat.S_ISDIR(os.stat(os.path.join(folder, ".git")).st_mode) else "file"
+        except (FileNotFoundError, NotADirectoryError):
+            return ""
+        except OSError:
+            return "?"
+
+    at = place
+    while not (kind := git_at(at)) and at != "/":
+        at = os.path.dirname(at)
+    if kind:
+        return path if kind == "file" else ""
     try:
-        return os.path.realpath(a) == os.path.realpath(b) or os.path.samefile(a, b)
+        return "" if any(e.is_dir() and git_at(e.path) == "folder" for e in os.scandir(place)) else path
     except OSError:
-        return False
+        return path
 
 
 @functools.lru_cache(maxsize=None)
@@ -2307,22 +2331,20 @@ def resolved_place(path: str) -> str:
     return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
 
 
-def task_folders(watch: dict, run_dir: str, last_worktrees: dict | None = None) -> dict:
+def task_folders(watch: dict, run_dir: str, last_worktrees: dict | None = None, given: bool = False) -> dict:
     """{task ID: its TaskFolders} for every task of a run on this computer: the one owner of whose a folder, and so a process
-    in it, is. A task on another computer has none, since its paths name folders over there. One whose worktree was
-    cleared keeps its run folder, and the worktree it had when last_worktrees knows it. The run's own checkout is marked
-    as such (TaskFolder.checkout), and is a task's only while its "worktree" says so."""
+    in it, is: its run folder, and its worktree when own_folder says so. "given": the worktree whoever owns it, only for
+    where a task works (its calls' processes, what a removal would take from under it), never for whose something is. A task on another computer has none, since its paths name folders over there. One whose worktree was
+    cleared keeps its run folder, and the worktree it had when last_worktrees knows it."""
     tasks = dict_tasks(watch)
     _, elsewhere = where_tasks_run(watch, tasks)
-    repo = watch.get("repo") if isinstance(watch, dict) else None
-    checkout = os.path.expanduser(repo.strip()) if isinstance(repo, str) and repo.strip() and possible_path(repo) else ""
     found = {}
     for tid, task in tasks.items():
-        if tid in elsewhere:
-            continue
-        now, last = worktree_of(task), (last_worktrees or {}).get(tid)
-        folders = [TaskFolder(tid, task, p, checkout) for p in (now or last, run_folder_of(run_dir, tid)) if p]
-        found[tid] = [f for f in folders if now or not f.checkout]
+        if tid not in elsewhere:
+            worktree = worktree_of(task) or (last_worktrees or {}).get(tid) or ""
+            if worktree and not given:
+                worktree = own_folder(worktree, watch)
+            found[tid] = [TaskFolder(tid, task, p) for p in (worktree, run_folder_of(run_dir, tid)) if p]
     return found
 
 
@@ -2340,15 +2362,12 @@ def not_ours(path: str, others: list, runs_root: str) -> str | None:
         return None
     place, said = os.path.realpath(path), None
     for folder, name, finished, folders in others:
-        there = [f for f in folders if f.holds(place) or f.holds(path)]
-        if not finished and any(f.works for f in there):
-            return None
-        mine = [f for f in there if not f.checkout]
+        mine = [f for f in folders if f.holds(place) or f.holds(path)]
         if not mine and not inside(place, folder):
             continue
         if finished:
             said = said or f"run {name}'s{f' task {mine[0].tid}' if mine else ''}, and that run has finished"
-        elif not mine:
+        elif not mine or any(f.works for f in mine):
             return None
         else:
             gone = ", its folder is gone" if mine[0].status in WORKS_ON else ""
@@ -2392,7 +2411,7 @@ def discover_active_siblings(run_dir: str, self_watch: dict, procs: dict, kids: 
                 if fresh:
                     is_active = True
                 else:
-                    works = [f for fs in task_folders(sib_watch, sib_dir).values() for f in fs if f.works and not f.checkout]
+                    works = [f for fs in task_folders(sib_watch, sib_dir).values() for f in fs if f.works]
                     is_active = any(f.holds(cwd.get(q, "")) or f.holds(p.get("path", ""))
                                     for f in works for q, p in procs.items() if q not in self_pids)
             if not is_active:
@@ -3631,7 +3650,7 @@ def uncleaned_worktree_warnings(patch: dict, before: dict, updated: dict) -> lis
     return [f"task '{tid}' is merged and this clears its \"worktree\" without \"cleaned\", so its cleanup reminder stops: keep "
             "\"worktree\", and set \"cleaned\": \"<ISO time>\" once its cleanup is done"
             for tid in (touched if isinstance(touched, dict) else ())
-            if worktree_of(dict_tasks(before).get(tid) or {}) and not worktree_of(dict_tasks(updated).get(tid) or {})
+            if (had := worktree_of(dict_tasks(before).get(tid) or {})) and own_folder(had, before) and not worktree_of(dict_tasks(updated).get(tid) or {})
             and (entry := dict_tasks(updated).get(tid)) is not None
             and entry.get("status") == "merged" and not entry.get("cleaned") and not kept_for(entry)]
 
@@ -4207,6 +4226,8 @@ def main(argv: list[str]) -> int:
             sub_watch["lease_prefix"] = watch["lease_prefix"]
         if isinstance(watch.get("timezone"), str):   # its times in the run's zone too
             sub_watch["timezone"] = watch["timezone"]
+        if watch.get("repo"):      # not as "repo": its merges are read here
+            sub_watch["checkout"] = watch["repo"]
         if watch.get("vms"):
             sub_watch["vms"] = watch["vms"]
         if watch.get("finishing"):
@@ -4230,19 +4251,22 @@ def main(argv: list[str]) -> int:
     samples = state.get("samples", {})
     me = {os.getpid()}
 
-    # Every task's processes: those working in its worktree or run folder, and what they started. folder_procs has those that
-    # work there, run a program from there or name one, never the +-30 s start-time guess for a Codex app-server below,
+    # Every task's processes: those working in a folder it owns, and what they started. folder_procs has those that work
+    # there, run a program from there or name one, never the +-30 s start-time guess for a Codex app-server below,
     # which can take another task's.
-    # own_procs has those of folder_procs that its own folders show, not the run's checkout: only they may be left behind.
-    def shown_by(folders: list) -> set:
-        return {pid for pid, p in procs.items()
-                if any(f.holds(cwd.get(pid, "")) or f.holds(p.get("path", "")) or f.named_by(p["args"]) for f in folders)}
+    # call_procs has where its calls run: from the worktree it was given, whoever owns that, and says nothing of whose they are.
+    places_of = task_folders(watch, run_dir, last_worktrees, given=True)
 
-    task_procs, folder_procs, own_procs = {}, {}, {}
+    def standing_in(folders: list) -> list:
+        return [pid for pid, c in cwd.items() if pid in procs and any(f.holds(c) for f in folders)]
+
+    task_procs, folder_procs, call_procs = {}, {}, {}
     for tid, folders in folders_of.items():
-        task_procs[tid] = descendants([pid for pid, c in cwd.items() if pid in procs and any(f.holds(c) for f in folders)], kids)
-        folder_procs[tid] = shown_by(folders)
-        own_procs[tid] = shown_by([f for f in folders if not f.checkout]) if any(f.checkout for f in folders) else folder_procs[tid]
+        roots = standing_in(folders)
+        task_procs[tid] = descendants(roots, kids)
+        folder_procs[tid] = set(roots) | {pid for pid, p in procs.items()
+                                          if any(f.holds(p.get("path", "")) or f.named_by(p["args"]) for f in folders)}
+        call_procs[tid] = descendants(standing_in(places_of[tid]), kids)
 
     # Per task: its log, its open calls, its files.
     findings = {}
@@ -4289,9 +4313,10 @@ def main(argv: list[str]) -> int:
             # T3 starts a `codex app-server` per thread; its commands are its descendants, whatever
             # folder they cd into.
             opened = first_time(log) or launched
-            servers = [pid for pid, p in procs.items() if exe(p) == "codex" and " app-server" in p["args"]
-                       and (abs(p["start"] - opened) <= 30 or task_procs[tid] & descendants([pid], kids))]
-            task_procs[tid] |= descendants(servers, kids)
+            for found in (task_procs[tid], call_procs[tid]):
+                servers = [pid for pid, p in procs.items() if exe(p) == "codex" and " app-server" in p["args"]
+                           and (abs(p["start"] - opened) <= 30 or found & descendants([pid], kids))]
+                found |= descendants(servers, kids)
         if log and kind == "antigravity":
             task_log_mtime[tid] = antigravity_db_mtime(log)
         elif logs:
@@ -4371,7 +4396,7 @@ def main(argv: list[str]) -> int:
     idle_seen = state.get("idle", {})
     idle_now = {}
     for tid, f in findings.items() if cwd else []:
-        tp = task_procs.get(tid, set())
+        tp = call_procs.get(tid, set())
         hung_or_waiting = False
         judged = []
         for cid, c in sorted(f["old"], key=lambda x: x[1]["start"]):
@@ -4820,7 +4845,7 @@ def main(argv: list[str]) -> int:
     all_folders = [f for fs in folders_of.values() for f in fs]
     stranded = {}
     for tid, folders in folders_of.items():
-        removed = [f for f in folders if f.status in WORKS_ON and not f.works and not f.checkout]
+        removed = [f for f in folders if f.status in WORKS_ON and not f.works]
         for q in (folder_procs[tid] - infra_pids - own_agents) if removed else ():
             places = (cwd.get(q, ""), procs[q].get("path", ""))
             if any(f.holds(p) for f in removed for p in places) and not any(f.works and f.holds(p) for f in all_folders for p in places):
@@ -4834,7 +4859,7 @@ def main(argv: list[str]) -> int:
     for tid, task in sorted(local_tasks.items()):
         if task.get("status", "running") != "running":
             continue
-        roots = {q for q in own_procs[tid] - meant - set(stranded) if procs[q]["ppid"] not in procs or procs[q]["ppid"] == 1}
+        roots = {q for q in folder_procs[tid] - meant - set(stranded) if procs[q]["ppid"] not in procs or procs[q]["ppid"] == 1}
         todo, seen = [q for q in roots if not agent_cli(procs[q])], set()
         while todo:     # down from each, but not into an agent's own tree
             q = todo.pop()
@@ -4894,7 +4919,7 @@ def main(argv: list[str]) -> int:
         lines.append(f"disk: {free:.1f} GB free, below {DISK_LOW_GB} GB: pause what fills it and clear the run's scratch")
     if worst or (free < DISK_LOW_GB and t_now - state.get("folders_sized", 0) >= RESIZE_S):
         state["folders_sized"] = round(t_now)
-        where = growing_folder(state, tasks, run_dir, t_now)
+        where = growing_folder(state, tasks, run_dir, t_now, watch)
         for n in range(len(lines) - 1, -1, -1):
             if lines[n].startswith("disk:"):
                 lines[n] += where
@@ -4986,7 +5011,7 @@ def main(argv: list[str]) -> int:
                 spared |= descendants((task_procs[tid] | folder_procs[tid]) - infra_pids - set(stranded), kids)
         left = {q: list(tids) for q, tids in stranded.items()}
         for tid in sorted(over):
-            for lpid in live_work(tid) & own_procs[tid]:
+            for lpid in live_work(tid):
                 if not agent_cli(procs[lpid]):
                     left.setdefault(lpid, []).append(tid)
         if as_computer is not None:
@@ -5131,8 +5156,9 @@ def main(argv: list[str]) -> int:
         cleanup_seen = {k: float(v) for k, v in raw_cleanup_seen.items()
                         if isinstance(k, str) and k in tasks and isinstance(v, (int, float)) and not isinstance(v, bool)}
     # A worktree another task still needs, or that holds a folder of one, stays: a task of this run, or of one beside it.
-    needed = [f.path for f in all_folders if f.needed] + [
-        f.path for _, _, finished, folders in run_folders(sibling_watches(run_dir)) if not finished for f in folders if f.needed]
+    # Wherever that task works, its own folder or not: a removal would take it away all the same.
+    needed = [f.path for places in [places_of] + [task_folders(w, folder, given=True) for folder, w, _ in sibling_watches(run_dir)
+                                                  if not w.get("finished")] for fs in places.values() for f in fs if f.needed]
     cleanup_eligible: set[str] = set()
     back_told = {x for x in state.get("came_back", []) if isinstance(x, str)} if isinstance(state.get("came_back"), list) else set()
     came_back = set() if watch_readable else set(back_told)
@@ -5140,7 +5166,7 @@ def main(argv: list[str]) -> int:
         cleanup_s = CLEANUP_MIN * 60
         for tid, task in sorted(tasks.items()):
             wt = task.get("worktree")
-            if (task.get("status") != "merged" or kept_for(task) or not os.path.lexists(wt)
+            if (task.get("status") != "merged" or kept_for(task) or not os.path.lexists(wt) or not own_folder(wt, watch)
                     or any(inside(path, os.path.realpath(wt)) for path in needed)):
                 cleanup_told.pop(tid, None)
                 cleanup_seen.pop(tid, None)
