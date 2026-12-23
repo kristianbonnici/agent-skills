@@ -16,9 +16,11 @@ Usage:
 
 "setup" writes <run directory>/bin/lease, the command tasks use: a small wrapper that calls the installed
 script with that run folder, so a fix reaches runs already under way. It takes an older copy's place (the
-leases in locks/ stay), and refuses to replace a file that isn't lease's. When the skill's folder is gone, the
-wrapper looks for the script where the hosts keep skills. --copy writes the whole script instead, marked with
-its version, only for a computer without the skill: a copy stays as it was made.
+leases in locks/ stay), only once the new file has run, and refuses to replace a file that isn't lease's or a
+link. When the skill's folder is gone, the wrapper looks for the script where the hosts keep skills. --copy
+writes the whole script instead, marked with its version, only for a computer without the skill: a copy stays
+as it was made. Sent there with "setup - --copy", it puts itself in place the same way ("setup <run directory>
+--copy" run from the copy).
 
   --all       take every slot of the resource (for example the whole GPU for a timing run); refused on
               the cpu, which the run's tasks share by slots, unless its "all_ok" is true in leases.json
@@ -367,21 +369,20 @@ def run_dir(arg: str | None) -> str:
 
 
 SKILL = "long-horizon-orchestrator"
-# Where the hosts keep skills, for a wrapper whose own path is gone (a removed worktree, a skill taken from one host).
-SKILL_HOMES = ("$HOME/.claude/skills", "$HOME/.agents/skills", "$HOME/.codex/skills")
-WRAPPER_MARK = "# Written by lease setup"
+# Where the hosts that have this skill keep it, for a wrapper whose own path is gone (a removed worktree, a skill taken
+# from one host). The install tables say which; the tests compare this with scripts/manifest.
+SKILL_HOMES = ("$HOME/.agents/skills", "$HOME/.codex/skills", "$HOME/.claude/skills", "$HOME/.gemini/config/skills")
+SHEBANGS = ("#!/bin/sh\n", "#!/usr/bin/env python3\n")
+WRAPPER_MARK, COPY_MARK = "# Written by lease setup", '"""Take turns at shared resources'   # each one's second line
+# The arguments go on as they came: the run folder travels beside them, so no form of a command can break on it.
 WRAPPER = """#!/bin/sh
 {mark}: calls the installed script for this run folder. Not a copy, so it never goes stale.
 LEASE_RUN_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit 69
 export LEASE_RUN_DIR
 for script in {places}; do
-  [ -x "$script" ] || continue
-  case "${{1:-}}" in
-    acquire|release|run|check|status) action=$1; shift; exec "$script" "$action" --run "$run" "$@" ;;
-    *) exec "$script" --run "$run" "$@" ;;
-  esac
+  [ -x "$script" ] && exec "$script" "$@"
 done
-echo "lease: the {skill} skill isn't installed where this run found it; run <skill folder>/scripts/lease setup $run" >&2
+echo "lease: the {skill} skill isn't installed where this run found it; run <skill folder>/scripts/lease setup $LEASE_RUN_DIR" >&2
 exit 69
 """
 
@@ -399,12 +400,62 @@ def script_info() -> dict:
     return {"path": path, "version": found.group(1) if found else COPIED_VERSION or "unknown", "copy": not found}
 
 
+def written_by_lease(path: str) -> str | None:
+    """"wrapper" or "copy" when the file at path is one lease wrote (its wrapper, or a copy of any version, made by hand
+    too), None when it isn't: another file, a link, a folder. Never looks through a link."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        head = os.read(fd, 400).decode("utf-8", "replace") if stat.S_ISREG(os.fstat(fd).st_mode) else ""
+    finally:
+        os.close(fd)
+    for shebang, mark, kind in zip(SHEBANGS, (WRAPPER_MARK, COPY_MARK), ("wrapper", "copy")):
+        if head.startswith(shebang + mark):
+            return kind
+    return None
+
+
+def install(folder: str, text: str) -> str | None:
+    """Puts text at <folder>/bin/lease and says what was there ("wrapper", "copy" or None). The one way a run folder gets
+    its lease, on this computer and on another. It replaces only what lease wrote and never goes through a link, and the
+    new file is written beside it and run once before it takes the place in one step, so a task calling it always finds a
+    whole one."""
+    place = os.path.join(os.path.realpath(folder), "bin")
+    target = os.path.join(place, "lease")
+    if os.path.islink(place):
+        raise OSError(f"{place} is a link: a run folder's bin is a folder of its own")
+    was = written_by_lease(target)
+    if was is None and os.path.lexists(target):
+        raise OSError(f"{target} isn't lease's: move it away first")
+    os.makedirs(place, exist_ok=True)
+    fd, temp = tempfile.mkstemp(prefix=".lease.", dir=place)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(temp, 0o755)
+        try:
+            tried = subprocess.run([temp, "--help"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            raise OSError("the new file didn't answer --help in 30 s; nothing was replaced") from None
+        if tried.returncode or "lease setup <run directory>" not in tried.stdout:
+            why = (tried.stderr.strip().splitlines() or [f"exit {tried.returncode}"])[-1]
+            raise OSError(f"the new file doesn't run ({why}); nothing was replaced")
+        os.replace(temp, target)
+    except BaseException:
+        os.unlink(temp)
+        raise
+    return was
+
+
 def setup(folder: str, copy: bool) -> int:
     """Writes <folder>/bin/lease: the wrapper, or with copy the script itself with its version in it (folder "-":
-    printed, for another computer)."""
+    printed, for another computer, where that copy runs "setup <run directory> --copy" to put itself in place)."""
     here = script_info()
-    if here["copy"]:
-        print(f"lease: setup runs from the skill's own folder, not from a copy ({here['path']})", file=sys.stderr)
+    if here["copy"] and not (copy and COPIED_VERSION):
+        print(f"lease: setup runs from the skill's own folder, not from a copy ({here['path']}); a copy made with "
+              "\"setup - --copy\" can only put itself in a run folder, with --copy", file=sys.stderr)
         return 2
     if copy:
         with open(here["path"], encoding="utf-8") as fh:
@@ -418,30 +469,10 @@ def setup(folder: str, copy: bool) -> int:
             return 2
         sys.stdout.write(text)
         return 0
-    target = os.path.join(os.path.abspath(folder), "bin", "lease")
-    was = ""
-    if os.path.lexists(target):
-        try:
-            with open(target, encoding="utf-8") as fh:
-                old = fh.read()
-        except (OSError, ValueError):
-            old = ""
-        if WRAPPER_MARK not in old[:200] and '"""Take turns at shared resources' not in old[:200] and not os.path.islink(target):
-            print(f"lease: {target} isn't lease's: move it away first", file=sys.stderr)
-            return 2
-        was = " (it was a copy)" if WRAPPER_MARK not in old[:200] else ""
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    fd, temp = tempfile.mkstemp(prefix=".lease.", dir=os.path.dirname(target))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(temp, 0o755)
-        os.replace(temp, target)   # whole at every moment: a task may be calling it
-    except OSError:
-        os.unlink(temp)
-        raise
+    was = install(folder, text)
+    target = os.path.join(os.path.realpath(folder), "bin", "lease")
     print(f"lease: {target} is a copy of {here['version']}" if copy else
-          f"lease: {target} calls {here['path']}, now {here['version']}{was}")
+          f"lease: {target} calls {here['path']}, now {here['version']}{' (it was a copy)' if was == 'copy' else ''}")
     return 0
 
 
@@ -1030,7 +1061,7 @@ def command(argv: list[str], usage: int) -> int:
         try:
             return setup(args.resource, args.copy)
         except OSError as error:
-            print(f"lease: can't write bin/lease: {error}", file=sys.stderr)
+            print(f"lease: no bin/lease written: {error}", file=sys.stderr)
             return 2
 
     leases = Leases(run_dir(args.run))

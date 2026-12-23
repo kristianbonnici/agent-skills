@@ -51,10 +51,10 @@ The same way, start that computer's usage sampler for the whole run, for its own
 **Scripts there run from that computer's skill folder, never from a copy in the run directory,** so an update reaches them: its lease folder is set up with `<skill folder there>/scripts/lease setup <run directory>`, as here. Bring an older skill there up to date before the run where you can. A copy is only for a computer without the skill, or for a script its version lacks (above). For the lease:
 
 ```sh
-<skill folder>/scripts/lease setup - --copy | ssh <alias> 'mkdir -p <run directory>/bin && cat > <run directory>/bin/lease && chmod +x <run directory>/bin/lease'
+<skill folder>/scripts/lease setup - --copy | ssh <alias> 'new=$(mktemp) && cat > "$new" && python3 "$new" setup <run directory> --copy; said=$?; rm -f "$new"; exit $said'
 ```
 
-`lease status` names the script that runs, its version, and whether it is a copy. Note each copy and its version in the ledger, and send it again when a fix it needs comes out during the run.
+The copy puts itself in place there by the rules `lease setup` has here: only over a file lease wrote, never through a link, and only once it has run. It prints `… is a copy of <version>`; without that line nothing was replaced. `lease status` names the script that runs, its version, and whether it is a copy. Note each copy and its version in the ledger, and send it again when a fix it needs comes out during the run.
 
 ## 4. In the contract
 
