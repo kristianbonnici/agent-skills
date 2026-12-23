@@ -58,6 +58,7 @@ The owner may edit it at any time, and their statements win over this reference.
 - antigravity/claude_and_gpt_models: ~<n> pt weekly (~<m> pt 5h) per Sonnet 5.5 `high` review round; ~<p> pt weekly (~<q> pt 5h) per Opus 5.5 `high` review round (on <plan>, as above; run <ledger name>)
 - copilot/<plan> monthly: <n> hand-offs of <kind>, <tokens> input tokens, took <a> units (run <ledger name>)
 - opencode/<model>: rate-limited after <n> requests in <m> minutes; switched to <model or provider> (run <ledger name>)
+- medium trial <n> of 5: <common feature | known-cause bug>, <Light | Standard | Deep>, <r> gate rounds, <settled | stopped>, <f> fix-ups, <cost with reviews>; the same kind at high: <rounds, settled or stopped, cost> (run <ledger name>)
 - review-gate round time: Light ~<m>m, Standard ~<m>m, Deep ~<m>m per round (defaults when uncalibrated: Light ~10–15m, Standard ~20–30m, Deep ~30–60m; run <ledger name>)
 ```
 

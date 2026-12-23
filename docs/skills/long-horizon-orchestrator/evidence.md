@@ -470,7 +470,8 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   - It advises a full problem with a way to check the result, and key rules written in the instruction file "rather than
     relying on another agent to relay them".
 
-  → *when the full check runs; a task's reasoning level, medium for well-specified work and high for demanding work; briefs
+  → *when the full check runs; a task's reasoning level, medium for well-specified work and, as a trial of five tasks since the
+  guide gives no figures, for common features and known-cause bugs, high for demanding work; briefs
   that state the outcome and its checks; rules every task needs in the common file. It argues against an Opus orchestrator
   for long unattended runs, without figures.*
 - **Anthropic, [Our PRs doubled every 45 days. Here's how code review kept up.](https://claude.dev/blog/our-prs-doubled-every-45-days/)**

@@ -22,18 +22,19 @@ A task, or a step of one, goes to a small subscription only when:
 
 ## Reasoning level: medium for bounded work, high for demanding work
 
-Medium is the normal level for a well-specified, bounded task; high is for demanding work. An under-powered agent on demanding work still costs more than it saves (wrong turns, rework, failures found in the morning), so when a task is both, take high:
+Medium is the normal level for a well-specified, bounded task; high is for demanding work. What makes work demanding is what the agent has to work out, not how important the area is: a known change in an important area is still medium, since the full check and the review gate show a shortfall. An under-powered agent on demanding work costs more than it saves (wrong turns, rework, failures found in the morning), so when a task is both, take high:
 
 | The work | Reasoning level |
 |---|---|
-| A well-specified, bounded task: documents, small fixes, mechanical changes, settings, an integration with a clear spec | medium |
-| Demanding work: design judgment, a tricky bug, data and sync, a broad review | high |
+| A well-specified, bounded task: documents, small fixes, mechanical changes, settings, an integration with a clear spec; on Claude 5.6 also a common feature, or a bug whose cause is known, even in an important area (a trial, below) | medium |
+| Demanding work: design judgment, a tricky bug, how data is stored or synced, a broad review; every fix-up | high |
 | A task where you see a real benefit from extra thinking (for example subtle correctness or security logic, a bug with an unknown cause, a design choice with no precedent in the project). Name the benefit in the contract | extra high (never on Antigravity Claude, which does not expose `xhigh`) |
 | Rarely, on Claude: a task where Opus 5.6 would probably fall short and Fable would clearly do better. Name why in the contract | Fable 5.2 at high, not Opus 5.6 ([Fable 5.2](#fable-52-the-demanding-tasks-only)) |
 | Sparingly: large or many-sided work that clearly gains from parallel sub-agents inside the task (several independent lanes, a broad review, a big refactor). Name the gain in the contract, and the brief's lane cap: "at most <n> sub-agents at once, <m> in all", from the contract's budget for it | the harness's multi-agent mode: Ultracode in Claude Code, Ultra in Codex |
 | A fast helper's step or research lane, on Antigravity or OpenCode | high (see "Fast helpers" below) |
 | An advanced helper step, on Gemini 4 Neon | high: `gemini-4-neon` with `thought_level: "high"` (`gemini-4-neon-high` in `agy`; see "Advanced helpers" below) |
 
+- **Medium for common features and known-cause bugs on Claude 5.6 is a trial of five tasks.** Give each its line in the owner's profile under "Calibration" at the finish ([provider-profile.md](provider-profile.md)): the kind of task, its review level, its gate's rounds and whether the gate stopped, any fix-up, and the task's cost with its reviews. After the fifth, over as many runs as it takes, compare them with the last tasks of the same kind and review level that ran at high. If more of the medium ones' gates stopped, or their cost with reviews and fix-ups isn't lower, those two kinds of task go back to high: write that in the profile's "Preferences", which this file yields to, and propose the rule change through `skill-evolution`. Otherwise propose ending the trial. A task that fell short at medium gets its fix-up at high; it isn't relaunched at high from the start.
 - **Never use low reasoning.** If a task feels too small for medium, it is probably a step to hand off, not a task.
 - **Always set the level explicitly at launch,** and never inherit a model's default. Some defaults are low or medium: in T3, Codex's `gpt-6.2-sol`, `gpt-6.1-sol` and `gpt-6.1-terra` default to low, and Antigravity's Claude models default to medium.
 - **In T3, the option names differ by provider:**
