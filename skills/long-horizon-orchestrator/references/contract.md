@@ -32,6 +32,7 @@ Put everything the user might want to decide into one message, so nothing needs 
   - admin commands for the user to paste into Terminal once (Developer mode, toolchain licenses, installs);
   - privacy permissions for the harness app and for the app the tasks build or test (Accessibility, Screen Recording, Automation, …);
   - settings for the run (screen lock and Stage Manager off when anything uses the real screen);
+  - any test that needs the user's real app identifier or link scheme (entitlements, keychain groups), by name, with where it runs (a VM, or here with the registration put back); every other test build gets its own;
   - the user's own things the run must leave as it found them, and the shared resources tasks take turns on (the screen, the GPU);
   - whether the user may still be at the computer (an evening run): then the screen's lease waits until they have been away five minutes, nothing records the screen or plays out loud before that, and their screen lock must not start sooner ([machine.md](machine.md#6-shared-resources-and-disk)).
 

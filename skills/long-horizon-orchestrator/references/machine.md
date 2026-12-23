@@ -97,11 +97,19 @@ In the contract, list what belongs to the user and must be left as found: their 
   - background services (`launchctl list`);
   - the settings the run itself turns off or on: automatic screen lock (`sysadminctl -screenLock status`), Stage Manager (`defaults read com.apple.WindowManager GloballyEnabled`), and a Focus the user set for the run;
   - app copies registered with the system (on macOS, `"$LSREGISTER" -dump | grep '^path:'`, with `LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister`, which isn't on the PATH);
+  - who macOS opens for the owner's app, by its identifier and its link scheme, and the login items and other background items, on or off. This asks for no password or permission (never `sfltool dumpbtm`, which asks for a password). Items the classic way (`osascript -e 'tell application "System Events" to get the path of every login item'`) only where Automation of System Events is granted:
+
+    ```sh
+    { osascript -l JavaScript -e 'function run(a) { ObjC.import("AppKit"); const w = $.NSWorkspace.sharedWorkspace, p = u => u.isNil() ? "none" : u.path.js; return "identifier: " + p(w.URLForApplicationWithBundleIdentifier(a[0])) + "\nlink: " + p(w.URLForApplicationToOpenURL($.NSURL.URLWithString(a[1] + "://"))) }' <app identifier> <link scheme>
+      launchctl print-disabled gui/$(id -u); } > <run directory>/owner/identity.txt
+    ```
+
   - virtual machines and containers, which run under a daemon (`lume ls`, `cua sb ls`, `docker ps`, `tart list`, whichever exist);
   - free disk space.
 - **Rules for the briefs:**
   - launch your own build by its path (on macOS, `open -a <path>`), because a link or app identifier can open another copy;
   - give your build its own settings, sockets and data folders;
+  - **give your build its own identity:** never the owner's app identifier or link scheme. macOS keeps one app per identifier for login items, links and permissions, and may pick the copy with the higher version: a test copy with the owner's identifier took over their login item, and after a restart their app didn't open. A test that needs the real identity (entitlements, keychain groups) runs only when the contract names it, in a VM, or here with the registration put back right after (`"$LSREGISTER" -u <test build>`, `"$LSREGISTER" -f <owner's app>`, then the `identity.txt` command again to check);
   - prefer launch arguments to writing the user's settings; when a step writes one anyway (a settings window that remembers its last page, a first-run window), read the value first and put it back right after;
   - close only windows you opened;
   - stop only processes you started, by the process ID you recorded, never with `pkill`, `killall` or a name or pattern, which can match another task's build or the user's own app;
@@ -110,6 +118,7 @@ In the contract, list what belongs to the user and must be left as found: their 
   - never send work to the user's live services.
 - **System registries** (on macOS, LaunchServices, login items, launchd): when unregistering builds or removing entries, match exact paths or bundle identifiers, never a substring, and look at every match before changing anything. If a wrong entry was changed, restore it at once (`"$LSREGISTER" -f <app>` re-registers an app) and note it for the report.
 - **Sandbox containers** (`~/Library/Containers/<test build's identifier>`): don't delete them during the run. macOS asks for the user's password before removing an app's container, and nobody is there to answer. Leave them, and list them under "Side effects" as safe to delete.
+- **When you clean up a merged task that built the app, and at the finish,** run the `identity.txt` command again and compare; not on every wake. If another copy answers for the owner's app, unregister that copy, register the owner's again and check once more. A login item that changed goes under "Side effects" when only the owner can turn it back on.
 - **At the finish, compare with the snapshot:**
   - restore changed settings;
   - delete leftover test files;
