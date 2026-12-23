@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 CHECK = os.path.join(REPO, "skills", "long-horizon-orchestrator", "scripts", "machine-check")
@@ -112,8 +113,8 @@ def driver_screenshots(work):
     rows, modes, calls = (os.path.join(work, n) for n in ("rows", "modes.json", "calls"))
     ps = script(os.path.join(work, "fake-ps"), f"""
 import json, sys
-for pid, program, command in json.load(open({rows!r})):
-    print(f"{{pid:5}} {{program if 'comm=' in sys.argv[-1] else command}}")
+for pid, program, command, *uid in json.load(open({rows!r})):
+    print(f"{{pid:5}} {{uid[0] if uid else {os.getuid()}:5}} {{program if 'comm=' in sys.argv[-1] else command}}")
 """)
     folder = os.path.join(work, "My Apps", "CuaDriver.app", "Contents", "MacOS")     # a space, as an app's path may have
     os.makedirs(folder)
@@ -146,7 +147,8 @@ open(out, 'w').write('png')
         if os.path.exists(shown):
             os.unlink(shown)
         got, lines, took = check("--only", "driver-screenshots", *args, **{
-            "MACHINE_CHECK_PS": ps, "MACHINE_CHECK_WINDOW": window, "MACHINE_CHECK_SCREEN": "awake", "MACHINE_CHECK_SECONDS": "1.5", **env})
+            "MACHINE_CHECK_PS": ps, "MACHINE_CHECK_CLIENT": driver, "MACHINE_CHECK_WINDOW": window, "MACHINE_CHECK_SCREEN": "awake",
+            "MACHINE_CHECK_SECONDS": "1.5", **env})
         assert got == code and len(lines) == len(starts), (daemons, got, lines)
         for line, start in zip(lines, starts):
             assert line.startswith("driver-screenshots: " + start), (line, start)
@@ -203,16 +205,21 @@ open(out, 'w').write('png')
     lines = run([(socket, "works") for _, socket in ends], 0, *(["ok ("] * len(listed)), listed=listed, MACHINE_CHECK_SECONDS="5")
     for (pid, _, command), line, (_, socket) in zip(listed, lines, ends * len(forms)):
         assert line.startswith(f"driver-screenshots: ok (pid {pid}, {'the default socket' if socket == 'default' else 'socket ' + socket}: "), (command, line)
-    # A comm that is no path: the program is found by the system or on PATH; one that isn't found is no failure.
-    run([("default", "works")], 0, "ok (", listed=[(99999999, "cua-driver", "cua-driver serve")], PATH=folder + os.pathsep + os.environ["PATH"])
-    run([("default", "works")], 0, "can't tell: pid 99999999, the default socket: no picture, and no hang either (its program can't be found",
-        listed=[(99999999, "cua-driver", "cua-driver serve")], PATH="/usr/bin:/bin")
+    # Only this account's daemons, and never a program found running: the installed client asks, whatever the daemon's path is.
+    ran = os.path.join(work, "ran")
+    trap = script(os.path.join(work, "cua-driver"), f"open({ran!r}, 'w').close()\n")
+    run([("default", "works")], 0, "ok (pid 100, the default socket: ", listed=[(100, trap, f"{trap} serve"), (101, trap, f"{trap} serve --socket /s/2", os.getuid() + 1),
+                                                                              (102, trap, f"{trap} serve --socket /s/3", 0)])
+    assert asked() == [["default", open(shown).read(), "71"]] and not os.path.exists(ran), asked()
+    run([], 0, "ok (no Cua Driver daemon is running)", listed=[(101, trap, f"{trap} serve", os.getuid() + 1)])
+    run([("default", "works")], 0, "can't tell: a Cua Driver daemon runs, but no cua-driver is installed", listed=[(100, trap, f"{trap} serve")], MACHINE_CHECK_CLIENT="")
+    assert asked() == [] and not os.path.exists(ran) and not os.path.exists(shown)
     # --json names each daemon apart from the words, for a caller that compares two looks.
     with open(modes, "w") as f:
         json.dump({"default": "works", "/s/2": "refuses"}, f)
     with open(rows, "w") as f:
         json.dump([(100, driver, "cua-driver serve"), (101, driver, "cua-driver serve --socket /s/2")], f)
-    got, lines, took = check("--only", "driver-screenshots", "--json", MACHINE_CHECK_PS=ps, MACHINE_CHECK_WINDOW=window, MACHINE_CHECK_SCREEN="awake")
+    got, lines, took = check("--only", "driver-screenshots", "--json", MACHINE_CHECK_PS=ps, MACHINE_CHECK_CLIENT=driver, MACHINE_CHECK_WINDOW=window, MACHINE_CHECK_SCREEN="awake")
     assert [(r["result"], r["pid"], r["socket"]) for r in json.loads(lines[0])] == [("ok", 100, None), ("can't tell", 101, "/s/2")] and took < 5, lines
 
 
@@ -257,6 +264,32 @@ def command_line(work):
     assert [sorted(r) for r in out] == [["check", "detail", "result"]] and out[0]["result"] == "can't tell", out
 
 
+def the_script():
+    """machine-check as a module."""
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("machine_check", CHECK)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("machine_check", loader))
+    loader.exec_module(module)
+    return module
+
+
+def the_installed_client(work):
+    # Where it is looked for, in order; nothing is started.
+    module, home, on_path, spaces = the_script(), *(os.path.join(work, n) for n in ("home", "on-path", "spaces"))
+    os.makedirs(os.path.join(home, ".local", "bin"))
+    os.makedirs(on_path)
+    env = {"HOME": home, "PATH": on_path}
+    module.SPACES_CLIENT = spaces
+    with mock.patch.dict(os.environ, env):
+        os.environ.pop("MACHINE_CHECK_CLIENT", None)
+        assert module.installed_client() is None
+        for path in (spaces, os.path.join(on_path, "cua-driver"), os.path.join(home, ".local", "bin", "cua-driver")):
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\nexit 1\n")
+            os.chmod(path, 0o755)
+            assert module.installed_client() == path, path
+
+
 def the_real_service(_work):
     if platform.system() != "Darwin":
         return
@@ -264,10 +297,7 @@ def the_real_service(_work):
     got, lines, took = check("--only", "file-events")
     assert lines[0].startswith(("file-events: ok (20 of 20", "file-events: failed: ")) and "(20 never came)" not in lines[0] and took < 20, (got, lines, took)
     # The screen's state is read once, whichever it is; and where there is a session, its own window opens and goes.
-    sys.dont_write_bytecode = True
-    loader = importlib.machinery.SourceFileLoader("machine_check", CHECK)
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("machine_check", loader))
-    loader.exec_module(module)
+    module = the_script()
     state = module.screen_state()
     assert state in ("awake", "asleep", "locked", "none"), state
     if state != "none":
@@ -290,6 +320,6 @@ def in_its_folder(part):
 
 
 with ThreadPoolExecutor() as pool:
-    list(pool.map(in_its_folder, (driver_screenshots, busy_processes, command_line, the_real_service)))
+    list(pool.map(in_its_folder, (driver_screenshots, busy_processes, command_line, the_installed_client, the_real_service)))
 in_its_folder(file_events)
 print("machine-check-test: ok")

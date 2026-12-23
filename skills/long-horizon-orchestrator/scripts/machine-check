@@ -6,8 +6,9 @@ usage: machine-check [--only <check>]... [--window-of <pid>] [--json]
   file-events          writes 20 files into a temporary folder watched through macOS's file events (FSEvents), as
                        test runners, dev servers and builds watch theirs. A healthy Mac reports each within a few
                        milliseconds; one that takes over 0.7 s is late, one that never comes is lost.
-  driver-screenshots   takes one small picture through each running Cua Driver daemon, of a small plain window it opens
-                       for that behind the others and closes again; the picture is deleted. It never captures a window of
+  driver-screenshots   takes one small picture through each Cua Driver daemon this account runs, of a small plain window
+                       it opens for that behind the others and closes again; the picture is deleted. It asks them with
+                       the installed cua-driver, never with a program it finds running. It never captures a window of
                        anyone else's: --window-of names a process of the caller's own to capture instead, for a daemon
                        allowed only that app. Each daemon has 5 seconds. A second daemon on a Mac can block every
                        daemon's screenshots, the first one's included. One line for each daemon. It starts and stops
@@ -27,6 +28,7 @@ It leaves no process, window or folder behind, and never asks for a permission o
 For tests: MACHINE_CHECK_SYSTEM stands in for the system's name, MACHINE_CHECK_WATCHER for the command that watches a
 folder (it prints "ready", then the name of each file it sees, one a line), MACHINE_CHECK_WINDOW for the one that opens
 the window (it prints "window <its ID>" and keeps it open until its input ends), MACHINE_CHECK_PS for ps,
+MACHINE_CHECK_CLIENT for the installed cua-driver (empty: none is),
 MACHINE_CHECK_WINDOWS for the open windows --window-of looks among ("<pid>:<window>,..."), MACHINE_CHECK_SCREEN for the
 screen's state ("awake", "asleep", "locked" or "none"), and MACHINE_CHECK_SECONDS for a screenshot's 5 seconds.
 """
@@ -214,25 +216,28 @@ def arguments(program, command):
     return command[first.end():] if first else ""
 
 
-def executable(pid, program):
-    """A daemon's program to call it with: ps's own path, else what the system says that process runs, else the installed one."""
-    if os.path.isabs(program) and os.access(program, os.X_OK):
-        return program
-    try:
-        path = ctypes.create_string_buffer(4096)
-        ctypes.CDLL(ctypes.util.find_library("proc")).proc_pidpath(pid, path, len(path))
-        found = os.fsdecode(path.value)
-    except (OSError, AttributeError, TypeError):
-        found = ""
-    return found if os.path.basename(found).startswith("cua-driver") else shutil.which("cua-driver")
+SPACES_CLIENT = "/Applications/Cua Spaces.app/Contents/Helpers/cua-driver"
+
+
+def installed_client():
+    """The Cua Driver this account has installed, which asks every daemon, in the order computer-use-benchmark's bench
+    looks for it, or None. Never the program of a daemon found running: whoever started that chose what it is."""
+    if "MACHINE_CHECK_CLIENT" in os.environ:
+        return os.environ["MACHINE_CHECK_CLIENT"] or None
+    for path in (os.path.expanduser("~/.local/bin/cua-driver"), shutil.which("cua-driver"), SPACES_CLIENT):
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
 
 
 def daemons():
-    """Every running Cua Driver daemon: (pid, its executable, its socket or None for the default one)."""
+    """This account's running Cua Driver daemons: (pid, its socket or None for the default one). Another account's are
+    left alone."""
     def column(name):
-        out = subprocess.run([os.environ.get("MACHINE_CHECK_PS", "ps"), "-axww", "-o", f"pid=,{name}="], capture_output=True,
+        out = subprocess.run([os.environ.get("MACHINE_CHECK_PS", "ps"), "-axww", "-o", f"pid=,uid=,{name}="], capture_output=True,
                              text=True, errors="replace", timeout=10).stdout
-        return {int(pid): value.strip() for pid, _, value in (line.strip().partition(" ") for line in out.splitlines()) if pid.isdigit()}
+        rows = (line.split(None, 2) for line in out.splitlines())
+        return {int(row[0]): row[2].strip() for row in rows if len(row) == 3 and row[0].isdigit() and row[1] == str(os.getuid())}
 
     # by its executable's name, never by words in a command line, which a grep, a shell or an editor can hold too
     programs, commands, found = column("comm"), column("args"), []
@@ -241,7 +246,7 @@ def daemons():
             words = arguments(program, commands.get(pid, ""))
             if re.match(r"(\s+-\S+)*\s+serve(\s|$)", words):
                 socket = SOCKET.search(words)
-                found.append((pid, executable(pid, program), socket["socket"] if socket else None))
+                found.append((pid, socket["socket"] if socket else None))
     return found
 
 
@@ -331,10 +336,10 @@ def window_of(pid):
     return None
 
 
-def screenshot(exe, socket, pid, window, folder):
+def screenshot(client, socket, pid, window, folder):
     """One screenshot through a daemon: ("ok", seconds it took), ("hung", None) or ("refused", what it said)."""
     out, t0 = os.path.join(folder, "shot.png"), time.monotonic()
-    call = subprocess.Popen([exe, "call", "get_window_state", json.dumps({
+    call = subprocess.Popen([client, "call", "get_window_state", json.dumps({
         "pid": pid, "window_id": window, "include_accessibility_tree": False, "max_dimension": 200}),
         "--screenshot-out-file", out] + (["--socket", socket] if socket else []),
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
@@ -355,6 +360,9 @@ def driver_screenshots(of=None):
     running = daemons()
     if not running:
         return [("ok", "no Cua Driver daemon is running")]
+    client = installed_client()
+    if not client:
+        return [("can't tell", "a Cua Driver daemon runs, but no cua-driver is installed for this account to ask it with")]
     state = screen_state()
     if state != "awake":
         return [("can't tell", CANT_CAPTURE.get(state, f"the screen is {state}"))]
@@ -377,15 +385,15 @@ def driver_screenshots(of=None):
             window = window_of(of)
             if window is None:
                 return [("can't tell", f"process {of} has no window on the screen to take a picture of")]
-        for pid, exe, socket in running:
+        for pid, socket in running:
             who, which = f"pid {pid}, {'socket ' + socket if socket else 'the default socket'}", {"pid": pid, "socket": socket}
-            got, detail = screenshot(exe, socket, of, window, folder) if exe else ("refused", "its program can't be found to ask it")
+            got, detail = screenshot(client, socket, of, window, folder)
             if got == "ok":
                 results.append(("ok", f"{who}: {detail:.1f} s", which))
             elif got == "refused":
                 results.append(("can't tell", f"{who}: no picture, and no hang either ({detail})", which))
             else:
-                others = [f"pid {p} on {s or 'the default socket'}" for p, _, s in running if p != pid]
+                others = [f"pid {p} on {s or 'the default socket'}" for p, s in running if p != pid]
                 results.append(("failed", f"{who}: no screenshot in {SHOT_S:g} s; " + (
                     f"{len(running)} daemons run, and a second one can block them all: whoever started the later one stops it "
                     f"(cua-driver stop --socket <its socket>), then run this again; the other{'s' if len(others) > 1 else ''}: "
