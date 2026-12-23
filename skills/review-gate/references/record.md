@@ -27,41 +27,46 @@ Add each finding as you settle it, and finish the file before you write the Revi
   "reviewed_head": "b81d7e4",
   "base": "3f2a91c",
   "head": "b81d7e4",
-  "author": "Claude Opus 5.5, high",
+  "author": "Claude Opus 5.6, high",
   "level": "deep",
   "result": "passed",
   "round_minutes": {"1": 11.5, "2": 4.5},
   "reviewers": [
-    {"name": "Codex GPT-6.1 Terra, high", "provider_instance": "codex", "minutes": 7.5, "round_minutes": {"1": 5.0, "2": 2.5}, "rounds": [1, 2],
-     "reports": ["round-1-terra.md", "round-2-terra.md", "reply-2-terra.md", "reply-3-terra.md"]},
-    {"name": "Claude Sonnet 5.5, high", "provider_instance": "claudeAgent", "minutes": 6.0, "rounds": [1],
+    {"name": "Codex GPT-6.2 Sol, medium", "provider_instance": "codex", "minutes": 7.5, "round_minutes": {"1": 5.0, "2": 2.5}, "rounds": [1, 2],
+     "reports": ["round-1-sol.md", "round-2-sol.md", "reply-2-sol.md", "reply-3-sol.md"]},
+    {"name": "Claude Sonnet 5.6, xhigh", "provider_instance": "claudeAgent", "minutes": 6.0, "rounds": [1],
      "reports": ["round-1-sonnet.md"]},
-    {"name": "Gemini 4 Hydrogen, high", "provider_instance": "antigravity", "minutes": 5.5, "rounds": [1],
-     "reports": ["round-1-hydrogen.md"]}
+    {"name": "Gemini 4 Neon, xhigh", "provider_instance": "antigravity", "minutes": 5.5, "rounds": [1],
+     "reports": ["round-1-neon.md"]}
   ],
   "skipped": [
-    {"name": "Claude Opus 5.5", "provider_instance": "claudeAgent", "minutes": 0.2, "why": "usage limit"},
+    {"name": "Claude Opus 5.6", "provider_instance": "claudeAgent", "minutes": 0.2, "why": "usage limit"},
     {"name": "DeepSeek V4.1 Flash (free)", "provider_instance": "opencode", "minutes": 0.1, "why": "Free usage limit reached"}
   ],
   "findings": [
-    {"id": 1, "round": 1, "reviewer": "Codex GPT-6.1 Terra, high", "reviewer_tag": "blocker", "tag": "blocker",
+    {"id": 1, "round": 1, "reviewer": "Codex GPT-6.2 Sol, medium", "reviewer_tag": "blocker", "tag": "blocker",
      "checked": "test", "commit": "9c4e2aa", "title": "A crafted link opens a note without asking", "area": "src/links"},
-    {"id": 1, "round": 1, "reviewer": "Claude Sonnet 5.5, high", "reviewer_tag": "follow-up", "tag": "blocker",
+    {"id": 1, "round": 1, "reviewer": "Claude Sonnet 5.6, xhigh", "reviewer_tag": "follow-up", "tag": "blocker",
      "checked": "test", "commit": "9c4e2aa", "title": "A crafted link opens a note without asking", "area": "src/links"},
-    {"id": 2, "round": 1, "reviewer": "Codex GPT-6.1 Terra, high", "reviewer_tag": "blocker", "tag": "follow-up",
+    {"id": 2, "round": 1, "reviewer": "Codex GPT-6.2 Sol, medium", "reviewer_tag": "blocker", "tag": "follow-up",
      "checked": "run", "title": "Two saves within a second keep the older text", "area": "src/notes/save",
      "why": "Needs two windows saving the same note in the same second", "reply": "holds"},
-    {"id": 3, "round": 1, "reviewer": "Gemini 4 Hydrogen, high", "reviewer_tag": "blocker", "tag": "rejected",
+    {"id": 3, "round": 1, "reviewer": "Gemini 4 Neon, xhigh", "reviewer_tag": "blocker", "tag": "rejected",
      "checked": "read", "title": "The import reads files outside the chosen folder",
      "why": "The path is resolved and checked against the folder two lines above",
-     "reply": "agrees", "reply_from": "Codex GPT-6.1 Terra, high"},
-    {"id": 4, "round": 1, "reviewer": "Claude Sonnet 5.5, high", "reviewer_tag": "nit", "tag": "nit",
+     "reply": "agrees", "reply_from": "Codex GPT-6.2 Sol, medium"},
+    {"id": 4, "round": 1, "reviewer": "Claude Sonnet 5.6, xhigh", "reviewer_tag": "nit", "tag": "nit",
      "checked": "read", "commit": "b81d7e4", "title": "The error names the wrong setting"}
   ]
 }
 ```
 
-The example's Claude names are from before 8.35.0; from 8.35.0 a reviewer on `claudeAgent` is `Claude Opus 5.6, xhigh`, `Claude Sonnet 5.6, xhigh` or `Claude Sonnet 5.6, high`, and one on Antigravity stays at 5.5 (below). Its Codex reviewer is GPT-6.1 Terra, Codex's reviewer before 8.0.0; from 8.0.0 it is `Codex GPT-6.2 Sol, medium`. Its Gemini reviewer at Deep is Gemini 4 Hydrogen, before 8.5.0; in 8.5.0 it was `Antigravity Orchestrator (Neon), extra high`, from 8.6.0 it is `Gemini 4 Neon, xhigh`, and from 8.16.0 it steps down to `Gemini 4 Neon, high` on round 2+ incremental re-reviews, rebase looks, and standalone tag-question replies. From 8.31.0 its Light reviewer, `Gemini 4 Hydrogen, high`, gives way to `Gemini Helium, high`, and `Gemini Helium, xhigh` takes Standard's round 1, Light's cross reviewer and every round 2+ re-review, scoped fix-up look, rebase look and tag reply at every level, Deep's included; Neon keeps `xhigh` on Deep's round 1 and runs at `high` only in Helium's place. The same recording holds for each Gemini model (when Neon runs at `xhigh` in round 1 and steps down to `high` in later review rounds or rebase looks, record two reviewer entries so reasoning-level attribution stays visible in `review.json` and `table`; when `Gemini 4 Neon, high` is launched **only** to answer a standalone tag question with `"rounds": ["reply"]`, keep its entry in `review.json` and set `reply_from` to `"Gemini 4 Neon, high"` on the finding(s) it answered so attribution stays visible in `review.json`, while `table` omits reply-only entries as below; `review-records` strips the host prefix and reasoning level to group both under `Gemini 4 Neon`, separate from `Orchestrator Neon`, when deciding whether a defect is unique and when deduplicating `Replies` and `totals`, while `table` counts each displayed row's own findings — so a defect raised by `xhigh` and returned `"not fixed"` by `high` counts in each row in `table` and deduplicates to one in `totals`, as for every model at two levels; `Gemini Helium, high` and `Gemini Helium, xhigh` group under `Gemini Helium` the same way, apart from `Gemini 4 Neon`, so Deep's Neon in round 1 and Helium re-reviewing its findings stay two reviewers). When a Claude reviewer runs through Antigravity's `claude_and_gpt_models` bucket, name it `"Antigravity Claude Opus 5.5, high"` or `"Antigravity Claude Sonnet 5.5, high"` in `review.json` (and the Review table) so subscription attribution stays visible; a same-gate Claude bucket failover keeps two reviewer entries in `review.json` (and `table`). `review-records` groups by canonical model and version, never by bucket or level: `Claude Sonnet 5.6, xhigh` (round 1) and `Claude Sonnet 5.6, high` (later looks) are one reviewer, `Claude Sonnet 5.6`, for uniqueness, `Replies` and `totals`, while a failover between the buckets from 8.35.0 (`Claude Opus 5.6, xhigh` on `claudeAgent` to `Antigravity Claude Opus 5.5, high`, or back) changes the version, so it is two reviewers there, `Claude Opus 5.6` and `Claude Opus 5.5`, as Neon and Helium are: a defect both raised is unique to neither, and when the other bucket's model answers a tag question, set `reply_from` to its name. Records from before 8.35.0, whose buckets both ran 5.5, still count such a failover as one reviewer.
+**Names and grouping:** write each reviewer with its version and reasoning level, as `choose-reviewers` prints it. A record keeps the names of its own time; an older one is never rewritten.
+
+- **Two levels of one model** in a gate (`Gemini 4 Neon, xhigh` in round 1 and `high` on a later look) are two `reviewers` entries, so the level stays visible. `table` counts each entry's own findings. For whether a defect is unique, for `Replies` and for `totals`, `review-records` groups by model and version, never by level or bucket, so they are one reviewer there.
+- **Two models are always two reviewers:** `Gemini Helium` re-reviewing what `Gemini 4 Neon` found, `Orchestrator Neon` beside `Gemini 4 Neon`, or two versions of one model.
+- **Claude through Antigravity** is named `Antigravity Claude Opus 5.5, high` or `Antigravity Claude Sonnet 5.5, high`, so the subscription stays visible. A failover between the buckets keeps both entries; where the buckets serve different versions, they are two reviewers, and a defect both raised is unique to neither.
+- **A reviewer launched only for a tag question** (`"rounds": ["reply"]`) keeps its entry, and the findings it answered name it in `reply_from`. `table` gives it no row.
 
 The gate:
 
@@ -138,15 +143,15 @@ With `--json`, it prints `{"decision", "result", "level", "rounds", "refusal_cla
 
 | Reviewer | Rounds | Blockers | Follow-ups | Nits | Pre-existing | Rejected | Unique defects |
 |---|---|---|---|---|---|---|---|
-| Codex GPT-6.1 Terra, high | 1, 2 | **1** | 1 | – | – | – | 1 |
-| Claude Sonnet 5.5, high | 1 | **1** | – | 1 | – | – | – |
-| Gemini 4 Hydrogen, high | 1 | – | – | – | – | 1 | – |
+| Codex GPT-6.2 Sol, medium | 1, 2 | **1** | 1 | – | – | – | 1 |
+| Claude Sonnet 5.6, xhigh | 1 | **1** | – | 1 | – | – | – |
+| Gemini 4 Neon, xhigh | 1 | – | – | – | – | 1 | – |
 
 *Tagged lower than the reviewer's blocker or follow-up: 2 (1 rejected).*
 
 *Replies on the blockers tagged lower: 1 agreed, 1 held, 0 no answer.*
 
-*Skipped: Claude Opus 5.5: usage limit; DeepSeek V4.1 Flash (free): Free usage limit reached.*
+*Skipped: Claude Opus 5.6: usage limit; DeepSeek V4.1 Flash (free): Free usage limit reached.*
 
 *Duration: round 1 11.5m, round 2 4.5m (16m total).*
 
