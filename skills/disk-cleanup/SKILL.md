@@ -55,7 +55,7 @@ Anything the scan was refused is unknown, not empty. Say so in the report.
 
 **Skip what's kept:** anything this computer's section or the shared one says to keep, unless it changed a lot since.
 
-**Waste that comes back needs its source stopped, not another round.** For each find, look in this computer's Cleared list and the shared section for the same tool or the same kind of waste, wherever it lay then: it can return in another folder or disk. If it's there, or if several generations of one thing sit side by side, find what makes them: the tool's settings, its own cleanup and why that didn't catch it, a schedule, or another skill. Then put the source fix into that item: the exact setting or change, and what it costs. If you can't find the source, say so in the item. A plain cache that is meant to refill is not this: offer it only if it's worth the rebuild, and from 5 GB.
+**Waste that comes back needs its source stopped, not another round.** For each find, look in this computer's Cleared list and the shared section for the same tool or the same kind of waste, wherever it lay then: it can return in another folder or disk. If it's there, or if several generations of one thing sit side by side, find what makes them: the tool's settings, its own cleanup and why that didn't catch it, a schedule, or another skill. Then put the source fix into that item: the exact setting or change, and what it costs. If you can't find the source, say so in the item. A plain cache that is meant to refill is not this: one cleared before is worth offering again only from 5 GB, and if it's worth the rebuild.
 
 ## 4. Prove it's unused
 
@@ -88,7 +88,7 @@ Do these in order for each chosen item:
 3. **Use the tool's own way when it has one and it removes only what the owner chose** (`uv cache clean`, `brew cleanup`, `ollama rm`). If they chose part of what a command would clear, remove just that part. See [references/macos.md](references/macos.md).
 4. **Keep the parts that matter.** Write-ups stay when a working folder goes; the version in use stays when old ones go. Unload a LaunchAgent (`launchctl bootout`) before removing it.
 5. **Give a virtual disk's space back.** Clearing inside one can leave its file on the Mac as big as before: trim it ([references/macos.md](references/macos.md)), then stop the machine if you started it.
-6. **Stop the source only if the owner chose that.** "Clear it" alone changes no setting. Note the old value first, and read the new one back.
+6. **Stop the source only if the owner chose that.** "Clear it" alone changes no setting, and "stop it" alone clears nothing: then do only steps 1 and 6. Note the old value first, and read the new one back.
 7. **Check it worked, on the Mac:** the folder is gone, or the folder or disk file is smaller (`du -k`), not just that the command returned or what the tool says it freed.
 
 Name each path exactly, and quote it. Never build a deletion from a variable that could be empty, or from a broad pattern.
@@ -123,5 +123,5 @@ Name each path exactly, and quote it. Never build a deletion from a variable tha
   - `<path>` (<date>): <what it was, about how much it freed>. Made by: <tool and setting, schedule or skill>; <stopped: what was changed | not stopped: why | refills by design>.
   ```
 
-  Whatever the owner saw and declined goes under Keep. Something they haven't answered yet goes under Undecided. A Cleared entry always says what makes the waste and whether that was stopped, or "source not found", so a later round can tell a source that was left on from a fix that didn't hold.
+  Whatever the owner saw and declined goes under Keep. Something they haven't answered yet goes under Undecided. A Cleared entry always says what makes the waste and whether that was stopped, or "source not found", so a later round can tell a source that was left on from a fix that didn't hold. A source stopped without clearing gets the same entry, with "nothing cleared".
 - **Share it,** after every round that changed the file, a migration alone included. If the file is in the private state repository, commit that file alone and push: `git -C <repository> add disk-cleanup/decisions.md`, `git -C <repository> commit -m "disk-cleanup: <computer>: <what was decided>" -- disk-cleanup/decisions.md`, then `git -C <repository> push`. Other skills keep their state there too, so never commit anything else in it. If the push is rejected because another computer pushed first, `git -C <repository> pull --rebase` and push again. Never force-push. If the rebase stops on a conflict, `git -C <repository> rebase --abort`, so the repository and the file are as they were with your commit kept, and leave it to the owner. If the pull or push fails for any reason (no network, a conflict), leave the local file and your commit as they are and say so in the report. Nothing from `decisions.md` goes into the public skills repository.
