@@ -186,10 +186,13 @@ Each line starts with a word saying what it is:
                    older than 5.10.0 (no --as), a Python too old, run-watch out of time there, or
                    the alias reached another computer; its running tasks then get the blind line
                    above. (A result that came before the session timed out is used, with a note.)
-  leftover <pid>   (later wakes say "still running") a process started since the run began that works in
+  leftover <pid>   (later wakes say "still running") a process, however old, that works in
                    or names the worktree or run folder of a task that is neither running nor ready, less
-                   an idle agent session and its idle helpers; in --as mode also one that names or works in the
-                   run directory and isn't a running or ready task's, the keep-awake's or the sampler's
+                   an idle agent session and its idle helpers; in --as mode also one started since the run began that
+                   names or works in the run directory and isn't a running or ready task's, the keep-awake's or the
+                   sampler's. Said once, with whose it likely is, for one that isn't this run's: it works in, or runs a
+                   program from, a finished run's folders, another run's ended task's, or a worktree or run folder
+                   that is gone
 
 What it reads (here, nothing of a task on another computer, whose paths name folders over there):
   - a task's session log: watch.json's "session_log" when given (a Claude Code subagent's
@@ -309,6 +312,7 @@ WAIT_TOOL = re.compile(r"(^|__)(t3_thread_wait|t3_background_wait|delegate_task|
 CLAUDE_SHELL = {"Bash"}
 CODEX_SHELL = {"shell", "shell_command", "exec_command", "exec", "local_shell", "container.exec",
                "unified_exec"}
+SHELL_ALONE = re.compile(r"-?(?:/\S*/)?(?:ba|z|fi|da|k)?sh(?: -[il]+)*\s*$")   # a shell waiting at its prompt
 AGENT_CLIS = {"codex", "claude", "opencode", "gemini", "agy", "copilot", "cursor-agent", "ccs"}
 REPORT = "[long-horizon-orchestrator]"
 # L-HGTG: a report-back is a line that starts with the mark and names this run and this task, in the message a
@@ -2160,40 +2164,85 @@ def has_sibling_watch_dirs(run_dir: str) -> bool:
     return False
 
 
+def sibling_watches(run_dir: str) -> list:
+    """(folder, watch.json, its stat) of every other run beside run_dir, finished ones too: regular non-symlink
+    sibling directories holding a regular watch.json that reads as an object, by name."""
+    run_real, found = os.path.realpath(run_dir), []
+    try:
+        entries = sorted(os.scandir(os.path.dirname(os.path.abspath(run_dir))), key=lambda e: e.name)
+    except OSError:
+        return []
+    for entry in entries:
+        try:
+            if not entry.is_dir(follow_symlinks=False) or os.path.realpath(entry.path) == run_real:
+                continue
+            path = os.path.join(os.path.abspath(entry.path), "watch.json")
+            st = os.lstat(path)
+            watch = load_json(path) if stat.S_ISREG(st.st_mode) else None
+        except (OSError, ValueError):
+            continue
+        if isinstance(watch, dict):
+            found.append((os.path.dirname(path), watch, st))
+    return found
+
+
+def folder_gone(path: str) -> bool:
+    """Whether a folder was removed, as against one that can't be looked at or a volume that isn't mounted."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        parts = path.split("/")
+        return not (path.startswith("/Volumes/") and not os.path.isdir("/".join(parts[:3])))
+    except OSError:
+        pass
+    return False
+
+
+def work_folder(path: str, runs_root: str) -> bool:
+    """Whether a path lies in a place only tasks' folders are made in: a folder of worktrees (T3's, Claude Code's, a
+    project's own), this skill's runs, or the skills' own state and cache."""
+    parts = path.split("/")[:-1]
+    return inside(path, runs_root) or any(p.endswith("worktrees") for p in parts) or any(
+        b == "agent-skills" and a in (".cache", "state") for a, b in zip(parts, parts[1:]))
+
+
+def not_ours(path: str, siblings: list, runs_root: str) -> str | None:
+    """Whose ended work a folder belongs to, in words, or None when it proves nothing: the one owner of that question
+    for a process this run didn't start. A path settles it, not the process's age or parent: on macOS every app and
+    service has parent 1."""
+    if not path or path == "/":
+        return None
+    for folder, watch, _ in siblings:
+        tasks = dict_tasks(watch)
+        tid = next((t for t, task in sorted(tasks.items())
+                    if inside(path, os.path.join(folder, t)) or inside(path, worktree_of(task))), None)
+        if tid is None and not inside(path, folder):
+            continue
+        name = run_name(watch, folder)
+        if watch.get("finished"):
+            return f"run {name}'s{f' task {tid}' if tid else ''}, and that run has finished"
+        status = str(tasks[tid].get("status", "running")) if tid else "running"
+        return None if status in ("running", "ready") else f"run {name}'s task {tid} ({status})"
+    if work_folder(path, runs_root) and folder_gone(path):
+        return f"an ended task's, since its folder is gone ({short(path, 100)})"
+    return None
+
+
 def discover_active_siblings(run_dir: str, self_watch: dict, procs: dict, kids: dict, cwd: dict,
                              t_now: float, self_pids: set) -> list:
     """Auto-discovers active sibling runs from regular non-symlink sibling directories under dirname(run_dir)
     containing a regular watch.json. A sibling is active iff not finished AND at least one liveness proof holds:
     alive keep_awake_pid / sampler_pid / watch-wait.pid in procs, OR (finishing or non-done tasks with a live
     process in its worktree/run_dir or fresh run-watch.state.json / watch.json mtime < SIBLING_FRESH_S)."""
-    run_real = os.path.realpath(run_dir)
-    parent = os.path.dirname(os.path.abspath(run_dir))
     self_repo_paths = set()
     if isinstance(self_watch, dict) and isinstance(self_watch.get("repo"), str) and self_watch["repo"].strip():
         r = os.path.expanduser(self_watch["repo"].strip())
         self_repo_paths = {os.path.abspath(r).rstrip("/"), os.path.realpath(r).rstrip("/")}
-    try:
-        entries = sorted(os.scandir(parent), key=lambda e: e.name)
-    except OSError:
-        return []
     siblings = []
-    for entry in entries:
-        try:
-            if not entry.is_dir(follow_symlinks=False):
-                continue
-            sib_dir = os.path.abspath(entry.path)
-            if os.path.realpath(sib_dir) == run_real:
-                continue
-            wpath = os.path.join(sib_dir, "watch.json")
-            wst = os.lstat(wpath)
-            if not stat.S_ISREG(wst.st_mode):
-                continue
-        except OSError:
+    for sib_dir, sib_watch, wst in sibling_watches(run_dir):
+        if sib_watch.get("finished"):
             continue
         try:
-            sib_watch = load_json(wpath)
-            if not isinstance(sib_watch, dict) or sib_watch.get("finished"):
-                continue
             sib_tasks = dict_tasks(sib_watch)
             active_tasks = sorted(t for t, v in sib_tasks.items() if str(v.get("status", "running")) not in DONE)
             alive_infra = run_infra_pids(sib_watch, sib_dir, procs, strict=True)
@@ -4611,7 +4660,8 @@ def main(argv: list[str]) -> int:
             todo.extend(kids.get(q, []))
         for pid in sorted(seen):
             p, share = procs[pid], hog_share(pid)
-            if share < HOG_SHARE or key(pid, p) in orphans_told or VM_EXE.search(exe(p)) or p["start"] < started:
+            older.add(pid)
+            if share < HOG_SHARE or key(pid, p) in orphans_told or VM_EXE.search(exe(p)):
                 continue
             orphans_told.add(key(pid, p))
             lines.append(f"orphan {pid} {short(exe(p), 40)}: task {tid}'s, {share * 100:.0f}% of a core for {HOG_MIN:g}+ min, started "
@@ -4762,7 +4812,9 @@ def main(argv: list[str]) -> int:
                 if (names_path(p["args"], run_dir) or inside(cwd.get(lpid, ""), run_dir)) and not any(
                         lpid in task_procs.get(tid, ()) for tid in over):
                     left.setdefault(lpid, [])
-        left = {lpid: owners for lpid, owners in left.items() if lpid not in spared and procs[lpid]["start"] >= started - 60}
+        # A task's own folder says whose a process is, however old; one that only names the run directory must be young.
+        left = {lpid: owners for lpid, owners in left.items()
+                if lpid not in spared and (owners or procs[lpid]["start"] >= started - 60)}
         left_told, still = set(state.get("leftovers", [])), set()
         for lpid, owners in sorted(left.items()):
             if procs[lpid]["ppid"] in left:
@@ -4779,6 +4831,28 @@ def main(argv: list[str]) -> int:
                          f"{f', with {more} it started' if more > 0 else ''}: {short(p['args'], 80)}: stop it by its pid "
                          "once nothing of the run needs it (ps -p <pid> -o command= there first)")
         state["leftovers"] = sorted(still)
+        # What an earlier run or an ended task elsewhere left behind: said once each, never this run's to stop. An
+        # agent's own session and what it started, and a shell in a terminal, are somebody's open window.
+        runs_root, siblings = os.path.dirname(os.path.abspath(run_dir)), sibling_watches(run_dir)
+        agents = descendants([q for q in procs if agent_cli(procs[q])], kids)
+        strays = {}
+        for spid, p in procs.items():
+            if spid in left or spid in spared or spid in runs_own or spid in agents or SHELL_ALONE.match(p["args"]):
+                continue
+            whose = not_ours(cwd.get(spid, ""), siblings, runs_root) or not_ours(p.get("path", ""), siblings, runs_root)
+            if whose:
+                strays[spid] = whose
+        told_strays = {k for k in state.get("strays", []) if int(k.split("@")[0]) in procs}
+        for spid, whose in sorted(strays.items()):
+            p, k = procs[spid], key(spid, procs[spid])
+            if p["ppid"] in strays or k in told_strays:
+                continue
+            told_strays.add(k)
+            days = (t_now - p["start"]) / 86400
+            lines.append(f"leftover {spid} {short(exe(p), 40)}: not this run's: likely {whose}; "
+                         f"{f'{days:.0f} days old' if days >= 1 else 'started ' + hm(p['start'])}: {short(p['args'], 80)}: "
+                         "leave it running, and list it for the user in the report")
+        state["strays"] = sorted(told_strays)
 
     # Virtual machine lines (classified per VM above before the hog check).
     lines.extend(vms)
@@ -5036,7 +5110,7 @@ def main(argv: list[str]) -> int:
             lines.append(f"note: couldn't add another computer's times to {os.path.join(run_dir, TIMES_LOG)}: {e}; "
                          "they are added next time")
 
-    # Keep samples of processes started since the run began, for the next run's comparisons.
+    # Keep samples of processes started since the run began, and of the older ones followed, for the next run's comparisons.
     keep = {}
     for pid, p in procs.items():
         if p["start"] < started - 60 and pid not in older:
