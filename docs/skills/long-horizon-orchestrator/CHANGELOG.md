@@ -1,5 +1,11 @@
 # long-horizon-orchestrator changelog
 
+## 5.62.1 (2026-12-23)
+
+- **A cpu slot now holds a command's tests to its share of the cores, not only its build (`scripts/lease`, `references/machine.md`):** `lease run cpu` also sets the limits of Swift Testing, `cargo test`, CTest, Go and `pytest -n auto`, from one table beside the build limits, unless the command sets its own. Vitest, Playwright and Jest read no variable, so briefs pass them `$LEASE_JOBS` as an option.
+- Why: `swift test --jobs 4` limits only the compiler. Two leased test runs with a share of 4 cores each used about 14 of 18, the load passed 57, and tests with time limits fail on a computer in that state. Measured on a small Swift package on a busy Mac: 3.7 cores without the limit, 2.5 at a limit of 6 and 2.2 at 4, with the same work done.
+- Tests in `tests/orchestrator-scripts-test` (`lease`): every limit at the share, a limit the command set, and none for other resources.
+
 ## 5.62.0 (2026-12-23)
 
 - **A Claude change with no other family left is reviewed by Claude alone, not held (`references/{routing,quota-recovery,contract,integration,task-brief,final-report}.md`; needs `review-gate 8.36.0`):** the orchestrator lets such a task use the gate's Claude-only lineup and merge, notes `Claude-only` from `check-merge` in the ledger, and lists each merged Deep one under "Worth doing" as owed a look by another family before release. "No reviewer available" is left for when `choose-reviewers` says so, as with both Claude buckets out.
