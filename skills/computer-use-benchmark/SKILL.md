@@ -2,7 +2,7 @@
 name: computer-use-benchmark
 description: Measure how well a computer-use setup (harness, driver, model and reasoning level) operates a real macOS desktop app on seeded GUI tasks, graded from the app's own state log. Run setups across seeds, record compact results in private state, and report one table per set version and time limit with passes, minutes, retries, cost and failure kinds. Use when benchmarking or comparing computer-use models, drivers, or harnesses; it never changes routing.
 metadata:
-  version: 1.1.1
+  version: 1.2.0
 ---
 
 # Computer Use Benchmark
@@ -16,6 +16,7 @@ The private results (`runs/`, `results.md`, `set.json`, and `config.json`) live 
 - **Graded by the app, never the agent's word.** Harbor Desk writes `shown`, `dot`, `press`, `success`, `wrong`, `pointer-moved`, and `front-changed` to its own log. A run passes only when its last grade event is `success`, so a stray click after `success` fails the run.
 - **Operate only when the screen is yours.** Live runs require an unlocked screen idle for at least 120 seconds (or `--force`), and must pass `--between` whenever a shared screen lease controls access. Never run unattended setups over other people's active windows.
 - **Verify Cua Driver's manifest scope before every Cua run.** `bench start-cua` and `bench run` refuse unless the daemon on the benchmark's own socket (`COMPUTER_USE_BENCHMARK_SOCKET`, never the user's default socket) runs in `bounded` mode with an approved `version: 3` manifest whose SHA-256 matches `assets/manifest.yaml` (Harbor Desk alone, `desktop.display: false`, no desktop-wide listing tools).
+- **A second driver can take screenshots from everyone else on the Mac.** Two Cua Driver daemons can block each other's, so `bench start-cua` checks every running daemon before and after it starts, and stops its own again when one hangs. Never start a `cua-driver serve` by hand, and never stop one that isn't the benchmark's without its owner's word.
 - **Per-run isolated harness configs only.** Never mutate the user's global `~/.claude`, `~/.codex`, `~/.config/opencode`, or `~/.gemini` configs, and never run `cua-driver mcp-config --client` into live folders.
 - **A run's time limit is part of its result.** `bench run` records `--limit` on every row and won't resume a folder at another recorded limit, and `bench totals` reports each limit in its own table; compare setups only within one table.
 - **Timeouts and real failures are results.** Only runs cut short by a provider usage limit (`claude limit`, `codex limit`, `agy limit` as the terminal outcome), stopped between automatic retries (`stopped`), or blocked at Claude TUI startup (unresolved workspace trust or prompt not ready) are eligible to redo in the same output folder; a recovered rate limit that ends in a completed turn stays recorded as-is.
@@ -42,7 +43,9 @@ For any `*-cua` arm, start the benchmark's isolated daemon before running:
 scripts/bench start-cua
 ```
 
-`bench start-cua` kills only an older daemon on the benchmark's own socket, verifies `assets/manifest.yaml` scope and SHA-256, and starts Cua Driver in `bounded` mode with `--approve-capability-manifest`. Always run `scripts/bench stop-cua` when finished.
+`bench start-cua` kills only an older daemon on the benchmark's own socket, verifies `assets/manifest.yaml` scope and SHA-256, and starts Cua Driver in `bounded` mode with `--approve-capability-manifest`. With Harbor Desk open in the background, it takes one screenshot through its own daemon and through every other one on the Mac (5 seconds each, by `long-horizon-orchestrator`'s `scripts/machine-check`), before the start and after it. If one hangs, it stops its own daemon, says which other one it is, and exits 64: run the benchmark when nothing else there needs Cua Driver. `--take-driver` goes on although another daemon hangs, only when the owner allowed that for this batch.
+
+Always run `scripts/bench stop-cua` when finished. It prints whether each other daemon gives screenshots again, and exits 1 when one doesn't: tell the owner at once.
 
 ## 3. Run setups across seeds
 

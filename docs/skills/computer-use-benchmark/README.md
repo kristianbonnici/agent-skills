@@ -9,7 +9,7 @@ Version and history: [CHANGELOG.md](CHANGELOG.md). Why it works this way: [evide
 ```mermaid
 flowchart TD
   build["bench build and selftest<br/>Harbor Desk app and scoped manifest"] --> check{"Cua arm?"}
-  check -->|yes| cua["bench start-cua<br/>bounded daemon + manifest sha256 check"]
+  check -->|yes| cua["bench start-cua<br/>bounded daemon + manifest sha256 check,<br/>refuses if any driver's screenshots hang"]
   check -->|no| run
   cua --> run["bench run<br/>isolated per-run harness config,<br/>--between lease check, --usage snapshots"]
   run -->|"usage limit cut short"| redo["Redo in same output folder<br/>(keeps -r2 event log)"]

@@ -10,10 +10,12 @@ trap 'rm -rf "$work"' EXIT HUP INT TERM
 
 python3 -I - "$repo_root/skills/computer-use-benchmark" "$work" <<'EOF'
 from datetime import datetime, timezone
+import contextlib
 import errno
 import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -1605,6 +1607,122 @@ class ManifestVerificationTests(unittest.TestCase):
                 bench.stop_cua()
         finally:
             bench.DRIVER = saved_driver
+
+    def test_start_cua_never_leaves_another_driver_without_screenshots(self):
+        """start-cua and stop-cua with stand-in daemons, a stand-in ps and the orchestrator's real machine-check."""
+        manifest = os.path.join(skill_dir, "assets", "manifest.yaml")
+        sha = bench.verify_manifest_file(manifest)
+        with tempfile.TemporaryDirectory() as work:
+            up, asked = os.path.join(work, "up.json"), os.path.join(work, "asked")
+            own = os.path.join(work, "own", "driver.sock")
+            driver, ps = os.path.join(work, "cua-driver"), os.path.join(work, "ps")
+            with open(driver, "w", encoding="utf-8") as f:
+                f.write(f"""#!{sys.executable}
+import json, os, signal, sys, time
+a = sys.argv[1:]
+socket = a[a.index('--socket') + 1] if '--socket' in a else 'default'
+def load(): return json.load(open({up!r}))
+def save(state):
+    json.dump(state, open({up!r} + '.new', 'w')); os.replace({up!r} + '.new', {up!r})
+state = load()
+if a[0] == 'serve':
+    state['daemons'][socket] = os.getpid(); save(state); time.sleep(60)
+elif a[0] == 'stop':
+    pid = state['daemons'].pop(socket, None); save(state)
+    if pid: os.kill(pid, signal.SIGTERM)
+    print('stopped' if pid else 'not running')
+elif a[0] == 'status':
+    if socket in state['daemons']:
+        print('Cua Driver daemon is running\\n  permission mode: bounded\\n  capability manifest: configured=true, approved_at_startup=true, '
+              'valid=true\\n  capability manifest sha256: {sha}')
+else:
+    open({asked!r}, 'a').write(socket + '\\n')
+    rule = state['rule']
+    if rule == 'both hang' and len(state['daemons']) > 1 or rule == 'other hangs' and len(state['daemons']) > 1 and socket == 'default' \\
+            or rule == 'stays hung' and (len(state['daemons']) > 1 or os.path.exists({up!r} + '.hung')) or rule == 'dead':
+        open({up!r} + '.hung', 'w').close(); time.sleep(60)
+    if rule == 'own refuses' and socket != 'default': sys.exit(1)
+    open(a[a.index('--screenshot-out-file') + 1], 'w').write('png')
+""")
+            with open(ps, "w", encoding="utf-8") as f:
+                f.write(f"""#!{sys.executable}
+import json, sys
+for socket, pid in json.load(open({up!r}))['daemons'].items():
+    print(pid or 7, {driver!r} + ('' if 'comm=' in sys.argv[-1] else ' serve' + ('' if socket == 'default' else ' --socket ' + socket)))
+""")
+            os.chmod(driver, 0o755)
+            os.chmod(ps, 0o755)
+            opened = []
+
+            class DeskOpen:
+                def __init__(self, task, seed, log, quiet):
+                    self.quiet = quiet
+                    opened.append("open")
+
+                def close(self):
+                    opened.append("closed" if self.quiet else "closed, but it took the front")
+
+            def go(rule, *others, take=False, screen="awake"):
+                """start-cua with these other daemons running: (what it said when it refused, or None), and what runs then."""
+                opened.clear()
+                for leftover in (up + ".hung", asked):
+                    if os.path.exists(leftover):
+                        os.unlink(leftover)
+                with open(up, "w", encoding="utf-8") as f:
+                    json.dump({"rule": rule, "daemons": {o: None for o in others}}, f)
+                said, printed = None, io.StringIO()
+                with (
+                    mock.patch.multiple(bench, DRIVER=driver, SOCKET=own, MANIFEST=manifest, HOME=os.path.join(work, "home"), Bench=DeskOpen),
+                    mock.patch.object(bench, "serve_argv", return_value=[driver, "serve", "--socket", own]),
+                    mock.patch.dict(os.environ, {"MACHINE_CHECK_SYSTEM": "Darwin", "MACHINE_CHECK_PS": ps, "MACHINE_CHECK_WINDOWS": "7:1",
+                                                 "MACHINE_CHECK_SCREEN": screen, "MACHINE_CHECK_SECONDS": "1"}),
+                    contextlib.redirect_stdout(printed),
+                ):
+                    try:
+                        bench.start_cua(take_driver=take)
+                    except bench.Refused as e:
+                        said = e.message
+                    with open(up, encoding="utf-8") as f:
+                        running = sorted(json.load(f)["daemons"])
+                    code = bench.stop_cua()
+                self.assertEqual(opened, ["open", "closed"] * (len(opened) // 2))
+                with open(up, encoding="utf-8") as f:
+                    self.assertEqual(sorted(json.load(f)["daemons"]), sorted(others))     # only ever its own is stopped
+                return said, running, code, printed.getvalue()
+
+            self.assertEqual(go("fine")[:3], (None, [own], 0))
+            self.assertEqual(go("fine", "default")[:3], (None, sorted([own, "default"]), 0))
+            for rule in ("both hang", "other hangs"):
+                said, running, code, printed = go(rule, "default")
+                self.assertEqual((running, code), (["default"], 0), said)
+                self.assertIn("pid 7, the default socket" if rule == "other hangs" else "the benchmark's own daemon gives no screenshot", said)
+                self.assertIn("no other daemon hangs now", said)
+                self.assertIn("ok: pid 7, the default socket", printed)     # stop-cua says the other one answers again
+            said, running, code, printed = go("stays hung", "default")
+            self.assertEqual((running, code), (["default"], 1))
+            self.assertIn("the other one still gives none: pid 7", said)
+            # On the owner's word another daemon may hang for the batch; this one may not.
+            said, running, _, printed = go("other hangs", "default", take=True)
+            self.assertEqual((said, running), (None, sorted([own, "default"])))
+            self.assertIn("taking the Mac's Cua Driver for this batch: pid 7", printed)
+            self.assertEqual(go("both hang", "default", take=True)[1], ["default"])
+            # Nothing starts where the check can't look, or where the Mac's own daemon hangs already.
+            said, running, *_ = go("dead", "default")
+            self.assertEqual(running, ["default"])
+            self.assertIn("gives no screenshots already, so nothing was started: pid 7", said)
+            said, running, *_ = go("fine", "default", screen="locked")
+            self.assertEqual(running, ["default"])
+            self.assertIn("the screen is locked", said)
+            said, running, *_ = go("own refuses")       # it answers, but can't see Harbor Desk
+            self.assertEqual(running, [])
+            self.assertIn("the benchmark's own daemon gives no screenshot", said)
+            with mock.patch.object(bench, "MACHINE_CHECK", os.path.join(work, "absent")):
+                self.assertIn("install long-horizon-orchestrator too", self._refusal(bench.driver_screenshots))
+
+    def _refusal(self, call):
+        with self.assertRaises(bench.Refused) as caught:
+            call()
+        return caught.exception.message
 
     def test_run_batch_checks_cua_daemon_before_every_attempt_including_retries(self):
         manifest_file = os.path.join(skill_dir, "assets", "manifest.yaml")

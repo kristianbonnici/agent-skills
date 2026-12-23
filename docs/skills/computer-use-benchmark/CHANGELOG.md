@@ -1,5 +1,11 @@
 # computer-use-benchmark changelog
 
+## 1.2.0 (2026-12-23)
+
+- **`start-cua` no longer takes screenshots from every other task on the Mac (`scripts/bench`, `SKILL.md`, `references/setups.md`; `L-DBMU`):** it takes one screenshot through its own daemon and each other running one, before and after it starts. When one hangs it stops its own again and refuses, naming the other; `--take-driver` is for a batch whose owner allowed it. `stop-cua` checks that the others answer again. The check is `long-horizon-orchestrator`'s `machine-check` (5.63.0), not a copy: whether a daemon still gives screenshots has one owner. Why: two Cua Driver 0.73.6 daemons blocked each other for about three hours. No other task could take a screenshot, and two first runs took 89 and 66 seconds instead of 19 and 9.
+- **Tests:** start and stop with stand-in daemons that block each other, block one only, stay blocked, hang from the start or can't see Harbor Desk, a locked screen, and the owner's exception; no test starts a real driver.
+- Not reviewed yet.
+
 ## 1.1.1 (2026-12-22)
 
 - **Claude runs no longer report their tokens several times over.** Claude Code writes one transcript line per content block (thinking, text, tool call), and every line of a message repeats that message's token counts. `bench` added up every line, so a reply of three blocks counted three times; it now counts each message once, by its `message.id`, taking the highest value of each count. A line without an id still counts by itself, and tool calls, the final answer and images are still read from every line. The Codex, Antigravity and OpenCode readers were checked for the same fault and don't have it: their events report each turn or step once, or a running total of which only the last is kept.
