@@ -51,7 +51,7 @@ there); "run_dir", the run directory there (default: this one's path under that 
 folder when it is under this home folder, else the same path); "shell", the login shell (default
 "zsh -l"); a relative path is taken from that computer's home folder. In --as mode, run-watch also
 reads the keep-awake's process ID from <run directory>/keep-awake.pid when watch.json gives none,
-names leftover processes, and never reaches another computer itself.
+names leftover processes of the run directory too, and never reaches another computer itself.
 
 Each line starts with a word saying what it is:
 
@@ -86,6 +86,11 @@ Each line starts with a word saying what it is:
                    over SSH (or wasn't this wake): it reads nothing of that task
   hog <pid>        a process started since the run began, not the run's, above 80% of a core for
                    10 minutes
+  orphan <pid>     a process of a running task (it works in the task's worktree or run folder, or its command
+                   line names one) above 80% of a core for 10 minutes whose parent has exited, or
+                   that such a process started: said once. Nothing started through scripts/detach
+                   or running under `lease run`, no agent's own process or what a live agent
+                   started, and no virtual machine
   disk / swap      free disk fell 10 GB within 5 minutes, or is below 20 GB, naming the running
                    tasks' folder (worktree, task folder, or the Claude Code temp folder of either)
                    that grew most since a disk line last sized them, else the largest, sized with du
@@ -155,9 +160,10 @@ Each line starts with a word saying what it is:
                    full shell parser: a send command in a here-document with a delimiter that isn't
                    a plain word, or after a quoted ";", can still count, and one wrapped over lines
                    with "\" can be missed (references/run-watch.md).
-  cleanup <task>   a task with status "merged", no "cleaned" marker in watch.json, and a worktree
-                   path still on disk 30 minutes or more after its last turn ended (once when first
-                   crossing 30m, then at most hourly while still uncleaned). --update-watch warns when a patch
+  cleanup <task>   a task with status "merged" and a worktree path still on disk 30 minutes or more after
+                   its last turn ended (once when first crossing 30m, then at most hourly while it is
+                   there), or, said once, marked "cleaned" while the path exists again. Never a path that a task
+                   still to finish also uses. --update-watch warns when a patch
                    clears a merged task's "worktree" without "cleaned", which would stop this line
   note             watch.json is missing or unreadable (the machine checks still ran)
   watch: <what>    (each wake, until fixed; never in --as mode, nor once "finished") a check watch.json turns
@@ -177,9 +183,10 @@ Each line starts with a word saying what it is:
                    older than 5.10.0 (no --as), a Python too old, run-watch out of time there, or
                    the alias reached another computer; its running tasks then get the blind line
                    above. (A result that came before the session timed out is used, with a note.)
-  leftover <pid>   (--as mode only, so on another computer; later wakes say "still running") a
-                   process started since the run began that names the run directory or works in a
-                   task's folder, and isn't a running task's, the keep-awake's or the sampler's
+  leftover <pid>   (later wakes say "still running") a process started since the run began that works in
+                   or names the worktree or run folder of a task that is neither running nor ready, less
+                   an idle agent session and its idle helpers; in --as mode also one that names or works in the
+                   run directory and isn't a running or ready task's, the keep-awake's or the sampler's
 
 What it reads (here, nothing of a task on another computer, whose paths name folders over there):
   - a task's session log: watch.json's "session_log" when given (a Claude Code subagent's
@@ -287,7 +294,7 @@ SHELL_WORD = re.compile(r"-{0,2}[A-Za-z0-9][A-Za-z0-9._/-]*")
 SAFE_NATIVE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 INSTALLED = (".claude/skills", ".agents/skills", ".codex/skills")   # where the hosts read this skill there (install/hosts.tsv)
 # The words whose line names a task or a process right after the word: another computer's name goes after it.
-NAMED = {"hang", "idle", "approval", "quiet", "failed-run", "blind", "commit", "merged", "report", "hog", "vm", "leftover", "slept", "cleanup", "lease"}
+NAMED = {"hang", "idle", "approval", "quiet", "failed-run", "blind", "commit", "merged", "report", "hog", "orphan", "vm", "leftover", "slept", "cleanup", "lease"}
 TIMES_SENT_BYTES = 200_000   # the end of times.log there that comes back with each check
 ONCE_KEPT = 300              # one-time lines kept pending there; past that the oldest go (a computer unacknowledged that long)
 ONCE_ID = re.compile(r"\d{1,12}-\d{1,9}")   # "<the run's start>-<its sequence number>"
@@ -1812,6 +1819,18 @@ def save_state(path: str, state: dict) -> None:
     _atomic_write_text(path, json.dumps(state))
 
 
+def detached_pids(procs: dict) -> set:
+    """The live processes scripts/detach started, by the list it keeps: a process ID counts only with its start time."""
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    try:
+        with open(os.path.join(state, "agent-skills", "long-horizon-orchestrator", ".detached"),
+                  encoding="utf-8", errors="replace") as fh:
+            rows = re.findall(r"^(\d+) (\d+)$", fh.read(), re.M)
+    except OSError:
+        return set()
+    return {int(pid) for pid, at in rows if int(pid) in procs and abs(procs[int(pid)]["start"] - int(at)) <= 5}
+
+
 def rate_since(samples: list, cpu_now: float, t_now: float, window_s: float):
     """CPU share over the newest sample at least window_s old, or None."""
     old = [s for s in samples if t_now - s[0] >= window_s]
@@ -1933,6 +1952,7 @@ def common_dir(path: str) -> str | None:
     return os.path.realpath(out) if out else None
 
 
+CAME_BACK = "marked cleaned, but"   # how a cleanup line about a cleaned task's folder begins
 DONE = {"merged", "done", "ready", "blocked", "failed", "stopped", "parked", "cancelled"}   # statuses that won't run again
 
 
@@ -3353,10 +3373,10 @@ def remote_result(name: str, cfg: dict, res: dict) -> tuple[dict | None, str]:
 
 
 def one_time(line: str) -> bool:
-    """A line run-watch says once (a hog, a blind task, a first VM or leftover, a sleep, a commit, merge,
+    """A line run-watch says once (a hog, an orphan, a blind task, a first VM or leftover, a sleep, a commit, merge,
     report, missing-review/full-check cue or throttled cleanup reminder, a fall of the disk), as
     against one it says on every wake while it holds (a hang, low disk, a stopped keep-awake, a reminder)."""
-    if line.startswith(("hog ", "blind ", "commit ", "merged ", "report ", "cleanup ", "review:", "full-check:", "disk: free disk fell")):
+    if line.startswith(("hog ", "orphan ", "blind ", "commit ", "merged ", "report ", "cleanup ", "review:", "full-check:", "disk: free disk fell")):
         return True
     if line.startswith(("vm ", "leftover ")):   # its reminder ends ": still running" or ": still running, <memory>"
         return not re.search(r": still running(, [^:]*)?$", line)
@@ -3364,9 +3384,9 @@ def one_time(line: str) -> bool:
 
 
 def local_one_time(line: str) -> bool:
-    """A line run-watch emits once locally (settings, hog, blind, commit, merged, report, cleanup, review/full-check cue,
+    """A line run-watch emits once locally (settings, hog, orphan, blind, commit, merged, report, cleanup, review/full-check cue,
     first vm/leftover, disk fall, completed sleep — locally or 'on <computer>')."""
-    if line.startswith(("settings ", "hog ", "blind ", "commit ", "merged ", "report ", "cleanup ")):
+    if line.startswith(("settings ", "hog ", "orphan ", "blind ", "commit ", "merged ", "report ", "cleanup ")):
         return True
     if re.match(r"^(?:review|full-check)(?: on \S+)?:", line):
         return True
@@ -4499,19 +4519,70 @@ def main(argv: list[str]) -> int:
     hog_s = HOG_MIN * 60
     hog_spared = runs_own | sibling_owned_pids | sibling_vm_pids
     hogs_told = {k for k in state.get("hogs", []) if int(k.split("@")[0]) in procs}
+
+    def hog_share(pid: int) -> float:
+        """A process's share of a core over the hog window, 0 for one younger than that."""
+        p = procs[pid]
+        age = t_now - p["start"]
+        if age < hog_s:
+            return 0.0
+        share = rate_since(samples.get(key(pid, p), []), p["cpu"], t_now, hog_s)
+        return p["cpu"] / max(1.0, age - 1) if share is None else share     # ps gives the start to the second
+
     for pid, p in sorted(procs.items()):
         if pid in hog_spared or p["start"] < started:
             continue
-        age = t_now - p["start"]
-        if age < hog_s:
-            continue
-        share = rate_since(samples.get(key(pid, p), []), p["cpu"], t_now, hog_s)
-        if share is None:
-            share = p["cpu"] / max(1.0, age - 1)     # ps gives the start to the second
+        share = hog_share(pid)
         if share >= HOG_SHARE and key(pid, p) not in hogs_told:
             hogs_told.add(key(pid, p))
             lines.append(f"hog {pid} {short(exe(p), 40)}: {share * 100:.0f}% of a core for {HOG_MIN:g}+ min, started {hm(p['start'])}, "
                          "not the run's: don't stop it; find what a task does that drives it (and note it in the ledger)")
+
+    # The run's own helpers, the keep-awake and the sampler, and what runs this check.
+    infra_pids = descendants([p for p in (watch.get("keep_awake_pid"), watch.get("sampler_pid")) if isinstance(p, int)], kids) | self_chain_now
+
+    def task_folder_pids(tid: str, task: dict) -> set:
+        """The processes that work in a task's worktree or run folder or name one: never the +-30 s start-time guess
+        for a Codex app-server, which can take another task's."""
+        folders = (task["worktree"], os.path.join(run_dir, tid))
+        return ({q for q in direct_task_roots.get(tid, ()) if q in procs}
+                | {q for q, p in procs.items() if any(names_path(p["args"], f) for f in folders)}) - infra_pids
+
+    def live_work(tid: str, task: dict) -> set:
+        """What still works for a task whose turns are over, less an idle agent session and its idle children (MCP and
+        language servers): an unsettled thread keeps those for as long as it is open."""
+        folders = (task["worktree"], os.path.join(run_dir, tid))
+        owned = task_folder_pids(tid, task)
+        agents = {q for q in owned if agent_cli(procs[q])}
+        agent_tree = (descendants(agents, kids) & set(procs)) - infra_pids
+        return (owned - agent_tree) | {
+            q for q in agent_tree if recent_cpu(q) >= BUSY_SHARE or gpu_moved(q)
+            or (not agent_cli(procs[q]) and any(names_path(procs[q]["args"], f) for f in folders))}
+
+    # A running task's busy processes that nothing waits for any more: their parent has exited, so the task's
+    # agent doesn't see them, and they are the run's, so no hog line names them.
+    orphans_told = {k for k in state.get("orphans", []) if int(k.split("@")[0]) in procs}
+    meant = descendants(detached_pids(procs) | {q for q in procs if is_lease(q)}, kids) | infra_pids | sibling_owned_pids
+    for tid, task in sorted(tasks.items()):
+        if task.get("status", "running") != "running":
+            continue
+        roots = {q for q in task_folder_pids(tid, task) - meant if procs[q]["ppid"] not in procs or procs[q]["ppid"] == 1}
+        todo, seen = [q for q in roots if not agent_cli(procs[q])], set()
+        while todo:     # down from each, but not into an agent's own tree
+            q = todo.pop()
+            if q in seen or q in meant or q not in procs or agent_cli(procs[q]):
+                continue
+            seen.add(q)
+            todo.extend(kids.get(q, []))
+        for pid in sorted(seen):
+            p, share = procs[pid], hog_share(pid)
+            if share < HOG_SHARE or key(pid, p) in orphans_told or VM_EXE.search(exe(p)) or p["start"] < started:
+                continue
+            orphans_told.add(key(pid, p))
+            lines.append(f"orphan {pid} {short(exe(p), 40)}: task {tid}'s, {share * 100:.0f}% of a core for {HOG_MIN:g}+ min, started "
+                         f"{hm(p['start'])}, and the process that started it has exited: {short(p['args'], 80)}: ask the task whether it "
+                         "still needs it, and stop it by its pid when it doesn't (ps -p <pid> -o command= first)")
+    state["orphans"] = sorted(orphans_told)
 
     # The disk and swap.
     if "RUN_WATCH_DISK_FREE_GB" in os.environ:
@@ -4638,31 +4709,25 @@ def main(argv: list[str]) -> int:
     if bp_line:
         lines.append(bp_line)
 
-    # Leftovers, on another computer (where nobody else looks for them during the run): processes started
-    # since the run began that name the run directory or work in a task's folders, and aren't a running
-    # task's, the keep-awake's or the sampler's. On the orchestrator's computer, step 4 of a wake looks.
-    if as_computer is not None:
-        spared = descendants([p for p in (watch.get("keep_awake_pid"), sampler_pid) if isinstance(p, int)], kids)
-        spared |= descendants([os.getpid()], kids)
-        up = os.getpid()
-        while up in procs and up not in spared:   # this check's own shell and ssh session
-            spared.add(up)
-            up = procs[up]["ppid"]
+    # Leftovers of tasks whose work is over. A ready task still has its merge to come, checks and all. On another
+    # computer, where nobody sees the processes, also what names the run directory and is no task's.
+    over = {tid for tid, task in tasks.items() if task.get("status", "running") not in ("running", "ready")}
+    if as_computer is not None or (watch_readable and not watch.get("finished")):
+        spared = descendants(infra_pids - self_chain_now, kids) | descendants([os.getpid()], kids) | self_chain_now | sibling_owned_pids
         for tid, task in tasks.items():
-            if task.get("status", "running") == "running":   # its processes, and any naming its folders
-                spared |= task_procs.get(tid, set())
-                spared |= descendants([q for q, p in procs.items() if names_path(p["args"], task["worktree"])
-                                       or names_path(p["args"], os.path.join(run_dir, tid))], kids)
+            if tid not in over:   # its processes, and any naming its folders
+                spared |= task_procs.get(tid, set()) | descendants(task_folder_pids(tid, task), kids)
         left = {}
-        for lpid, p in procs.items():
-            if lpid in spared or p["start"] < started - 60:
-                continue
-            owners = [tid for tid, task in sorted(tasks.items()) if task.get("status", "running") != "running" and
-                      (lpid in task_procs.get(tid, set()) or names_path(p["args"], task["worktree"])
-                       or inside(cwd.get(lpid, ""), task["worktree"])
-                       or names_path(p["args"], os.path.join(run_dir, tid)))]
-            if owners or names_path(p["args"], run_dir) or inside(cwd.get(lpid, ""), run_dir):
-                left[lpid] = owners
+        for tid in sorted(over):
+            for lpid in live_work(tid, tasks[tid]):
+                if not agent_cli(procs[lpid]):
+                    left.setdefault(lpid, []).append(tid)
+        if as_computer is not None:
+            for lpid, p in procs.items():
+                if (names_path(p["args"], run_dir) or inside(cwd.get(lpid, ""), run_dir)) and not any(
+                        lpid in task_procs.get(tid, ()) for tid in over):
+                    left.setdefault(lpid, [])
+        left = {lpid: owners for lpid, owners in left.items() if lpid not in spared and procs[lpid]["start"] >= started - 60}
         left_told, still = set(state.get("leftovers", [])), set()
         for lpid, owners in sorted(left.items()):
             if procs[lpid]["ppid"] in left:
@@ -4768,38 +4833,29 @@ def main(argv: list[str]) -> int:
                         if isinstance(k, str) and k in tasks and isinstance(v, (int, float)) and not isinstance(v, bool)}
         cleanup_seen = {k: float(v) for k, v in raw_cleanup_seen.items()
                         if isinstance(k, str) and k in tasks and isinstance(v, (int, float)) and not isinstance(v, bool)}
-    self_chain = set()
-    up_pid = os.getpid()
-    while up_pid in procs and up_pid not in self_chain:
-        self_chain.add(up_pid)
-        up_pid = procs[up_pid]["ppid"]
-    infra_pids = descendants([p for p in (watch.get("keep_awake_pid"), sampler_pid) if isinstance(p, int)], kids) | self_chain
+    in_use = {os.path.realpath(t["worktree"]) for t in tasks.values() if t.get("status", "running") not in DONE}
     cleanup_eligible: set[str] = set()
+    back_told = {x for x in state.get("came_back", []) if isinstance(x, str)} if isinstance(state.get("came_back"), list) else set()
+    came_back = set() if watch_readable else set(back_told)
     if watch_readable and isinstance(watch.get("tasks"), dict) and not watch.get("finished"):
         cleanup_s = CLEANUP_MIN * 60
         for tid, task in sorted(tasks.items()):
             wt = task.get("worktree")
-            if task.get("status") != "merged" or task.get("cleaned") or not wt or not os.path.lexists(wt):
+            if task.get("status") != "merged" or not wt or not os.path.lexists(wt) or os.path.realpath(wt) in in_use:
                 cleanup_told.pop(tid, None)
                 cleanup_seen.pop(tid, None)
                 continue
-            task_run_dir = os.path.join(run_dir, tid)
-            # Use only task-specific ownership (cwd or args naming worktree/task folder), never the ±30s
-            # Codex app-server start-time heuristic, and ignore idle agent sessions and their idle children
-            # (such as idle MCP/language servers) so an unsettled thread does not suppress cleanup forever.
-            cwd_roots = {p for p in direct_task_roots.get(tid, ()) if p in procs and p not in infra_pids}
-            named_roots = {q for q, p in procs.items() if q not in infra_pids
-                           and (names_path(p["args"], wt) or names_path(p["args"], task_run_dir))}
-            owned_roots = cwd_roots | named_roots
-            agent_roots = {p for p in owned_roots if agent_cli(procs[p])}
-            agent_tree = (descendants(agent_roots, kids) & set(procs)) - infra_pids
-            standalone_roots = owned_roots - agent_roots - agent_tree
-            has_live_work = bool(standalone_roots) or any(
-                recent_cpu(p) >= BUSY_SHARE or gpu_moved(p)
-                or (not agent_cli(procs[p]) and (names_path(procs[p]["args"], wt) or names_path(procs[p]["args"], task_run_dir)))
-                for p in agent_tree
-            )
-            if has_live_work:
+            if task.get("cleaned"):   # its folder came back: said at once, whatever writes there, and once each time
+                cleanup_told.pop(tid, None)
+                cleanup_seen.pop(tid, None)
+                cleanup_eligible.add(tid)
+                came_back.add(tid)
+                if tid not in back_told:
+                    lines.append(f"cleanup {tid}: {CAME_BACK} {wt} exists again: something wrote there after the cleanup, or it was "
+                                 "never removed; look at what it holds and what made it, stop that by its pid once nothing of the "
+                                 "run needs it, and remove the folder")
+                continue
+            if live_work(tid, task):
                 cleanup_seen.pop(tid, None)
                 continue
             candidates = []
@@ -4856,9 +4912,11 @@ def main(argv: list[str]) -> int:
         if len(parts) < 2:
             return False
         tid = parts[1].rstrip(":")
+        if (CAME_BACK in line) != bool((all_tasks.get(tid) or {}).get("cleaned")):   # said before the mark was set or cleared
+            return False
         if as_computer is None and len(parts) >= 4 and parts[2] == "on":
             tinfo = all_tasks.get(tid)
-            if not (isinstance(tinfo, dict) and tinfo.get("status") == "merged" and not tinfo.get("cleaned")):
+            if not (isinstance(tinfo, dict) and tinfo.get("status") == "merged"):
                 return False
             host = parts[3].rstrip(":")
             matched_host = next((rn for rn in remote_cleanup_eligible if rn.casefold() == host.casefold()), None)
@@ -4975,6 +5033,10 @@ def main(argv: list[str]) -> int:
         state["cleanup_told"] = cleanup_told
     else:
         state.pop("cleanup_told", None)
+    if came_back:
+        state["came_back"] = sorted(came_back)
+    else:
+        state.pop("came_back", None)
     if cleanup_seen:
         state["cleanup_seen"] = cleanup_seen
     else:
