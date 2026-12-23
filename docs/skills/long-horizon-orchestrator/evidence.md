@@ -446,6 +446,21 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
   - Advises giving unattended runs an explicit path to report task or environment problems (missing files, broken credentials, silent tool failures), showing real resource limits rather than hiding or undersizing them, and noting that Opus 5.5 paces parallel subagents faster when shown elapsed time against a budget (`elapsed 340s / 1200s`). In Anthropic's Fable 5.2 testing on small coding tasks, adding the ownership sentence ("You are the owner and long-term maintainer of this codebase, and its design is up to you.") raised duplicate-code consolidation from under 10% to about 75%, while raising output tokens 70–80% and adding unasked changes; in a separate test where "No drive-by refactors, renames or cleanups" also appeared, consolidation still happened in more than half of runs.
 
   → *single-agent tasks without mandatory internal specialist delegation, final completion gates instead of per-step evaluators, general tools (git/shell), explicit `blocked` / `"Couldn't check"` problem reporting in unattended runs, and real budget/quota visibility in briefs and contracts.*
+- **Anthropic, [Getting the most out of Opus 5.6](https://claude.dev/blog/getting-the-most-out-of-opus-5-6/)**
+  (Addy Osmani, 21 December 2026), a vendor's guide to its own model, with few measured figures:
+  - Opus 5.6 "does more checks than Opus 5.5 and waits for them to finish, so some tasks take longer". Its suggested
+    project rule: "Run the tests for what you changed, once. Run the full suite once at the end. Don't benchmark, compare
+    old and new, or re-run passing tests unless I ask.", and "For a bug that's hard to reproduce, or a risky change like a
+    migration, check as much as you need to."
+  - "Start with medium effort, which is the default. The levels don't map across models, so whatever you ended up using
+    with Opus 5.5 should be retested." Its table starts common features and bug fixes on "Opus 5.6 at medium".
+  - "Fable 5.2 is still our choice for leading other agents and for days of unattended work."
+  - It advises a full problem with a way to check the result, and key rules written in the instruction file "rather than
+    relying on another agent to relay them".
+
+  → *when the full check runs; a task's reasoning level, medium for well-specified work and high for demanding work; briefs
+  that state the outcome and its checks; rules every task needs in the common file. It argues against an Opus orchestrator
+  for long unattended runs, without figures.*
 - **Anthropic, [Our PRs doubled every 45 days. Here's how code review kept up.](https://claude.dev/blog/our-prs-doubled-every-45-days/)**
   (Mohamed Hegazy, 8 December 2026), across web, desktop, mobile, and CLI repos:
   - As weekly merged changes grew >12× in 23 weeks (>7× June–October), reverts per 1,000 merged changes dropped by about two thirds (4.9 → 1.6), claude.ai web median first-push-to-production fell from 21 hours to 8 hours (approval wait 5h → 2h, land-to-prod 11h → 4h), and `PR Steward` coordinated post-approval conflict resolution and test fixes around `main` (waiting when `main` is broken rather than having every branch try to fix it).

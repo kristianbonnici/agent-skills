@@ -107,6 +107,14 @@ map. `acp-mcp-call`, which the same task had used before, reaches every T3 tool 
   - A verification ritual ("look the order up again after any refund or escalation") raised cost ~23% with no accuracy gain, and an effort booster ("be extra careful on every ticket") raised cost 11%; linked [Prompting Claude Opus 5.5](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-opus-5-5) docs also note that Opus 5.5 at `medium` effort matched or beat Opus 5 at `high` on Anthropic's coding evaluations and advise running an effort sweep rather than carrying over earlier defaults.
 
   → *running one gate on the finished committed change rather than per-step checks, neutral reviewer briefs, and choosing reviewer models and reasoning levels from measured replay results (`reviewer-benchmark`).*
+- **Anthropic, [Getting the most out of Opus 5.6](https://claude.dev/blog/getting-the-most-out-of-opus-5-6/)**
+  (Addy Osmani, 21 December 2026), a vendor's guide to its own model, with few measured figures:
+  - For work people will see, it advises fresh subagents "that hadn't worked on it" as reviewers and a limit on the rounds,
+    "e.g., 'two rounds max.'"
+  - "Sometimes when running with other agents, Opus 5.6 will stop if an agent objects, even if the objection isn't valid."
+
+  → *reviewers that did not write the change, a cap on review rounds, and every finding checked against the code before it is
+  fixed or allowed to stop a merge.*
 - **Zhang et al., [Rethinking Verification in Agent Harnesses](https://arxiv.org/abs/2610.34577)**
   (arXiv 2610.34577, 25 October 2026):
   - Compared reminders, completion gates and an independent critic across seven open-weight coding
