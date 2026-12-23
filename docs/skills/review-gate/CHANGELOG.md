@@ -2,7 +2,7 @@
 
 ## 8.37.0 (2026-12-23)
 
-- **The stop for a blocker an earlier stopped gate left open says how to go on (`scripts/review-records`; `L-LMHA`):** finish the gate as stopped; for the same cause change the approach, for another cause fix it and open one more gate linked with `prior`, which passes when its look finds no blocker. Why: two tasks took the stop for a ban on merging.
+- **The stop for a blocker an earlier stopped gate left open says how to go on (`scripts/review-records`; `L-LMHA`):** finish the gate as stopped, report it and open no other gate yourself; in an orchestrated run the orchestrator decides, else the owner. It also says how a gate they then allow can pass: linked with `prior`, and finding no blocker of that cause or in that area. Why: two tasks took the stop for a ban on merging.
 - **`record.md`'s example names current models (`references/record.md`; `L-28GC`):** the history of which version used which model is gone; the rules for naming and grouping reviewers stay, as a short list. Why: tasks reread this file many times, and it showed retired reviewers.
 - **Opus is fresh on every first read of a Claude change (`scripts/choose-reviewers`, `references/lineup.md`):** whichever Claude model wrote it, so a round that goes Claude-only midway keeps the running Opus and it is the fresh one the rule asks for. A re-review keeps its agent as before.
 - **A Claude-only round's findings go to the cross reviewer once another family has room, whichever Claude model wrote the change (`scripts/choose-reviewers`, `references/{lineup,reviewer-brief}.md`):** Sonnet's and Opus's alike, in re-reviews and tag replies, like the findings of the reviewers that never re-review. The script and both documents say it in the same words.
