@@ -105,13 +105,17 @@ cua's daemon stops a machine with no Space in it at its five-minute check, so a 
 **What fills it:** two makers, each with its own switch. Turning one off leaves the other.
 
 - **The automatic pool.** With `pool.auto` on (the default), cua prepares images so a new Linux Space opens at once, and makes them again each time the base image updates, which can be several times a day; the old ones stay while the cleanup can't see them. `cua config set pool.auto off` turns it off, but cua's daemon was seen to keep the value it started with, so nothing changes until the daemon starts again. `cua config list` shows the saved value and where it comes from, not the one the daemon uses, and `cua config unset pool.auto` brings the default back.
-- **Cua Spaces' [Warm start](https://cua.ai/docs/spaces/guides/warm-start)** (read on 2026-12-23) keeps one hidden Linux Space ready whatever `pool.auto` says, with a saved copy of about 5.7 GB. It is always on and has no setting: only `CUA_WARM_START=0` in the daemon's own environment turns it off, which cua calls an emergency override. It gives the waiting Space back after 30 minutes without a new one, so the disk space, not the Space, is what stays.
+- **Cua Spaces' [Warm start](https://cua.ai/docs/spaces/guides/warm-start)** (read on 2026-12-23) keeps one hidden Linux Space ready whatever `pool.auto` says, with a saved copy of about 5.7 GB. It is always on and has no setting: only `CUA_WARM_START=0` in the daemon's own environment turns it off, which cua calls an emergency override. It gives the waiting Space back after 30 minutes without a new one, so the saved copy, not the Space, is what stays and what to look for.
 
-The cost of turning off either: the next Linux Space takes a minute or two to start. The daemon serves every Space and starts with Cua Spaces, so restart it only with no Space running (`cua sb ls`) and with the owner's yes; else the change waits for the next start. Record "not confirmed" until the daemon started after the change, a new base image has come since (their usual trigger: the newest one listed is from after the change), and a round after that finds no image and no hidden Space made since the change (`cua cache ls`, `cua sb ls`). With no new base image yet, finding nothing new shows nothing.
+The cost of turning off either: the next Linux Space takes a minute or two to start. The daemon serves every Space and starts with Cua Spaces, so restart it only with no Space running (`cua sb ls`) and with the owner's yes; else the change waits for the next start. Record "not confirmed" until all three hold, counting from when the daemon started with the new value, not from when you saved it:
+
+1. The daemon has started since you saved the change.
+2. A new base image has come since that start: it is their usual trigger, and one listed in `cua cache ls` with a later date is expected, not a sign that something is still on. Without one, finding nothing new shows nothing.
+3. A round after that finds, in `cua cache ls`, no prepared image and no saved copy of Warm start's made since that start. Older ones only wait to be cleared. No hidden Space in `cua sb ls` proves nothing, because it goes away by itself after 30 minutes.
 
 Turning off only one of the two can confirm only that one's part:
-- **Only the pool:** that no prepared images gather any more. Warm start still keeps its hidden Space and saved copy, so the entry says "Warm start left on", and one of each is expected. An image you can't place as either's keeps the entry "not confirmed".
-- **Only Warm start:** that no hidden Space comes back. The pool still makes images again with each new base image, so the disk goes on filling, and the entry says "pool left on".
+- **Only the pool:** that no prepared image was made since that start. Warm start still makes its saved copy, so the entry says "Warm start left on", and one new copy is expected. An image you can't place as either's keeps the entry "not confirmed".
+- **Only Warm start:** that no saved copy was made since that start. The pool still makes images again with each new base image, so the disk goes on filling, and the entry says "pool left on".
 
 ## Editor extensions
 

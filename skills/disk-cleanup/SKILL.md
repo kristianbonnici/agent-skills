@@ -2,7 +2,7 @@
 name: disk-cleanup
 description: Find what is wasting disk space on the owner's Mac and clear only what the owner picks. Measure with a read-only scan, sort each find into leftover, rebuildable, old version or the owner's own work, prove it is unused, and report sizes and what would be lost. Remember the owner's decisions in private state, per computer, so later rounds show only what's new. Never deletes anything the owner didn't choose in the conversation, and a scheduled run only reports. Use on its schedule, and when the user asks to free up disk space, find what's taking up space, clean up leftovers or caches, or do another cleanup round.
 metadata:
-  version: 2.1.1
+  version: 2.2.0
 ---
 
 # Disk Cleanup
@@ -91,7 +91,7 @@ Do these in order for each chosen item:
 3. **Use the tool's own way when it has one and it removes only what the owner chose** (`uv cache clean`, `brew cleanup`, `ollama rm`). If they chose part of what a command would clear, remove just that part. See [references/macos.md](references/macos.md).
 4. **Keep the parts that matter.** Write-ups stay when a working folder goes; the version in use stays when old ones go. Unload a LaunchAgent (`launchctl bootout`) before removing it.
 5. **Give a virtual disk's space back.** Clearing inside one can leave its file on the Mac as big as before: follow that tool's row in [references/macos.md](references/macos.md), and stop the machine if you started it.
-6. **Stop the source only if the owner chose that.** "Clear it" alone changes no setting, and "stop it" alone clears nothing: then do only steps 1 and 6. Note the old value first. **Reading the new one back isn't proof:** a service that was already running may keep the old value. Nor is a quiet while. A source counts as stopped only once the running service has the new value, **its usual trigger has come since** (what normally makes it act: a new base image, its schedule, the app's start), and a look after that finds nothing new. Restart the service when that disturbs nothing (ask when it might), or say the change waits for its next start. Until all three hold, report and record it as "not confirmed", with the trigger to wait for and what to look for. When a kind of waste has several makers and the owner stops only some, say what is left on, and confirm only what the stopped ones made.
+6. **Stop the source only if the owner chose that.** "Clear it" alone changes no setting, and "stop it" alone clears nothing: then do only steps 1 and 6. Note the old value first. **Reading the new one back isn't proof:** a service that was already running may keep the old value. Nor is a quiet while. A source counts as stopped only once the running service has the new value, **its usual trigger has come after that**, not just after you saved it (what normally makes it act: a new base image, its schedule, the app's start), and a look after that finds nothing new. Restart the service when that disturbs nothing (ask when it might), or say the change waits for its next start. Until all three hold, report and record it as "not confirmed", with the trigger to wait for and what to look for. When a kind of waste has several makers and the owner stops only some, say what is left on, and confirm only what the stopped ones made.
 7. **Check it worked, on the Mac:** the folder is gone, or the folder or disk file is smaller (`du -k`), not just that the command returned or what the tool says it freed.
 
 Name each path exactly, and quote it. Never build a deletion from a variable that could be empty, or from a broad pattern.

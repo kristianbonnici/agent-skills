@@ -1,10 +1,10 @@
 # disk-cleanup changelog
 
-## 2.1.1 (2026-12-23)
+## 2.2.0 (2026-12-23)
 
-- **A source counts as stopped only when the running service has the new value, its usual trigger has come since, and a look after that finds nothing new (`SKILL.md` §6 step 6 and §7's Cleared entry; `L-FBLZ`):** reading a setting back shows what is saved, not what a service already running uses, and a quiet while may only mean the source had nothing to do. Until then the record says "not confirmed", with the trigger to wait for and what to look for.
+- **A source counts as stopped only when the running service has the new value, its usual trigger has come after that, and a look after the trigger finds nothing new (`SKILL.md` §6 step 6 and §7's Cleared entry; `L-FBLZ`):** reading a setting back shows what is saved, not what a service already running uses, and a quiet while may only mean the source had nothing to do. Until then the record says "not confirmed", with the trigger to wait for and what to look for.
 - **Every round settles the "not confirmed" entries (`SKILL.md` §3 and §7):** each becomes stopped or not stopped, or stays with what is still missing. A scheduled run only reports it. Why: a round turned off a tool's setting, read it back and reported the source stopped; the tool's daemon, up for days, kept the old value and made new images twice in the next hours.
-- **cua's Linux machine has two makers, not one (`references/macos.md`):** the automatic pool (`pool.auto`, seen to take effect only when cua's daemon starts) and Cua Spaces' Warm start, which is always on and has no setting. The claim that `pool.auto off` stops the filling was wrong: after a restart with it off, a warm Space still came back. Both are judged only after a new base image has come, and turning off only one can confirm only that one's part.
+- **cua's Linux machine has two makers, not one (`references/macos.md`):** the automatic pool (`pool.auto`, seen to take effect only when cua's daemon starts) and Cua Spaces' Warm start, which is always on and has no setting. The claim that `pool.auto off` stops the filling was wrong: after a restart with it off, a warm Space still came back. Both are judged only after a new base image has come since the daemon started with the new value. That image is expected; what must not have been made since are prepared images (the pool) and the saved copy of about 5.7 GB (Warm start). Its hidden Space goes away after 30 minutes, so its absence proves nothing. Turning off only one can confirm only that one's part.
 - Not reviewed yet.
 
 ## 2.1.0 (2026-12-23)
