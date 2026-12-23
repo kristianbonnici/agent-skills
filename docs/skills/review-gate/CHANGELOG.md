@@ -1,5 +1,15 @@
 # review-gate changelog
 
+## 8.37.0 (2026-12-23)
+
+- **`check-merge` refuses code no reviewer read (`scripts/review-records`, `SKILL.md` §5–6, `references/{record,lineup}.md`; `L-RY76`):** with `--repo <worktree> --onto <branch>` it compares, file by file, what would merge with what the gate's rounds and looks read, up to the record's new `reviewed_head`, and refuses (`unreviewed`) naming the commits that changed code after it. A clean rebase, squash or merge passes; Markdown, tests and generated files don't count. The way out is one rebase look at those commits. From the same commits it now tells a scoped `prior`-linked gate from a whole-diff one, so a linked whole-diff gate that only Sonnet read no longer passes as a scoped look. Without the two options, or on a record from before this version, it says in a note what it couldn't check. Why: `head` was the author's word, and eight passed gates had later commits nobody reviewed; one of them brought a defect to main.
+- **The stop for a blocker an earlier stopped gate left open says how to go on (`scripts/review-records`; `L-LMHA`):** finish the gate as stopped; for the same cause change the approach, for another cause fix it and open one more gate linked with `prior`, which passes when its look finds no blocker. Why: two tasks took the stop for a ban on merging.
+- **`record.md`'s example names current models (`references/record.md`; `L-28GC`):** the history of which version used which model is gone; the rules for naming and grouping reviewers stay, as a short list. Why: tasks reread this file many times, and it showed retired reviewers.
+- **Opus is fresh on every first read of a Claude change (`scripts/choose-reviewers`, `references/lineup.md`):** whichever Claude model wrote it, so a round that goes Claude-only midway keeps the running Opus and it is the fresh one the rule asks for. A re-review keeps its agent as before.
+- **Later looks say who takes the findings of a reviewer they don't list (`scripts/choose-reviewers`, `references/{lineup,reviewer-brief}.md`):** the cross reviewer, in re-reviews and tag replies alike, a Claude-only round's Opus included once another family has room.
+- **A free-order model's tier is read from its slug or host too (`scripts/review-records`):** `opencode-go/glm-5.3-flash`, `GLM-5.3 Flash (OpenCode Go)` and `opencode/glm-5.3-flash-free` under `skipped` count as the Go or free place they name, so `check-merge` no longer asks for a model the record already explains. Names in the tables don't change.
+- Not reviewed yet.
+
 ## 8.36.0 (2026-12-23)
 
 - **A Claude change that no other family is left to review is reviewed by Claude alone instead of stopping (`scripts/choose-reviewers`, `SKILL.md` §2, `references/lineup.md`):**

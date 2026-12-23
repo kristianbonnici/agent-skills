@@ -21,7 +21,7 @@ Add each finding as you settle it, and finish the file before you write the Revi
 
 ```json
 {
-  "gate": "8.36.0",
+  "gate": "8.37.0",
   "date": "2026-11-14",
   "repository": "notes-app",
   "reviewed_head": "b81d7e4",
