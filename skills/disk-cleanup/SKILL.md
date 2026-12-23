@@ -56,6 +56,8 @@ Anything the scan was refused is unknown, not empty. Say so in the report.
 
 **Skip what's kept:** anything this computer's section or the shared one says to keep, unless it changed a lot since.
 
+**Settle what was left "not confirmed".** Every round checks each such entry in this computer's Cleared list against section 6, step 6: it becomes `stopped`, or `not stopped` with the new find as an item, or stays with what is still missing. The report says which. A scheduled run writes nothing down.
+
 **Waste that comes back needs its source stopped, not another round.** For each find, look in this computer's Cleared list and the shared section for the same tool or the same kind of waste, wherever it lay then: it can return in another folder or disk. If it's there, or if several generations of one thing sit side by side, find **everything** that makes them (one switch off may leave a second maker): the tool's settings, its own cleanup and why that didn't catch it, a schedule, or another skill. Then put the source fix into that item: the exact setting or change, and what it costs. If you can't find the source, say so in the item. A plain cache that is meant to refill is not this: one cleared before is worth offering again only from 5 GB, and if it's worth the rebuild.
 
 ## 4. Prove it's unused
@@ -89,7 +91,7 @@ Do these in order for each chosen item:
 3. **Use the tool's own way when it has one and it removes only what the owner chose** (`uv cache clean`, `brew cleanup`, `ollama rm`). If they chose part of what a command would clear, remove just that part. See [references/macos.md](references/macos.md).
 4. **Keep the parts that matter.** Write-ups stay when a working folder goes; the version in use stays when old ones go. Unload a LaunchAgent (`launchctl bootout`) before removing it.
 5. **Give a virtual disk's space back.** Clearing inside one can leave its file on the Mac as big as before: follow that tool's row in [references/macos.md](references/macos.md), and stop the machine if you started it.
-6. **Stop the source only if the owner chose that.** "Clear it" alone changes no setting, and "stop it" alone clears nothing: then do only steps 1 and 6. Note the old value first. **Reading the new one back isn't proof:** a service that was already running may keep the old value. A source counts as stopped only once the running service has the new value and a later look finds nothing new. Restart the service when that disturbs nothing (ask when it might), or say the change waits for its next start. Until both hold, report and record it as "not confirmed", with what to look for next time.
+6. **Stop the source only if the owner chose that.** "Clear it" alone changes no setting, and "stop it" alone clears nothing: then do only steps 1 and 6. Note the old value first. **Reading the new one back isn't proof:** a service that was already running may keep the old value. Nor is a quiet while. A source counts as stopped only once the running service has the new value, **its usual trigger has come since** (what normally makes it act: a new base image, its schedule, the app's start), and a look after that finds nothing new. Restart the service when that disturbs nothing (ask when it might), or say the change waits for its next start. Until all three hold, report and record it as "not confirmed", with the trigger to wait for and what to look for. When a kind of waste has several makers and the owner stops only some, say what is left on, and confirm only what the stopped ones made.
 7. **Check it worked, on the Mac:** the folder is gone, or the folder or disk file is smaller (`du -k`), not just that the command returned or what the tool says it freed.
 
 Name each path exactly, and quote it. Never build a deletion from a variable that could be empty, or from a broad pattern.
@@ -104,7 +106,7 @@ Name each path exactly, and quote it. Never build a deletion from a variable tha
   - with a plain file in the state folder and one in the repository too: the repository's holds other computers' decisions, so never replace it. Leave both files as they are and tell the owner, who decides how to bring this computer's entries in.
 
   Bootstrap won't replace a real file with its link. With no such repository, a plain file in the state folder is right.
-- **Update `decisions.md`,** on every round the owner decided anything: run `scripts/decisions init` first, which creates the file or adds this computer's section and changes nothing else, then edit the file `realpath` names (never the link) in the form below, newest first in each list. Paths start with `~`. Write only in this computer's section, and in `## Every machine` only a rule the owner said holds for every computer.
+- **Update `decisions.md`,** on every round the owner decided anything or a "not confirmed" entry was settled: run `scripts/decisions init` first, which creates the file or adds this computer's section and changes nothing else, then edit the file `realpath` names (never the link) in the form below, newest first in each list. Paths start with `~`. Write only in this computer's section, and in `## Every machine` only a rule the owner said holds for every computer.
 
   ```markdown
   # disk-cleanup decisions
@@ -121,7 +123,7 @@ Name each path exactly, and quote it. Never build a deletion from a variable tha
   - `<path>` (<date>): <what's waiting on the owner>
 
   ### Cleared
-  - `<path>` (<date>): <what it was, about how much it freed>. Made by: <tool and setting, schedule or skill>; <stopped: what was changed | not confirmed: what was changed, in effect from when, what to look for | not stopped: why | refills by design>.
+  - `<path>` (<date>): <what it was, about how much it freed>. Made by: <tool and setting, schedule or skill>; <stopped: what was changed | not confirmed: what was changed, in effect from when, the trigger to wait for, what to look for | not stopped: why | refills by design>.
   ```
 
   Whatever the owner saw and declined goes under Keep. Something they haven't answered yet goes under Undecided. A Cleared entry always says what makes the waste and whether that was stopped, or "source not found", so a later round can tell a source that was left on from a fix that didn't hold. A source stopped without clearing gets the same entry, with "nothing cleared".
