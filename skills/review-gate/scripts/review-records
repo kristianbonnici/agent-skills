@@ -1435,18 +1435,47 @@ def load_prior_blockers(record, folder, check_files=False, strict=False):
     return prior_blockers, prior_recurrence, prior_areas, problems
 
 
-def known_links(record, last_round):
-    """(finding ID -> its chain's root, finding ID -> its area) as the entries of the rounds up to last_round have them."""
-    parent, area_of = {}, {}
-    for finding in record["findings"]:
-        if finding["round"] > last_round:
-            continue
-        area = normalize_area(finding["area"])[0] if "area" in finding else None
-        if area is not None:
-            area_of[finding["id"]] = area
-        if "recurrence_of" in finding and finding["recurrence_of"] != finding["id"]:
-            parent.setdefault(finding["id"], finding["recurrence_of"])
-    return resolve_recurrence_graph(parent)[0], area_of
+class KnownSoFar:
+    """What the entries up to one round say of the blockers found so far: which share a recurrence_of chain, and which
+    an area. Rounds are added in order, each entry read once, so a long record stays quick."""
+
+    def __init__(self, record):
+        self.entries, self.next = sorted(record["findings"], key=lambda finding: finding["round"]), 0
+        self.parent, self.linked, self.area_of = {}, set(), {}
+        self.earlier, self.by_chain, self.by_area = set(), {}, {}
+
+    def chain(self, fid):
+        top = fid
+        while self.parent.get(top, top) != top:
+            top = self.parent[top]
+        while self.parent.get(fid, fid) != top:
+            self.parent[fid], fid = top, self.parent.get(fid, fid)
+        return top
+
+    def read_up_to(self, last_round):
+        while self.next < len(self.entries) and self.entries[self.next]["round"] <= last_round:
+            finding, self.next = self.entries[self.next], self.next + 1
+            fid = finding["id"]
+            area = normalize_area(finding["area"])[0] if "area" in finding else None
+            if area is not None and fid not in self.area_of:
+                self.area_of[fid] = area
+                if fid in self.earlier:
+                    self.by_area.setdefault(area, set()).add(fid)
+            if "recurrence_of" in finding and fid not in self.linked:
+                self.linked.add(fid)
+                mine, other = self.chain(fid), self.chain(finding["recurrence_of"])
+                if mine != other:
+                    self.parent[mine] = other
+                    small, large = sorted((self.by_chain.pop(mine, set()), self.by_chain.pop(other, set())), key=len)
+                    large |= small
+                    self.by_chain[other] = large
+
+    def add_blockers(self, fids):
+        for fid in fids:
+            self.earlier.add(fid)
+            self.by_chain.setdefault(self.chain(fid), set()).add(fid)
+            if fid in self.area_of:
+                self.by_area.setdefault(self.area_of[fid], set()).add(fid)
 
 
 def returning_blockers(record, blockers_by_round, asks_choice):
@@ -1454,11 +1483,12 @@ def returning_blockers(record, blockers_by_round, asks_choice):
 
     A blocker comes back when an earlier pass had a blocker of its finding ID or recurrence_of chain, or
     another one in its area: the fix settled the case reported and not what causes it. Each round is judged
-    only by what was recorded up to it (known_links): a link that a later round adds never makes an
-    earlier round's blocker a return that check-next couldn't have asked about then. Each has the earlier blockers' IDs ("from"), what matched ("by": "finding" or "area"), and the author's "choice"
-    and "rule" (None while the record has none, or when its version doesn't ask for one). "other cause"
-    doesn't answer for the same finding or its recurrence: there it counts as no choice, and is kept in
-    "not_counted" for the messages to name.
+    only by what was recorded up to it (KnownSoFar): a link that a later round adds never makes an
+    earlier round's blocker a return that check-next couldn't have asked about then. Each has the earlier
+    blockers' IDs ("from"), what matched ("by": "finding" or "area"), and the author's "choice" and "rule"
+    (None while the record has none, or when its version doesn't ask for one). "other cause" doesn't answer
+    for the same finding or its recurrence: there it counts as no choice, and is kept in "not_counted" for
+    the messages to name.
     """
     said = {}
     for finding in record["findings"] if asks_choice else ():
@@ -1467,13 +1497,12 @@ def returning_blockers(record, blockers_by_round, asks_choice):
             entry["rule"] = entry["rule"] or finding.get("rule")
             if finding["choice"] == "other cause":
                 entry["why"] = entry["why"] or finding["why"]
-    back, earlier = [], set()
+    back, known = [], KnownSoFar(record)
     for r in sorted(blockers_by_round):
-        roots, area_of = known_links(record, r)
+        known.read_up_to(r)
         for fid in sorted(blockers_by_round[r]):
-            area = area_of.get(fid)
-            same = {e for e in earlier if roots.get(e, e) == roots.get(fid, fid)}
-            near = {e for e in earlier if area is not None and area_of.get(e) == area}
+            area = known.area_of.get(fid)
+            same, near = known.by_chain.get(known.chain(fid)), known.by_area.get(area)
             if same or near:
                 none = {"choice": None, "rule": None, "why": None, "not_counted": None}
                 chosen = {**none, **said.get((fid, r), {})}
@@ -1481,7 +1510,7 @@ def returning_blockers(record, blockers_by_round, asks_choice):
                     chosen = {**none, "not_counted": chosen["choice"]}
                 back.append({"id": fid, "round": r, "by": "finding" if same else "area",
                              "from": sorted(same or near), "area": area, **chosen})
-        earlier |= blockers_by_round[r]
+        known.add_blockers(blockers_by_round[r])
     return back
 
 
