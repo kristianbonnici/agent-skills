@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Take turns at shared resources (the real screen, the GPU, a device) during a run.
 
-Copy this script into <run directory>/bin/ and describe the resources in
-<run directory>/leases.json, for example:
+Run "<skill folder>/scripts/lease setup <run directory>" once, which writes <run directory>/bin/lease, and
+describe the resources in <run directory>/leases.json, for example:
 
   {"screen": {"slots": 1, "max_minutes": 15, "wait_minutes": 45}, "gpu": {"slots": 2, "max_minutes": 30}}
 
@@ -12,6 +12,13 @@ Usage:
   lease run <resource> --owner <task ID> [--all] [--minutes N] [--wait-minutes W] -- <command...>
   lease check <resource> --owner <task ID>
   lease status
+  lease setup <run directory> [--copy]     (from the skill's folder; "setup - --copy" prints the copy)
+
+"setup" writes <run directory>/bin/lease, the command tasks use: a small wrapper that calls the installed
+script with that run folder, so a fix reaches runs already under way. It takes an older copy's place (the
+leases in locks/ stay), and refuses to replace a file that isn't lease's. When the skill's folder is gone, the
+wrapper looks for the script where the hosts keep skills. --copy writes the whole script instead, marked with
+its version, only for a computer without the skill: a copy stays as it was made.
 
   --all       take every slot of the resource (for example the whole GPU for a timing run); refused on
               the cpu, which the run's tasks share by slots, unless its "all_ok" is true in leases.json
@@ -21,7 +28,8 @@ Usage:
               stderr); acquiring again with the same owner renews it, and a forgotten lease frees
               itself when it expires
   --wait-minutes  how long to wait for a turn (default: the resource's wait_minutes, else 30)
-  --run       the run directory (default: the folder above this script's folder, or $LEASE_RUN_DIR)
+  --run       the run directory (default: for <run directory>/bin/lease, that one; else $LEASE_RUN_DIR, or the
+              folder above this script's folder)
 
 Turns are first come, first served for each resource. A waiter that stops asking for 15 seconds
 loses its place. "run" holds the lease only while the command runs. It starts the command in a
@@ -76,7 +84,8 @@ Only the first acquire waits for the owner: a renewal, and a "run" command once 
 look again. So during its turn the holder runs "check" between steps; check says the owner is back
 once the idle time drops under the resource's "owner_back_seconds" (default 30). Any input counts,
 so the holder checks at a point where it has posted no events of its own for that long. On a
-nonzero exit, stop at the next safe point, release, and acquire again later. "status" reports held
+nonzero exit, stop at the next safe point, release, and acquire again later. "status" reports the script that
+runs ("script": its path, its version, and whether it is a copy), held
 leases, waiting owners, effective per-resource config (slots, capacity, jobs, max_minutes,
 turn_minutes, wait_minutes), per-resource queue depth and oldest waiter age, and the owner's state
 when a resource needs it. For resource "vm", state.json keeps a bounded "vm_history" (recent
@@ -112,11 +121,14 @@ import plistlib
 import re
 import shutil
 import stat
+import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
+COPIED_VERSION = None   # "setup --copy" writes the skill's version here, in the copy only
 DEFAULT_MINUTES = 20.0
 DEFAULT_WAIT_MINUTES = 30.0
 FORGET_WAITER_SECONDS = 15
@@ -352,6 +364,84 @@ def run_dir(arg: str | None) -> str:
     if os.environ.get("LEASE_RUN_DIR"):
         return os.path.realpath(os.environ["LEASE_RUN_DIR"])
     return os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # the copy's run folder, not a link's target
+
+
+SKILL = "long-horizon-orchestrator"
+# Where the hosts keep skills, for a wrapper whose own path is gone (a removed worktree, a skill taken from one host).
+SKILL_HOMES = ("$HOME/.claude/skills", "$HOME/.agents/skills", "$HOME/.codex/skills")
+WRAPPER_MARK = "# Written by lease setup"
+WRAPPER = """#!/bin/sh
+{mark}: calls the installed script for this run folder. Not a copy, so it never goes stale.
+run=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit 69
+for script in {places}; do
+  [ -x "$script" ] || continue
+  case "${{1:-}}" in
+    acquire|release|run|check|status) action=$1; shift; exec "$script" "$action" --run "$run" "$@" ;;
+    *) exec "$script" --run "$run" "$@" ;;
+  esac
+done
+echo "lease: the {skill} skill isn't installed where this run found it; run <skill folder>/scripts/lease setup $run" >&2
+exit 69
+"""
+
+
+def script_info() -> dict:
+    """The script that runs: its path, its version (the skill's, or the one its copy was marked with), and whether
+    it is a copy outside the skill's folder. A copy made by hand has no version: "unknown"."""
+    path = os.path.abspath(__file__)
+    try:
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(path))), "SKILL.md"), encoding="utf-8") as fh:
+            head = fh.read(20_000)
+    except (OSError, ValueError):
+        head = ""
+    found = re.search(r"^  version: (\S+)$", head, re.M) if re.search(rf"^name: {SKILL}$", head, re.M) else None
+    return {"path": path, "version": found.group(1) if found else COPIED_VERSION or "unknown", "copy": not found}
+
+
+def setup(folder: str, copy: bool) -> int:
+    """Writes <folder>/bin/lease: the wrapper, or with copy the script itself with its version in it (folder "-":
+    printed, for another computer)."""
+    here = script_info()
+    if here["copy"]:
+        print(f"lease: setup runs from the skill's own folder, not from a copy ({here['path']})", file=sys.stderr)
+        return 2
+    if copy:
+        with open(here["path"], encoding="utf-8") as fh:
+            text = fh.read().replace("\nCOPIED_VERSION = None ", f"\nCOPIED_VERSION = {here['version']!r} ", 1)
+    else:
+        places = " ".join([shlex.quote(here["path"])] + [f'"{home}/{SKILL}/scripts/lease"' for home in SKILL_HOMES])
+        text = WRAPPER.format(mark=WRAPPER_MARK, places=places, skill=SKILL)
+    if folder == "-":
+        if not copy:
+            print("lease: a wrapper is for this computer: give its run directory, or --copy", file=sys.stderr)
+            return 2
+        sys.stdout.write(text)
+        return 0
+    target = os.path.join(os.path.abspath(folder), "bin", "lease")
+    was = ""
+    if os.path.lexists(target):
+        try:
+            with open(target, encoding="utf-8") as fh:
+                old = fh.read()
+        except (OSError, ValueError):
+            old = ""
+        if WRAPPER_MARK not in old[:200] and '"""Take turns at shared resources' not in old[:200] and not os.path.islink(target):
+            print(f"lease: {target} isn't lease's: move it away first", file=sys.stderr)
+            return 2
+        was = " (it was a copy)" if WRAPPER_MARK not in old[:200] else ""
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    fd, temp = tempfile.mkstemp(prefix=".lease.", dir=os.path.dirname(target))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(temp, 0o755)
+        os.replace(temp, target)   # whole at every moment: a task may be calling it
+    except OSError:
+        os.unlink(temp)
+        raise
+    print(f"lease: {target} is a copy of {here['version']}" if copy else
+          f"lease: {target} calls {here['path']}, now {here['version']}{was}")
+    return 0
 
 
 class Leases:
@@ -921,18 +1011,29 @@ def command(argv: list[str], usage: int) -> int:
             self.exit(usage, f"{self.prog}: error: {message}\n")
 
     parser = Parser(prog="lease", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=["acquire", "release", "run", "check", "status"])
+    parser.add_argument("action", choices=["acquire", "release", "run", "check", "status", "setup"])
     parser.add_argument("resource", nargs="?")
     parser.add_argument("--owner")
     parser.add_argument("--all", action="store_true", dest="take_all")
     parser.add_argument("--minutes", type=float, default=None)
     parser.add_argument("--wait-minutes", type=float)
     parser.add_argument("--run")
+    parser.add_argument("--copy", action="store_true")
     args = parser.parse_args(argv)
+    if args.copy and args.action != "setup":
+        parser.error("--copy goes with setup")
+    if args.action == "setup":
+        if not args.resource:
+            parser.error("setup needs the run directory")
+        try:
+            return setup(args.resource, args.copy)
+        except OSError as error:
+            print(f"lease: can't write bin/lease: {error}", file=sys.stderr)
+            return 2
 
     leases = Leases(run_dir(args.run))
     if args.action == "status":
-        report = leases.status()
+        report = {"script": script_info(), **leases.status()}
         if any(leases.owner_away_seconds(name) > 0 for name in leases.config):
             try:
                 owner = Owner()
