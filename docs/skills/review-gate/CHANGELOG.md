@@ -9,6 +9,12 @@
 - **Later looks say who takes the findings of a reviewer they don't list (`scripts/choose-reviewers`, `references/{lineup,reviewer-brief}.md`):** the cross reviewer, in re-reviews and tag replies alike, a Claude-only round's Opus included once another family has room.
 - **Claude Opus 5.6 reads the whole diff first at `high`, not `xhigh` (`scripts/choose-reviewers`, `references/{lineup,launching,record}.md`; `L-84RV`):** in round 1 and whole-diff fresh looks at every level. Later looks, visual looks, Deep second opinions and Standard's and Deep's Claude-only pair keep `xhigh`; an Opus already running when a round goes Claude-only keeps its level. Sonnet doesn't change. Why: over two passes of `reviewer-benchmark` Set 1.14, `xhigh` found no more (+1.8 of 269 defects, 95% interval −6.5 to +10; blockers level) for about 1.5 times the minutes ([evidence.md](evidence.md#opus-56-at-high-on-first-reads-of-the-whole-diff-2026-12-23)).
 - **A free-order model's tier is read from its slug or host too (`scripts/review-records`):** `opencode-go/glm-5.3-flash`, `GLM-5.3 Flash (OpenCode Go)` and `opencode/glm-5.3-flash-free` under `skipped` count as the Go or free place they name, so `check-merge` no longer asks for a model the record already explains. Names in the tables don't change.
+- **A trial: a blocker that comes back changes the approach, not only the code (`scripts/review-records`, `SKILL.md` §5, `references/{record,reviewer-brief}.md`, `long-horizon-orchestrator`'s `references/integration.md`):**
+  - When a blocker returns in round 2 or later (the same finding, its recurrence, or another blocker in its area), `check-next` prints `CHOOSE` and starts no round until the record has the author's `choice`: `accept` (build to the reviewer's rule, kept in `rule`), `cut` (take the part out) or `dispute` (the gate stops at once for the owner or orchestrator). The next round is judged against it.
+  - A re-review that reports "not fixed", a recurrence or the same cause again also states the rule a fix must meet and the sibling cases. "One returning narrower is progress" is gone.
+  - `totals` gives the stop rate of these gates by choice. Records from before this version need no choice and count as `none`.
+  - Why: of the first gates of a change since 10 December, 44% stopped where a blocker came back in round 2, and 5% where none did ([evidence.md](evidence.md#a-blocker-that-comes-back-2026-12-23)).
+  - The trial ends after 30 gates with a choice: keep it only if fewer than about 40% of them stop.
 - Not reviewed yet.
 
 ## 8.36.0 (2026-12-23)

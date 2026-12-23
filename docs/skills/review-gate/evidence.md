@@ -983,6 +983,24 @@ Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers
 
 → *review-gate 8.37.0 (owner, 2026-12-23; replaces "`xhigh` on every look" above).*
 
+## A blocker that comes back (2026-12-23)
+
+- **What stops gates is a blocker that returns, not the number of blockers.** From the owner's own records of 10 to 23
+  December: 293 first gates (no `prior`) with a `review.json`, of which 65 stopped. A blocker came back in round 2 in 128
+  of them, and 56 of those stopped (44%); in the other 165, 9 did (5%).
+
+  | In round 2 | Gates | Stopped |
+  | --- | --- | --- |
+  | The same finding or its recurrence came back | 107 | 50 (47%) |
+  | Only another blocker in the same area | 21 | 6 (29%) |
+  | Nothing came back | 165 | 9 (5%) |
+
+- **Limits:** one owner's projects and two weeks. A return may mark a hard change rather than cause the stop, so the
+  table shows where to act, not that a choice will help. No gate has made one yet.
+→ *review-gate 8.37.0, a trial: `check-next` asks for the author's `choice` before the next round. Its end is 30 gates
+with a choice (a gate with a return has 3.7 such blockers on average, so 30 blockers would be about 8 gates). Keep it
+only if fewer than about 40% of them stop; `review-records totals` counts both.*
+
 ## Claude alone as the last resort of a Claude change (2026-12-23)
 
 When Codex, Gemini and the free pool are all out, the gate used to stop, and a run whose tasks Claude writes stood still until a quota reset. The owner decided that Claude then reviews alone. `reviewer-benchmark` Set 1.13 (30 known blockers, 256 known defects) shows what the pair finds together against the pairs with a second family:

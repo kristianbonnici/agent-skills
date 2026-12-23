@@ -53,11 +53,14 @@ look) has at least one blocker, blocker counts are still converging under the 5-
 than two non-decreasing numbered rounds after round 1 overall and per area, no finding ID or
 recurrence_of chain appearing as a blocker in 3 consecutive numbered rounds, and no blocker recurring
 from a prior stopped gate by recurrence_of or open-blocker area), no rebase-look, ambiguous-look, or non-visual named-look blocker (such
-as "second opinion") is present, no non-blocker cap breach is present (from review-gate 8.23.0
+as "second opinion") is present, no blocker has the author's "choice" "dispute", no non-blocker cap breach is present (from review-gate 8.23.0
 that includes more than 3 distinct follow-ups fixed in round 1), and, from review-gate 8.30.0, no
 blind-independence violation is present (check-merge's own check, so a leak is caught in the round it
 happened and costs that one reviewer); prints "STOP [<class>]: ..."
-(exit 1) otherwise. With --json, prints the structured verdict and diagnostics with the same exit
+(exit 1) otherwise. From review-gate 8.37.0, a record with no stop but with a blocker that came back in
+round 2 or later (the same finding ID or recurrence_of chain, or another blocker in an earlier
+blocker's area) and no "choice" of the author's on it prints "CHOOSE [returning-blocker]: ..." (exit 1):
+no round starts until the record says "accept", "cut" or "dispute"; the gate itself goes on. With --json, prints the structured verdict and diagnostics with the same exit
 codes. Exits 64 on a missing, unreadable, or invalid record.
 
 check-merge: strict merge-admission check on a finalized <record folder>/review.json (with optional
@@ -104,6 +107,8 @@ It prints the gates by level, result and rounds, how many were Claude-only, one 
 tag differed from the reviewer's, and what the reviewers replied where their blocker was tagged
 lower. Reviewers are grouped by model and tier: "Codex GPT-6.1 Terra, high" and "GPT-6.1 Terra,
 high (fresh look)" are one reviewer. A record it can't read is listed and left out, never fatal.
+Gates where a blocker came back in round 2 or later are counted apart, with how many of them
+stopped, by the author's choice ("none" before review-gate 8.37.0).
 --since keeps gates dated that day or later (a record's "date"; a handoff's last change). --json
 prints the same totals as JSON.
 
@@ -120,7 +125,7 @@ records that name none print no hotspots.
 It only reads, git (check-merge's --repo) included. Links are never followed: not inside the folders it reads, and not one given by name,
 with or without a trailing "/" (the folders above a name given are the caller's own path).
 
-Exit 0: done (check-next: OK to proceed; check-merge: PASS, eligible to merge); 1: check-next STOP or check-merge REFUSE; 64: a mistake in the command, or a record that fails its check.
+Exit 0: done (check-next: OK to proceed; check-merge: PASS, eligible to merge); 1: check-next STOP or CHOOSE, or check-merge REFUSE; 64: a mistake in the command, or a record that fails its check.
 """
 
 from collections import deque
@@ -150,16 +155,20 @@ ROUND1_LIMIT_SINCE = (8, 23, 0)  # the first version limiting how many follow-up
 COMPLETENESS_SINCE = (8, 27, 0)  # the first version requiring round_minutes on multi-pass/timed records and area on blockers
 BLIND_SINCE = (8, 30, 0)         # the first version checking blind-independence in table and check-next (always enforced by check-merge)
 CLAUDE_ONLY_SINCE = (8, 36, 0)   # the first version whose table warns about an unsaid or unexplained Claude-only gate (check-merge always refuses it)
+CHOICE_SINCE = (8, 37, 0)        # the first version whose check-next asks for the author's choice on a returning blocker
+# How the author ends a blocker that came back: build to the reviewer's rule, take the part out, or let the owner decide.
+CHOICES = ("accept", "cut", "dispute")
 ROUND1_FOLLOW_UP_LIMIT = 3   # the most distinct follow-ups a gate may fix in-gate in round 1
 NAMED_LOOKS = ("second opinion", "rebase look", "visual look", "reply")
 FINDING_LOOKS = ("visual look", "rebase look", "second opinion")
-STOP_CLASS_PRIORITY = ("blind-independence", "non-convergence", "round-cap", "look", "cap-breach", "zero-blockers", "no-rounds")
+STOP_CLASS_PRIORITY = ("blind-independence", "dispute", "non-convergence", "round-cap", "look", "cap-breach", "zero-blockers", "no-rounds")
 MERGE_REFUSAL_PRIORITY = ("result", "blind-independence", "claude-only", "unreviewed", "non-convergence", "round-cap", "look", "cap-breach", "no-rounds")
-STOPPED_LINE_CLASSES = ("non-convergence", "round-cap", "look", "cap-breach")
+STOPPED_LINE_CLASSES = ("dispute", "non-convergence", "round-cap", "look", "cap-breach")
 MAX_PRIOR_DEPTH = 10
 # How a gate goes on whose blocker repeats a prior stopped gate's, by its cause or only by its area.
 PRIOR_STOP_SUFFIX = ('; finish this gate as "stopped". If the cause is the same, change the approach; if it is another one, fix it '
                      'and open one more gate with "prior" set to this folder, which passes when its look finds no blocker')
+DISPUTE_SUFFIX = '; finish the gate as "stopped" and let the owner or orchestrator decide'
 BRIEF_NAME = re.compile(r"(?:^|[^a-z])(?:briefs?|prompts?)(?:[^a-z]|$)", re.I)
 REPORT_FILE_NAME = re.compile(r"^(?:round|look|reply)-.+\.md$", re.I)
 CAPTURE_IMAGE_EXTS = frozenset({
@@ -295,6 +304,7 @@ def version_policy(record, strict=False):
             "checks_completeness": True,
             "checks_blind": True,
             "checks_claude_only": True,
+            "asks_choice": True,
             "cap_enforced": True,
             "round1_limit": True,
         }
@@ -306,6 +316,7 @@ def version_policy(record, strict=False):
         "checks_completeness": bool(gate_tuple) and gate_tuple >= COMPLETENESS_SINCE,
         "checks_blind": bool(gate_tuple) and gate_tuple >= BLIND_SINCE,
         "checks_claude_only": bool(gate_tuple) and gate_tuple >= CLAUDE_ONLY_SINCE,
+        "asks_choice": bool(gate_tuple) and gate_tuple >= CHOICE_SINCE,
         "cap_enforced": bool(gate_tuple) and gate_tuple >= CAP_SINCE,
         "round1_limit": bool(gate_tuple) and gate_tuple >= ROUND1_LIMIT_SINCE,
     }
@@ -519,6 +530,7 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False, strict=Fals
         problems.append('"findings" isn\'t a list')
         findings = []
     tag_of, area_of, rec_of_map, seen, seen_ids, latest, answers = {}, {}, {}, set(), set(), {}, {}
+    choice_of = {}
     for place, finding in enumerate(findings, 1):
         where = f"finding {place}"
         if not isinstance(finding, dict):
@@ -631,6 +643,20 @@ def shape_problems(record, forbidden_instances=None, mid_gate=False, strict=Fals
             if answers.setdefault(asked_of, finding["reply"]) != finding["reply"]:
                 problems.append(f"{where}: finding {finding['id']} has another reply from the same reviewer in "
                                 f"round {finding['round']}: ask once, and record that one answer")
+        if "choice" in finding:
+            if finding["choice"] not in CHOICES:
+                problems.append(f'{where}: "choice" isn\'t one of {", ".join(CHOICES)}')
+            elif finding["tag"] != "blocker" or finding["round"] < 2:
+                problems.append(f'{where}: "choice" is only for a blocker of yours that came back in round 2 or later')
+            else:
+                if finding["choice"] == "accept" and not text(finding.get("rule")):
+                    problems.append(f'{where}: "rule" is missing, though "choice" is "accept": the rule the fix must meet')
+                if choice_of.setdefault((finding["id"], finding["round"]), finding["choice"]) != finding["choice"]:
+                    problems.append(f"{where}: finding {finding['id']} has two different choices in round {finding['round']}")
+                if finding["choice"] == "dispute" and record.get("result") == "passed":
+                    problems.append(f'{where}: "choice" is "dispute", which ends the gate, and "result" is "passed"')
+        if "rule" in finding and not ("choice" in finding and text(finding["rule"])):
+            problems.append(f'{where}: "rule" is empty or has no "choice" beside it')
     _, cycle_nodes = resolve_recurrence_graph(rec_of_map)
     for fid in sorted(rec_of_map):
         target = rec_of_map[fid]
@@ -1574,6 +1600,34 @@ def load_prior_blockers(record, folder, check_files=False, strict=False):
     return prior_blockers, prior_recurrence, prior_areas, problems
 
 
+def returning_blockers(record, blockers_by_round, area_of_id, chain_root):
+    """The blockers that came back in round 2 or later, one per finding ID and round, in that order.
+
+    A blocker comes back when an earlier pass had a blocker of its finding ID or recurrence_of chain, or
+    another one in its area: the fix settled the case reported and not what causes it. Each has the
+    earlier blockers' IDs ("from"), what matched ("by": "finding" or "area"), and the author's "choice"
+    and "rule" (None while the record has none).
+    """
+    said = {}
+    for finding in record["findings"]:
+        if finding["tag"] == "blocker" and finding.get("choice") in CHOICES:
+            entry = said.setdefault((finding["id"], finding["round"]), {"choice": finding["choice"], "rule": None})
+            entry["rule"] = entry["rule"] or finding.get("rule")
+    back, by_root, by_area = [], {}, {}
+    for r in sorted(blockers_by_round):
+        for fid in sorted(blockers_by_round[r]):
+            same, near = by_root.get(chain_root(fid)), by_area.get(area_of_id.get(fid))
+            if same or near:
+                chosen = said.get((fid, r), {"choice": None, "rule": None})
+                back.append({"id": fid, "round": r, "by": "finding" if same else "area",
+                             "from": sorted(same or near), "area": area_of_id.get(fid), **chosen})
+        for fid in blockers_by_round[r]:
+            by_root.setdefault(chain_root(fid), set()).add(fid)
+            if fid in area_of_id:
+                by_area.setdefault(area_of_id[fid], set()).add(fid)
+    return back
+
+
 def cap_diagnostics(record, prior_blockers=None, strict=False, prior_recurrence=None, prior_areas=None, blind=None):
     """Classify non-blocker cap breaches and whether another numbered round may start.
 
@@ -1584,7 +1638,10 @@ def cap_diagnostics(record, prior_blockers=None, strict=False, prior_recurrence=
         always with strict=True), at most ROUND1_FOLLOW_UP_LIMIT distinct follow-ups there;
       - a numbered round after a prior numbered round with 0 blockers (and no intervening
         unambiguous visual-look blocker) is an extra zero-blocker round;
-      - stops carry a stable stop class (non-convergence, round-cap, look, cap-breach,
+      - a blocker that came back (returning_blockers) needs the author's choice before the next round:
+        "returning" lists them all, "unchosen" those check-next still asks about (from review-gate
+        8.37.0), and a "dispute" stops the gate at once, for the owner or orchestrator;
+      - stops carry a stable stop class (dispute, non-convergence, round-cap, look, cap-breach,
         zero-blockers, no-rounds) when there are no completed rounds yet, when the latest pass has 0
         blockers, when any rebase-look, ambiguous-look, or non-visual named-look blocker (such as
         "second opinion") is recorded in any round (regardless of ordering), when two numbered
@@ -1860,6 +1917,16 @@ def cap_diagnostics(record, prior_blockers=None, strict=False, prior_recurrence=
             if area_prior is not None:
                 prior_area_recurring.append({"id": fid, "area": norm_area, "prior": area_prior})
 
+    passes = {r: set(ids) for r, ids in numbered_blockers.items()}
+    for r, ids in visual_look_blockers.items():
+        passes.setdefault(r, set()).update(ids)
+    returning = returning_blockers(record, passes, area_of_id, chain_root)
+    unchosen = [item for item in returning if item["choice"] is None] if policy["asks_choice"] else []
+    disputed = {}
+    for finding in record["findings"]:
+        if finding.get("choice") == "dispute":
+            disputed.setdefault((finding["id"], finding["round"]), one_line(finding["title"]))
+
     stops = []
 
     def add_stop(stop_class, reason):
@@ -1905,6 +1972,9 @@ def cap_diagnostics(record, prior_blockers=None, strict=False, prior_recurrence=
 
     for reason in blind_independence_reasons(blind) if blind else []:
         add_stop("blind-independence", reason)
+
+    for (fid, r), title in sorted(disputed.items()):
+        add_stop("dispute", f'the author disputes finding #{fid} (round {r}, "{title}")' + DISPUTE_SUFFIX)
 
     if latest_round is None:
         add_stop("no-rounds", "no completed numbered round yet (0 rounds)")
@@ -2021,6 +2091,8 @@ def cap_diagnostics(record, prior_blockers=None, strict=False, prior_recurrence=
         "area_decreasing_streaks": area_decreasing_streaks,
         "prior_recurring": prior_recurring,
         "prior_area_recurring": prior_area_recurring,
+        "returning": returning,
+        "unchosen": unchosen,
         "advisories": advisories,
         "extra_rounds": extra_rounds,
         "extra_rounds_with_blockers": extra_rounds_with_blockers,
@@ -2056,7 +2128,7 @@ def format_cap_breach(diag):
 
 
 def strip_stop_suffix(reason):
-    return reason.removesuffix("; stop instead of launching another numbered round").removesuffix(PRIOR_STOP_SUFFIX)
+    return reason.removesuffix("; stop instead of launching another numbered round").removesuffix(PRIOR_STOP_SUFFIX).removesuffix(DISPUTE_SUFFIX)
 
 
 def format_stopped_cause(record, diag):
@@ -2273,6 +2345,27 @@ def check_merge(folder, forbidden_instances=None, as_json=False, repo=None, onto
     return 0
 
 
+def came_back(item):
+    """One returning blocker in words, for check-next."""
+    earlier = ", ".join(f"#{fid}" for fid in item["from"])
+    if item["by"] == "area":
+        how = f'another blocker in "{one_line(item["area"])}", after {earlier}'
+    else:
+        how = "the same finding again" if item["from"] == [item["id"]] else f"the same cause as {earlier}"
+    return f"#{item['id']} (round {item['round']}): {how}"
+
+
+# What the author is asked when a blocker came back. SKILL.md only points here.
+CHOOSE_TEXT = """A blocker that comes back means the fix met the case reported, not the rule behind it: change the approach,
+not only the code. Give each one, on its entry of that round in review.json, your "choice":
+  "accept"   Build to the reviewer's rule, for every sibling case it names. Copy that rule into "rule"; if the
+             report states none, ask that reviewer for it.
+  "cut"      Take the part out of this change and list it as open.
+  "dispute"  You don't accept the rule, or it costs more than the part is worth. The gate stops here, and the
+             owner or orchestrator decides.
+Then fix, run check-next again, and put each choice and rule in the next round's brief: it is judged against them."""
+
+
 def check_next(folder, as_json=False):
     record, resolved = load_record_folder(folder)
     problems = [record] if isinstance(record, str) else shape_problems(record, mid_gate=True)
@@ -2296,10 +2389,10 @@ def check_next(folder, as_json=False):
         prior_areas=prior_areas,
         blind=blind,
     )
-    stops = diag["stops"]
+    stops, unchosen = diag["stops"], diag["unchosen"]
     if as_json:
         payload = {
-            "decision": "STOP" if stops else "OK",
+            "decision": "STOP" if stops else "CHOOSE" if unchosen else "OK",
             "stop_class": diag["stop_class"],
             "stop_classes": diag["stop_classes"],
             "stops": stops,
@@ -2318,6 +2411,7 @@ def check_next(folder, as_json=False):
             "area_decreasing_streaks": diag["area_decreasing_streaks"],
             "prior_recurring": diag["prior_recurring"],
             "prior_area_recurring": diag["prior_area_recurring"],
+            "returning_blockers": diag["returning"],
             "extra_rounds": [list(t) for t in diag["extra_rounds"]],
             "fixed_follow_ups": diag["fixed_follow_ups"],
             "round1_over": diag["round1_over"],
@@ -2325,7 +2419,7 @@ def check_next(folder, as_json=False):
             "blind_independence": blind_independence_summary(blind),
         }
         print(json.dumps(payload, indent=2, ensure_ascii=False))
-        return 1 if stops else 0
+        return 1 if stops or unchosen else 0
     if stops:
         if len(stops) == 1:
             print(f"STOP [{stops[0]['class']}]: {stops[0]['reason']}.")
@@ -2337,6 +2431,12 @@ def check_next(folder, as_json=False):
             print("Note: void only the citing reviewer's pass and run it again with a fresh agent, in the same round "
                   "(references/record.md, A leaked pass).")
         return 1
+    if unchosen:
+        print("CHOOSE [returning-blocker]: no other round until the record has your choice for each blocker that came back:")
+        for item in unchosen:
+            print(f"  - {came_back(item)}")
+        print(CHOOSE_TEXT)
+        return 1
     n = diag["latest_blockers"]
     word = "blocker" if n == 1 else "blockers"
     if diag["latest_is_visual_look"]:
@@ -2344,6 +2444,11 @@ def check_next(folder, as_json=False):
     else:
         where = f"round {diag['latest_round']}"
     print(f"OK: {where} has {n} {word} and no non-blocker cap breach; proceed to re-review if fixes changed logic.")
+    latest_pass = diag["latest_look_round"] or diag["latest_round"]
+    for item in diag["returning"]:
+        if item["round"] == latest_pass and item["choice"]:
+            rule = f": {one_line(item['rule']).rstrip('.')}" if item["rule"] else ""
+            print(f"Judge the next round against your choice for #{item['id']}, {item['choice']}{rule}.")
     for advisory in diag["advisories"]:
         print(f"Note: {advisory}.")
     return 0
@@ -3407,6 +3512,7 @@ def gate_from_record(folder):
             "replies": replies(record), "round_minutes_total": round_minutes_total,
             "reviewer_minutes": reviewer_minutes,
             "claude_only": record.get("claude_only") is True,
+            "returned": [item["choice"] or "none" for item in cap["returning"]],
             "cap_breached": cap_breached,
             "cap_extra_rounds": len(cap["extra_rounds"]) if cap_breached else 0,
             "cap_fixed_follow_ups": len(cap["fixed_follow_ups"]) if cap_breached else 0,
@@ -3570,6 +3676,7 @@ def totals(since, as_json):
               "durations": {"gates": 0, "total_round_minutes": 0.0, "reviewers": {}},
               "non_blocker_cap": {"gates": 0, "extra_rounds": 0, "fixed_follow_ups": 0, "round1_over_limit": 0},
               "claude_only": {"gates": 0, "deep": 0},
+              "returning_blockers": {"gates": 0, "stopped": 0, "by_choice": {}},
               "unread": unread}
     raw_round_minutes = 0.0
     raw_reviewer_minutes = {}
@@ -3593,6 +3700,15 @@ def totals(since, as_json):
         if gate.get("claude_only"):
             result["claude_only"]["gates"] += 1
             result["claude_only"]["deep"] += gate["level"] == "deep"
+        if gate.get("returned"):
+            back, stopped = result["returning_blockers"], gate["result"] == "stopped"
+            back["gates"] += 1
+            back["stopped"] += stopped
+            for choice in sorted(set(gate["returned"])):
+                entry = back["by_choice"].setdefault(choice, {"blockers": 0, "gates": 0, "stopped": 0})
+                entry["blockers"] += gate["returned"].count(choice)
+                entry["gates"] += 1
+                entry["stopped"] += stopped
         if gate["cap_breached"]:
             result["non_blocker_cap"]["gates"] += 1
             result["non_blocker_cap"]["extra_rounds"] += gate["cap_extra_rounds"]
@@ -3643,6 +3759,17 @@ def totals(since, as_json):
         if alone["gates"]:
             print(f"Claude-only (review.json only): {alone['gates']} {'gate' if alone['gates'] == 1 else 'gates'}, "
                   f"{alone['deep']} of them Deep.")
+        back = result["returning_blockers"]
+        if back["gates"]:
+            print(f"A blocker came back in round 2 or later (review.json only): {back['gates']} "
+                  f"{'gate' if back['gates'] == 1 else 'gates'}, {back['stopped']} stopped "
+                  f"({100 * back['stopped'] / back['gates']:.0f}%). By the author's choice (a gate counts under each it has):")
+            for choice in (*CHOICES, "none"):
+                if choice in back["by_choice"]:
+                    entry = back["by_choice"][choice]
+                    print(f"  {choice}: {entry['blockers']} {'blocker' if entry['blockers'] == 1 else 'blockers'} in "
+                          f"{entry['gates']} {'gate' if entry['gates'] == 1 else 'gates'}, {entry['stopped']} stopped "
+                          f"({100 * entry['stopped'] / entry['gates']:.0f}%)")
         cap = result["non_blocker_cap"]
         if cap["gates"]:
             cap_parts = []

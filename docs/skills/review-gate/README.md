@@ -21,7 +21,7 @@ flowchart TD
   second --> sort
   sort -->|"the author rejects a reviewer's blocker,<br/>or tags it lower"| reply["That reviewer:<br/>agree or hold?"]
   reply -->|"recorded; the author's tag stands"| sort
-  sort -->|"a fix changed logic<br/>or what is drawn where;<br/>check-next returns OK"| rereview["Re-review the fix's diff<br/>(+ fresh captures for UI fixes),<br/>paid reviewers (Gemini: Helium xhigh),<br/>no repeated findings"]
+  sort -->|"a fix changed logic<br/>or what is drawn where;<br/>check-next returns OK, with a choice<br/>for each blocker that came back"| rereview["Re-review the fix's diff<br/>(+ fresh captures for UI fixes),<br/>paid reviewers (Gemini: Helium xhigh),<br/>no repeated findings"]
   rebase["Rebase logic conflict<br/>or post-R1 visual captures"] --> rereview
   rereview -->|"2 non-decreasing rounds, 3 rounds on same<br/>finding/subsystem, approach in dispute, or R5 blocker"| stop([Stop: report not converging,<br/>don't merge])
   rereview --> sort
