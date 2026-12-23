@@ -402,6 +402,12 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
 
 → *long-horizon-orchestrator 5.27.0 paired with skill-evolution 1.4.0 (owner, 2026-12-05, `L-Q4C8`): finish step 6 takes the final usage snapshot, fetches remote samples/costs, stops the sampler, and runs `run-costs --to <now>` and `run-charts` (`costs.json` and `facts.json`) before step 7 runs `skill-evolution`'s post-run efficiency audit and updates/pushes the provider profile; step 8 then checks authorized external posts and writes the final report, and step 10 sets `"finished"` in `watch.json`.*
 
+### Full checks repeated during a task (2026-12-23)
+
+- **Tasks ran the full check while they were still working:** in a run of Claude Opus 5.6 task agents, 12 tasks had recorded 61 full checks before the run was over, up to 11 on one task, at about 6.7 minutes each through the shared `cpu` lease. The run before had 20 across 10 tasks. Task size, milestones and how checks were recorded differ, so it isn't a clean comparison.
+
+→ *long-horizon-orchestrator 5.62.0 (owner, 2026-12-23, `L-GCB3`): only the tests of what changed until the review gate passes, then the full check once on the commit to merge.*
+
 ## Outside sources
 
 - **Anthropic, [Effective harnesses for long-running agents](https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents)**
@@ -439,6 +445,12 @@ Verified read-only against Antigravity `1.5.14` across 232 local conversation da
 
   → *checks seen passing on a task's final commit before it merges; review by agents that didn't write the
   change; checks on the real screen; a review that doesn't converge stops and goes to the owner.*
+- **Anthropic, [Getting the most out of Opus 5.6](https://claude.dev/blog/getting-the-most-out-of-opus-5-6/)**
+  (21 December 2026): suggests telling Opus 5.6 "Run the tests for what you changed, once. Run the full suite
+  once at the end. Don't benchmark, compare old and new, or re-run passing tests unless I ask", with an
+  exception for "a bug that's hard to reproduce, or a risky change like a migration". Advice, with no numbers.
+
+  → *the common file's `full-check` rule: one full check per merge, after the review gate.*
 - **Anthropic, [Unhobbling agent harnesses](https://claude.dev/blog/unhobbling-agent-harnesses/)**
   (Lance Martin, 8 December 2026), with linked [Prompting Claude Opus 5.5](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-opus-5-5), [Prompting Claude Fable 5.2](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-fable-5-2), and [Claude API `harness-audit`](https://github.com/anthropics/skills/tree/main/skills/claude-api):
   - On a 44-ticket support-desk benchmark with Claude Opus 5.5: requiring specialist fact-finding delegation raised average cost per ticket by ~55% over offering the specialist optionally; a per-tool-call reviewer raised cost ~89% with no accuracy gain; a verification ritual raised cost ~23% with no accuracy gain; an effort booster ("be extra careful") raised cost 11%; and a 6,000-token budget countdown left 41% (37/90) of late-shift tickets resolved across 18 shifts against 100% (90/90) with a 40,000-token countdown as Claude stopped early and wrote uncollected handoff notes.

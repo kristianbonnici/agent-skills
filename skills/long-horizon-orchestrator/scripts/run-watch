@@ -141,7 +141,8 @@ Each line starts with a word saying what it is:
   watcher          watch.json has "watcher" and no watch-wait runs for the run (<run directory>/watch-wait.pid)
   commit / merged / report <task> <time>   the exact time of each new commit made in a task's
                    worktree, of each merge of its branch into the integration branch, and of each
-                   report-back it sent, once each, for the ledger; they are also added to
+                   report-back it sent, once each, for the ledger (a task with a "branch" keeps its merges
+                   and report-backs scanned when its "worktree" is cleared); they are also added to
                    <run directory>/times.log, so a wake that skimmed them loses none. A report-back is
                    a line that starts with "[long-horizon-orchestrator] run=<this run> task=<this task>"
                    in a message a call sends, known by the logged tool: T3's t3_thread_send (or T3's
@@ -155,7 +156,8 @@ Each line starts with a word saying what it is:
                    with "\" can be missed (references/run-watch.md).
   cleanup <task>   a task with status "merged", no "cleaned" marker in watch.json, and a worktree
                    path still on disk 30 minutes or more after its last turn ended (once when first
-                   crossing 30m, then at most hourly while still uncleaned)
+                   crossing 30m, then at most hourly while still uncleaned). --update-watch warns when a patch
+                   clears a merged task's "worktree" without "cleaned", which would stop this line
   note             watch.json is missing or unreadable (the machine checks still ran)
   watch: <what>    (each wake, until fixed; never in --as mode, nor once "finished") a check watch.json turns
                    off without a word (L-R233, L-8KBM, L-XEXJ): a top-level key outside WATCH_KEYS (with "did you mean"),
@@ -238,6 +240,7 @@ if sys.version_info < (3, 10):   # its annotations need 3.10; macOS's own /usr/b
 
 import errno
 import fcntl
+import glob
 import json
 import math
 import os
@@ -1038,6 +1041,10 @@ def first_time(path: str) -> float | None:
 
 
 def find_claude_log(task: dict, launched: float, procs: dict, cwd: dict, remembered: str | None):
+    if not task.get("worktree"):   # cleared at cleanup: only a log known to be the task's, never a guess by folder
+        named = glob.glob(os.path.join(glob.escape(os.path.join(claude_home(), "projects")), "*",
+                                       glob.escape(str(task["session"])) + ".jsonl")) if task.get("session") else []
+        return named[0] if len(named) == 1 else remembered if remembered and os.path.exists(remembered) else None
     folder = claude_project(task["worktree"])
     session = task.get("session") or session_from_process(task["worktree"], procs, cwd)
     if session:
@@ -1058,8 +1065,10 @@ def find_claude_log(task: dict, launched: float, procs: dict, cwd: dict, remembe
 def find_codex_log(task: dict, launched: float, remembered: str | None):
     if remembered and os.path.exists(remembered):
         return remembered
+    if not task.get("worktree") and not task.get("session"):   # cleared at cleanup, and nothing else names its log
+        return None
     root = os.path.join(codex_home(), "sessions")
-    want = os.path.realpath(task["worktree"])
+    want = os.path.realpath(task["worktree"]) if task.get("worktree") else None
     found = []
     day = launched - 86400
     while day <= now() + 86400:
@@ -1081,7 +1090,7 @@ def find_codex_log(task: dict, launched: float, remembered: str | None):
             except (OSError, ValueError):
                 continue
             cwd = meta.get("cwd")
-            if not cwd or os.path.realpath(cwd) != want or meta.get("originator") == "codex_exec":
+            if not cwd or (want and os.path.realpath(cwd) != want) or meta.get("originator") == "codex_exec":
                 continue
             started = parse_time(meta.get("timestamp")) or os.path.getmtime(path)
             if started >= launched - 120:
@@ -3374,6 +3383,18 @@ def canonical_ready_reason(value) -> str | None:
     return next((r for r in READY_REASONS if r.casefold() == said), None)
 
 
+def uncleaned_worktree_warnings(patch: dict, updated: dict) -> list[str]:
+    """L-WA4V: each merged task whose "worktree" the patch clears while it has no "cleaned": the cleanup reminder
+    needs that path, so it stops without anyone having said the cleanup is done."""
+    touched = patch.get("tasks")
+    return [f"task '{tid}' is merged and this clears its \"worktree\" without \"cleaned\", so its cleanup reminder stops: keep "
+            "\"worktree\", and set \"cleaned\": \"<ISO time>\" once its cleanup is done"
+            for tid, tv in (touched.items() if isinstance(touched, dict) else ())
+            if isinstance(tv, dict) and "worktree" in tv and not str(tv["worktree"] or "").strip()
+            and (entry := dict_tasks(updated).get(tid)) is not None
+            and entry.get("status") == "merged" and not entry.get("cleaned")]
+
+
 def settle_ready_reasons(patch: dict, updated: dict) -> str | None:
     """L-RUAU: every task the patch touches, as merged: a "ready" one keeps a canonical "ready_reason" (written
     canonically); any other loses a stale one. A refusal's message, or None. Tasks the patch leaves alone stay
@@ -3492,10 +3513,36 @@ def reflog(path: str, ref: str) -> tuple[str, str | None]:
     return done.stdout, None
 
 
+def timed_tasks(local_tasks: dict) -> dict:
+    """The local tasks whose times and report-backs are scanned (L-WA4V): any with a branch or a worktree. A cleanup
+    that clears "worktree" never hides a task's merge, its report-back or its unfinalized review; only what reads
+    the worktree itself (its commits, processes, files and cleanup reminder) needs that field."""
+    return {k: v for k, v in local_tasks.items() if v.get("branch") or v.get("worktree")}
+
+
+def reports_from_logs(run_dir: str, watch: dict, tasks: dict, started: float, sessions: dict) -> tuple[dict, list[str]]:
+    """Each task's report-backs from its session log, found without processes, and the logs that couldn't be read."""
+    reports_by_task, unread = {}, []
+    for tid, task in tasks.items():
+        kind = harness_kind(task)
+        if kind not in ("claude", "codex"):   # no report-backs read from any other harness's log
+            continue
+        try:   # one task's unreadable or malformed log never stops the others, nor any reflog
+            log = locate_session_log(task, kind, parse_time(task.get("launched")) or started, {}, {}, sessions.get(tid))
+            if log and os.access(log, os.R_OK):
+                reports_by_task[tid] = read_session(kind, log, run_name(watch, run_dir), tid)[1]
+            elif log:
+                unread.append(f"{tid}: its session log {log} can't be read, so its report-backs weren't scanned")
+        except Exception as e:   # noqa: BLE001 — another program's file: a row of any shape fails this task alone
+            unread.append(f"{tid}: its session log couldn't be read ({type(e).__name__}: {e}), so its report-backs "
+                          "weren't scanned")
+    return reports_by_task, unread
+
+
 def add_times(run_dir: str, watch: dict, tasks: dict, started: float, told: dict,
               reports_by_task: dict) -> tuple[list[str], list[str], dict, list[str]]:
-    """L-XLF5's one owner of the times: each local task's commits (its worktree's reflog), merges (the
-    integration branch's reflog: its own branch or a milestone of it) and report-backs not told before, added
+    """L-XLF5's one owner of the times: each of timed_tasks' commits (its worktree's reflog, while it has one),
+    merges (the integration branch's reflog: its own branch or a milestone of it) and report-backs not told before, added
     to times.log and marked in `told` (changed in place). Returns the new lines, notes (times.log couldn't be
     written: those lines stay untold, so the next pass adds them), each task's latest git time, and the
     reflogs it couldn't read (a wake reads them again next time; the finish says so)."""
@@ -3512,9 +3559,10 @@ def add_times(run_dir: str, watch: dict, tasks: dict, started: float, told: dict
         seen = set(told.get(tid, []))
         launched = parse_time(task.get("launched")) or started
         out = []
-        if os.path.isdir(task["worktree"]):
-            log, why = reflog(task["worktree"], "HEAD")
-            if why and os.path.exists(os.path.join(task["worktree"], ".git")):   # a folder outside git has no commits
+        worktree = task.get("worktree")
+        if worktree and os.path.isdir(worktree):
+            log, why = reflog(worktree, "HEAD")
+            if why and os.path.exists(os.path.join(worktree, ".git")):   # a folder outside git has no commits
                 misses.append(f"{tid}: {why}")
             for line in log.splitlines():
                 f = line.split("\t", 2)
@@ -3584,23 +3632,10 @@ def times_before_finishing(run_dir: str, watch: dict) -> tuple[list[str], list[s
         if isinstance(watch.get("tasks"), dict) else {}
     _, elsewhere = where_tasks_run(watch, all_tasks)
     local_tasks = {k: v for k, v in all_tasks.items() if k not in elsewhere}
-    tasks = {k: v for k, v in local_tasks.items() if v.get("worktree")}
+    tasks = timed_tasks(local_tasks)
     started = run_started(watch, run_dir)
     sessions = state.get("sessions") if isinstance(state.get("sessions"), dict) else {}
-    reports_by_task, unread = {}, []
-    for tid, task in tasks.items():
-        kind = harness_kind(task)
-        if kind not in ("claude", "codex"):   # no report-backs read from any other harness's log
-            continue
-        try:   # one task's unreadable or malformed log never stops the others, nor any reflog
-            log = locate_session_log(task, kind, parse_time(task.get("launched")) or started, {}, {}, sessions.get(tid))
-            if log and os.access(log, os.R_OK):
-                reports_by_task[tid] = read_session(kind, log, run_name(watch, run_dir), tid)[1]
-            elif log:
-                unread.append(f"{tid}: its session log {log} can't be read, so its report-backs weren't scanned")
-        except Exception as e:   # noqa: BLE001 — another program's file: a row of any shape fails this task alone
-            unread.append(f"{tid}: its session log couldn't be read ({type(e).__name__}: {e}), so its report-backs "
-                          "weren't scanned")
+    reports_by_task, unread = reports_from_logs(run_dir, watch, tasks, started, sessions)
     told = state.get("told") if isinstance(state.get("told"), dict) else {}
     lines, notes, _, misses = add_times(run_dir, watch, tasks, started, told, reports_by_task)
     raw_fc_warned = state.get("full_check_warned")
@@ -3792,6 +3827,8 @@ def main(argv: list[str]) -> int:
             except OSError as e:
                 print(f"run-watch: couldn't write {wpath}: {e}", file=sys.stderr)
                 return 1
+            for warning in uncleaned_worktree_warnings(patch, updated):
+                print(f"run-watch: warning: {warning}", file=sys.stderr)
             if isinstance(patch.get("usage_marks"), dict):
                 valid_mk_set = set(valid_usage_mark_keys(run_abs, list(patch["usage_marks"])))
                 mark_keys = {
@@ -4661,7 +4698,10 @@ def main(argv: list[str]) -> int:
 
     # Exact times for the ledger: commits, merges and report-backs not printed before.
     told = state.get("told", {})
-    timed_lines, times_notes, merged_times, _ = add_times(run_dir, watch, tasks, started, told, reports_by_task)
+    timed = timed_tasks(local_tasks)
+    reports_by_task.update(reports_from_logs(run_dir, watch, {k: v for k, v in timed.items() if k not in tasks},
+                                             started, sessions)[0])
+    timed_lines, times_notes, merged_times, _ = add_times(run_dir, watch, timed, started, told, reports_by_task)
     lines.extend(timed_lines)
     lines.extend(missing_review_lines(run_dir, timed_lines))
     raw_stopped_seen = state.get("stopped_reviews_seen")
