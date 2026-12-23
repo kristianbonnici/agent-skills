@@ -125,6 +125,8 @@ open({calls!r}, 'a').write(' '.join(a[:2]) + f" {{socket}} {{asked['pid']}} {{as
 if mode == 'hangs' or mode == 'blocks' and sum(r[0] >= 100 for r in json.load(open({rows!r}))) > 1:
     time.sleep(60)
 if mode == 'slow': time.sleep(0.5)
+if mode == 'late' and open({calls!r}).read().count(f' {{socket}} ') == 1:
+    print('No content produced'); sys.exit(1)
 if mode == 'refuses' or mode.startswith('only ') and asked['pid'] != int(mode[5:]):
     print('this app is not in the manifest'); sys.exit(1)
 open(out, 'w').write('png')
@@ -172,13 +174,19 @@ open(out, 'w').write('png')
     # Each has the whole time to itself, however many hang or are slow before it: only the ones that hang failed.
     many = [("default", "hangs"), ("/s/2", "slow"), ("/s/3", "hangs"), ("/s/4", "slow"), ("/s/5", "slow"), ("/s/6", "works")]
     run(many, 1, *(f"{'failed' if mode == 'hangs' else 'ok'}{': ' if mode == 'hangs' else ' ('}pid {100 + i}, " for i, (_, mode) in enumerate(many)))
-    # A daemon not allowed that window says nothing about the Mac, and no other window is tried.
-    run([("/s/2", "refuses")], 0, "can't tell: pid 100, socket /s/2: no picture, and no hang either (this app is not in the manifest)")
-    assert len(asked()) == 1
+    # A daemon not allowed that window says nothing about the Mac. It is asked once more, for the window was just opened and
+    # one that has no picture yet can have it then; no other window is tried.
+    run([("/s/2", "refuses")], 0, "can't tell: pid 100, socket /s/2: no picture, and no hang either (this app is not in the manifest)", MACHINE_CHECK_SECONDS="5")
+    assert asked() == [["/s/2", open(shown).read(), "71"]] * 2, asked()
+    run([("default", "late"), ("/s/2", "late")], 0, "ok (pid 100, ", "ok (pid 101, ", MACHINE_CHECK_SECONDS="5")
+    assert [c[0] for c in asked()] == ["default"] * 2 + ["/s/2"] * 2, asked()
+    run([("default", "late")], 0, "can't tell: pid 100, the default socket: no picture, and no hang either (No content produced)", MACHINE_CHECK_SECONDS="0.4")
     # The caller's own process instead: its window alone, and no window of the check's own.
     owned = {"args": ("--window-of", "72"), "MACHINE_CHECK_WINDOWS": "70:1,72:5,72:6,73:7"}
     run([("/s/2", "only 72"), ("default", "works")], 0, "ok (", "ok (", **owned)
     assert asked() == [["/s/2", "72", "5"], ["default", "72", "5"]] and not os.path.exists(shown), asked()
+    run([("default", "late")], 0, "can't tell: pid 100, ", **owned)      # open all along: asked once
+    assert len(asked()) == 1
     run([("default", "works")], 0, "can't tell: process 72 has no window on the screen", args=("--window-of", "72"), MACHINE_CHECK_WINDOWS="70:1")
     assert asked() == []
     # Its own window doesn't open: that says nothing of a driver, and none is asked.
@@ -217,7 +225,7 @@ open(out, 'w').write('png')
     with open(rows, "w") as f:
         json.dump([(100, driver, "cua-driver serve"), (101, driver, "cua-driver serve --socket /s/2")], f)
     got, lines, took = check("--only", "driver-screenshots", "--json", MACHINE_CHECK_PS=ps, MACHINE_CHECK_CLIENT=driver, MACHINE_CHECK_WINDOW=window, MACHINE_CHECK_SCREEN="awake")
-    assert [(r["result"], r["pid"], r["socket"]) for r in json.loads(lines[0])] == [("ok", 100, None), ("can't tell", 101, "/s/2")] and took < 5, lines
+    assert [(r["result"], r["pid"], r["socket"]) for r in json.loads(lines[0])] == [("ok", 100, None), ("can't tell", 101, "/s/2")] and took < 15, lines
 
 
 def busy_processes(work):
@@ -302,6 +310,28 @@ def the_installed_client(work):
         assert found() == path, path
 
 
+def the_window_is_announced_once_listed(work):
+    # The window server lists a window a moment after it is made: its ID is said then and not before, and one that never
+    # comes ends the process with why, which the check says of itself and not of a driver.
+    env = {**os.environ, "MACHINE_CHECK_WINDOWS": ""}
+    p = in_a_process("""
+import time
+t0 = time.monotonic()
+class Out:
+    def write(self, text): os.write(1, f"{time.monotonic() - t0:.2f} {text}".encode()) if text.strip() else None
+    def flush(self): pass
+sys.stdout = Out()
+listed = lambda windows: os.environ.update(MACHINE_CHECK_WINDOWS=windows)
+threading.Timer(0.3, listed, [f"{os.getpid()}:70,{os.getpid() + 1}:71"]).start()     # another window, another process
+threading.Timer(0.6, listed, [f"{os.getpid()}:71"]).start()
+check.announce(71)
+""", env)
+    after, said = p.stdout.split(" ", 1)
+    assert said == "window 71" and float(after) >= 0.6 and (p.returncode, p.stderr) == (0, ""), p
+    p = in_a_process("check.announce(71)", env)
+    assert (p.returncode, p.stdout, p.stderr) == (1, "", "its window wasn't on the screen 3 s after it was made\n"), p
+
+
 def the_real_service(_work):
     if platform.system() != "Darwin":
         return
@@ -324,7 +354,11 @@ def the_real_service(_work):
                 time.sleep(0.02)
             assert said and said[0] == f"window {module.window_of(own.p.pid)}", (said, own.ended())
             own.p.stdin.close()     # as when the check itself is gone
-            assert own.p.wait(5) == 0 and module.window_of(own.p.pid) is None
+            assert own.p.wait(10) == 0
+            end = time.monotonic() + 5      # the window server takes it off its list a moment later
+            while module.window_of(own.p.pid) is not None and time.monotonic() < end:
+                time.sleep(0.02)
+            assert module.window_of(own.p.pid) is None
         finally:
             own.close()
 
@@ -335,6 +369,7 @@ def in_its_folder(part):
 
 
 with ThreadPoolExecutor() as pool:
-    list(pool.map(in_its_folder, (driver_screenshots, busy_processes, command_line, the_installed_client, the_real_service)))
+    list(pool.map(in_its_folder, (driver_screenshots, busy_processes, command_line, the_installed_client,
+                                  the_window_is_announced_once_listed, the_real_service)))
 in_its_folder(file_events)
 print("machine-check-test: ok")

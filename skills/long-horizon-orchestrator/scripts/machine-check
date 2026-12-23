@@ -53,7 +53,9 @@ LATE_S = 0.7          # an event that takes longer is late: tests that wait for 
 READY_S = 4           # for the watcher to start
 LINGER_S = 4          # after the last file, for late events
 SHOT_S = float(os.environ.get("MACHINE_CHECK_SECONDS", 5))   # one screenshot
-WINDOW_S = 5           # for its own window to open
+SHOWN_S = 3           # for the window server to list its own window, once made
+WINDOW_S = SHOWN_S + 5     # for all of that, the start of the process that opens it included
+RETRY_S = 0.5         # before a daemon that gave no picture of a window just opened is asked once more
 BUSY_SHARE = 0.8      # of one core
 BUSY_CPU_S = 600      # of processor time in all: less is a burst
 BUSY_LOOK_S = 2       # how long a process is watched
@@ -279,9 +281,24 @@ CANT_CAPTURE = {
 }
 
 
+def announce(window):
+    """Prints "window <ID>" once the window server lists that window of this process, which on a busy Mac is a moment after it
+    was made: until then a daemon has nothing to take a picture of. Then waits for stdin's end, and ends the process, whose
+    window goes with it; one never listed ends it with why."""
+    end = time.monotonic() + SHOWN_S
+    while window_of(os.getpid()) != window:
+        if time.monotonic() >= end:
+            print(f"its window wasn't on the screen {SHOWN_S} s after it was made", file=sys.stderr, flush=True)
+            os._exit(1)
+        time.sleep(0.05)
+    print(f"window {window}", flush=True)
+    sys.stdin.read()
+    os._exit(0)
+
+
 def show_window():
     """The window this check captures, in a process of its own: small, plain, behind the others, taking no focus and no
-    clicks. Prints "window <ID>" and keeps it open until stdin ends."""
+    clicks. Prints "window <ID>" once it is on the screen, and keeps it open until stdin ends."""
     objc = ctypes.CDLL(ctypes.util.find_library("objc"))
     ctypes.CDLL(ctypes.util.find_library("AppKit"))
     ptr = ctypes.c_void_p
@@ -308,8 +325,7 @@ def show_window():
     send(window, b"setIgnoresMouseEvents:", (flag, True), returns=None)
     send(app, b"finishLaunching", returns=None)
     send(window, b"orderBack:", (ptr, None), returns=None)
-    print(f"window {send(window, b'windowNumber', returns=number)}", flush=True)
-    threading.Thread(target=lambda: (sys.stdin.read(), os._exit(0)), daemon=True).start()     # its window goes with it
+    threading.Thread(target=announce, args=(send(window, b"windowNumber", returns=number),), daemon=True).start()
     send(app, b"run", returns=None)
     return 0
 
@@ -336,15 +352,28 @@ def window_of(pid):
     return None
 
 
-def screenshot(client, socket, pid, window, folder):
-    """One screenshot through a daemon: ("ok", seconds it took), ("hung", None) or ("refused", what it said)."""
+def screenshot(client, socket, pid, window, folder, just_opened):
+    """One screenshot through a daemon: ("ok", seconds it took), ("hung", None) or ("refused", what it said). A window just
+    opened may be listed and not drawn yet, so a daemon with no picture of it is asked once more, within the same SHOT_S."""
+    t0 = time.monotonic()
+    got = one_screenshot(client, socket, pid, window, folder, SHOT_S)
+    left = SHOT_S - (time.monotonic() - t0) - RETRY_S
+    if got[0] == "refused" and just_opened and left > 0:
+        time.sleep(RETRY_S)
+        second = one_screenshot(client, socket, pid, window, folder, left)
+        if second[0] != "hung":     # it had less than its whole time, so that isn't seen to fail
+            return second
+    return got
+
+
+def one_screenshot(client, socket, pid, window, folder, seconds):
     out, t0 = os.path.join(folder, "shot.png"), time.monotonic()
     call = subprocess.Popen([client, "call", "get_window_state", json.dumps({
         "pid": pid, "window_id": window, "include_accessibility_tree": False, "max_dimension": 200}),
         "--screenshot-out-file", out] + (["--socket", socket] if socket else []),
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     try:
-        text = call.communicate(timeout=SHOT_S)[0]
+        text = call.communicate(timeout=seconds)[0]
         if os.path.exists(out) and os.path.getsize(out):
             return "ok", time.monotonic() - t0
         return "refused", " ".join(text.split())[:120] or f"exit {call.returncode}"
@@ -387,7 +416,7 @@ def driver_screenshots(of=None):
                 return [("can't tell", f"process {of} has no window on the screen to take a picture of")]
         for pid, socket in running:
             who, which = f"pid {pid}, {'socket ' + socket if socket else 'the default socket'}", {"pid": pid, "socket": socket}
-            got, detail = screenshot(client, socket, of, window, folder)
+            got, detail = screenshot(client, socket, of, window, folder, own is not None)
             if got == "ok":
                 results.append(("ok", f"{who}: {detail:.1f} s", which))
             elif got == "refused":
