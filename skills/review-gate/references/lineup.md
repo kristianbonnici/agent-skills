@@ -92,7 +92,7 @@ When an availability state holds ("Gemini" is the Gemini slot's model for the pl
 
 **When:** a Claude-authored change whose lineup would otherwise end in `no reviewer available` while a Claude bucket still has room. That is one state: **Codex is short**, **Gemini can't review** at that level, and the free order is empty or every model in it failed. It holds from the start of a round, or from the moment the last free model fails mid-round. `scripts/choose-reviewers` decides it in one place (`settle`) and prints the same reviewers either way, marking them "Claude-only".
 
-**Who reviews:** Claude Sonnet and a fresh Claude Opus (a new agent with the brief alone, whichever Claude model wrote the change; Sonnet is fresh too on a Sonnet change), at the version and level the Claude slot gives. A whole-diff fresh look (after a split or a rewrite) is a first read too, and goes to the same reviewers as the level's round 1.
+**Who reviews:** Claude Sonnet and a fresh Claude Opus (a new agent with the brief alone, whichever Claude model wrote the change; Sonnet is fresh too on a Sonnet change), at the version and level the Claude slot gives.
 
 - **Light:** the Claude model you aren't, alone. Light's chain already ends there (Sonnet for an Opus, Fable or Haiku change, Opus for a Sonnet one), so nothing is added.
 - **Standard:** **Sonnet + fresh Opus, both on the full diff.** Mid-round, the one already running goes on at its own level and the other is launched.
