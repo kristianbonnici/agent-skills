@@ -30,6 +30,7 @@ if sys.version_info < (3, 9):    # the oldest Python its checks run on: macOS's 
           "python3 (on a Mac, Homebrew's), and over SSH through the login shell (zsh -l)", file=sys.stderr)
     sys.exit(69)
 
+import fcntl
 import json
 import os
 import shutil
@@ -39,27 +40,37 @@ import tempfile
 import time
 
 KEPT_BYTES = 16384   # of the list of commands started: a few hundred lines
+LOCK_WAIT_S = 2.0    # for another detach that is writing the list
 
 
 def note_started(pid: int) -> None:
-    """Add `<pid> <start time>` to the list run-watch reads (its detached_pids). Never stops the command."""
+    """Add `<pid> <start time>` to the list run-watch reads (its detached_pids). Never stops the command. Every writer
+    takes the lock beside the list, and a list grown too long is replaced whole, so a reader never finds it half
+    written and no other writer's line is lost."""
     state = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
     path = os.path.join(state, "agent-skills", "long-horizon-orchestrator", ".detached")
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "a+", encoding="utf-8") as fh:
-            fh.write(f"{pid} {time.time():.0f}\n")
-            fh.flush()
-            if fh.tell() > 2 * KEPT_BYTES:
-                fh.seek(0)
-                kept = fh.read()[-KEPT_BYTES:].split("\n", 1)[1]
-                fh.truncate(0)
-                fh.write(kept)
-    except (OSError, ValueError, IndexError):
+        line = f"{pid} {time.time():.0f}\n"
+        with open(path + ".lock", "a", encoding="utf-8") as lock:
+            deadline, locked = time.monotonic() + LOCK_WAIT_S, False
+            while not locked and time.monotonic() < deadline:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                except BlockingIOError:
+                    time.sleep(0.02)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(line)
+            if locked and os.path.getsize(path) > 2 * KEPT_BYTES:   # else the next one shortens it
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    kept = fh.read()[-KEPT_BYTES:].partition("\n")[2]
+                _write_atomic(path, kept)
+    except (OSError, ValueError):
         pass
 
 
-def _write_handoff_atomic(path: str, data: dict) -> None:
+def _write_atomic(path: str, text: str) -> None:
     parent = os.path.dirname(os.path.abspath(path)) or "."
     base = os.path.basename(path)
     existing_mode = None
@@ -73,7 +84,7 @@ def _write_handoff_atomic(path: str, data: dict) -> None:
         fd, tmp = tempfile.mkstemp(prefix=f".{base}.", suffix=".tmp", dir=parent)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fd = None
-            json.dump(data, fh)
+            fh.write(text)
             fh.flush()
             if existing_mode is not None:
                 os.fchmod(fh.fileno(), existing_mode)
@@ -141,7 +152,7 @@ def _spawn_with_handoff(argv: list, handoff_path: str, err_fd=None) -> int:
         handoff["new_pid"] = pid
         handoff.setdefault("new_lstart", "")
         handoff["new_fmt"] = "c-utc"
-        _write_handoff_atomic(handoff_path, handoff)
+        _write_atomic(handoff_path, json.dumps(handoff))
     except OSError as error:
         os.close(go_w)
         os.close(err_r)
