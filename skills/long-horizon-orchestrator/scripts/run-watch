@@ -196,11 +196,11 @@ Each line starts with a word saying what it is:
 What it reads (here, nothing of a task on another computer, whose paths name folders over there):
   - a task's session log: watch.json's "session_log" when given (a Claude Code subagent's
     <session>/subagents/agent-<agent ID>.jsonl), else Claude Code's ~/.claude/projects/<worktree path, every character but
-    letters and digits as "-">/<session>.jsonl (the session is watch.json's "session", else the
-    --session-id or --resume of a `claude` process working in the worktree, which is how T3 starts
+    letters and digits as "-">/<session>.jsonl (the session is watch.json's "session", in whichever
+    project folder it is, and then no other log counts, else the --session-id or --resume of a `claude` process working in the worktree, which is how T3 starts
     one, else the first log made there after the launch), with its subagents' logs; Codex's
-    ~/.codex/sessions rollout whose session_meta names the worktree (not one of `codex exec`,
-    which reviewers use); or Antigravity's <T3_USERDATA>/providers/antigravity/*/antigravity-acp/
+    ~/.codex/sessions rollout of watch.json's "session", and no other, else the first whose
+    session_meta names the worktree (not one of `codex exec`, which reviewers use); or Antigravity's <T3_USERDATA>/providers/antigravity/*/antigravity-acp/
     conversations/<nativeId>.db (from watch.json's "session_log", "session", or the active
     nativeThreadRef.nativeId mapped from watch.json's "thread" in <T3_USERDATA>/statev2.sqlite),
     tracking max mtime across the .db and its -wal file (never -shm). Antigravity steps are
@@ -1085,19 +1085,42 @@ def kept_for(task: dict) -> str:
     return " ".join(why.split()) if isinstance(why, str) else ""
 
 
+def recorded_session(task: dict) -> str:
+    """The session ID watch.json records for a task, or "". Once there is one, only that session's log is the task's: a
+    folder also holds the logs of reviewers and helpers that worked there."""
+    session = task.get("session")
+    return session.strip() if isinstance(session, str) else ""
+
+
+def newest(paths) -> str | None:
+    dated = []
+    for path in paths:
+        try:
+            dated.append((os.path.getmtime(path), path))
+        except OSError:
+            continue
+    return max(dated)[1] if dated else None
+
+
 def find_claude_log(task: dict, launched: float, procs: dict, cwd: dict, remembered: str | None):
-    if not worktree_of(task):   # cleared at cleanup: only a log known to be the task's, never a guess by folder
-        named = glob.glob(os.path.join(glob.escape(os.path.join(claude_home(), "projects")), "*",
-                                       glob.escape(str(task["session"])) + ".jsonl")) if task.get("session") else []
-        return named[0] if len(named) == 1 else remembered if remembered and os.path.exists(remembered) else None
+    known = remembered if remembered and os.path.exists(remembered) else None
+    if recorded_session(task):   # in its worktree's folder, or in whichever folder the session ran in
+        name = recorded_session(task) + ".jsonl"
+        if known and os.path.basename(known) == name:
+            return known
+        path = os.path.join(claude_project(worktree_of(task)), name) if worktree_of(task) else ""
+        return path if path and os.path.exists(path) else newest(
+            glob.glob(os.path.join(glob.escape(os.path.join(claude_home(), "projects")), "*", glob.escape(name))))
+    if not worktree_of(task):   # cleared at cleanup, and nothing else names its log: never a guess by folder
+        return known
     folder = claude_project(task["worktree"])
-    session = task.get("session") or session_from_process(task["worktree"], procs, cwd)
+    session = session_from_process(task["worktree"], procs, cwd)
     if session:
         path = os.path.join(folder, session + ".jsonl")
         if os.path.exists(path):
             return path
-    if remembered and os.path.exists(remembered):
-        return remembered
+    if known:
+        return known
     try:
         logs = [os.path.join(folder, n) for n in os.listdir(folder) if n.endswith(".jsonl")]
     except OSError:
@@ -1110,15 +1133,25 @@ def find_claude_log(task: dict, launched: float, procs: dict, cwd: dict, remembe
 CODEX_LOG_PREFIX = re.compile(r"^rollout-(?:\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-)?")   # then the session's ID
 
 
+def codex_log_is(path: str, session: str) -> bool:
+    """Whether a Codex log is this session's: its name's whole session ID, never a part of one."""
+    stem = os.path.basename(path)[:-len(".jsonl")]
+    return path.endswith(".jsonl") and session in (stem, CODEX_LOG_PREFIX.sub("", stem))
+
+
 def find_codex_log(task: dict, launched: float, remembered: str | None):
-    if remembered and os.path.exists(remembered):
-        return remembered
-    session = str(task.get("session") or "")
-    if not worktree_of(task) and not session:   # cleared at cleanup, and nothing else names its log
-        return None
+    known = remembered if remembered and os.path.exists(remembered) else None
     root = os.path.join(codex_home(), "sessions")
-    want = os.path.realpath(worktree_of(task)) if worktree_of(task) else None
-    found, named = [], []   # by its folder; and those of them whose own session ID is the task's, never a part of one
+    session = recorded_session(task)
+    if session:   # by its ID alone, whichever day it began and folder it ran in
+        if known and codex_log_is(known, session):
+            return known
+        return newest(p for p in glob.glob(os.path.join(glob.escape(root), "*", "*", "*", "*" + glob.escape(session) + ".jsonl"))
+                      if codex_log_is(p, session))
+    if known or not worktree_of(task):   # cleared at cleanup, and nothing else names its log
+        return known
+    want = os.path.realpath(worktree_of(task))
+    found = []
     day = launched - 86400
     while day <= now() + 86400:
         folder = os.path.join(root, time.strftime("%Y/%m/%d", time.localtime(day)))
@@ -1131,21 +1164,18 @@ def find_codex_log(task: dict, launched: float, remembered: str | None):
             path = os.path.join(folder, name)
             if not name.endswith(".jsonl") or os.path.getmtime(path) < launched - 60:
                 continue
-            its_own = bool(session) and session in (name[:-len(".jsonl")], CODEX_LOG_PREFIX.sub("", name[:-len(".jsonl")]))
-            if not its_own and not want:
-                continue
             try:
                 with open(path, errors="replace") as f:
                     meta = json.loads(f.readline()).get("payload", {})
             except (OSError, ValueError):
                 continue
             cwd = meta.get("cwd")
-            if not cwd or (want and os.path.realpath(cwd) != want) or meta.get("originator") == "codex_exec":
+            if not cwd or os.path.realpath(cwd) != want or meta.get("originator") == "codex_exec":
                 continue
             started = parse_time(meta.get("timestamp")) or os.path.getmtime(path)
             if started >= launched - 120:
-                (named if its_own else found).append((started, path))
-    return min(named or found)[1] if named or found else None
+                found.append((started, path))
+    return min(found)[1] if found else None
 
 
 def t3_userdata() -> str:
@@ -3711,6 +3741,9 @@ def reports_from_logs(run_dir: str, watch: dict, tasks: dict, started: float, se
                 reports_by_task[tid] = read_session(kind, log, run_name(watch, run_dir), tid)[1]
             elif log:
                 unread[tid] = f"its session log {log} can't be read, so its report-backs weren't scanned"
+            elif recorded_session(task) or not worktree_of(task):   # one that should be there, or that nothing else will show
+                unread[tid] = (f"no session log found{' for session ' + recorded_session(task) if recorded_session(task) else ''}, "
+                               "so its report-backs weren't scanned")
         except Exception as e:   # noqa: BLE001 — another program's file: a row of any shape fails this task alone
             unread[tid] = f"its session log couldn't be read ({type(e).__name__}: {e}), so its report-backs weren't scanned"
     return reports_by_task, unread
