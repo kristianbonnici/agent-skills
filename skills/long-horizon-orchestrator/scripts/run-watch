@@ -298,6 +298,7 @@ SSH_S = float(os.environ.get("RUN_WATCH_SSH_SECONDS", 90))   # the whole SSH che
 SSH_CONNECT_S = 15
 REMOTE_MARK = "run-watch-remote "    # the one line a run-watch --as prints, before its JSON
 REMOTE_PROTOCOL = 1
+LINE_FORM = 2                # in a state and a --as result: its lines never give a process's command line (from 5.63.0)
 SSH_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]*")   # an alias ssh can't take for an option, and the shell needs no quotes for
 SHELL_WORD = re.compile(r"-{0,2}[A-Za-z0-9][A-Za-z0-9._/-]*")
 SAFE_NATIVE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -3621,6 +3622,20 @@ def local_one_time(line: str) -> bool:
     return bool(re.match(r"^slept \S+(?: on \S+)? (?!- )\S+ \(", line))
 
 
+PROCESS_LINE = re.compile(r"(leftover|orphan|hog|swap)\b(?: (\d+))?")     # what it is about: "leftover 812"
+
+
+def forget_process_lines(state: dict) -> None:
+    """Drops a state's queued lines about processes and what it says was told of them, so whatever is still true is told
+    again, in this version's form: a line from before LINE_FORM 2 holds a command line, so maybe a password."""
+    for queue in ("once", "local_once"):
+        if isinstance(state.get(queue), list):
+            state[queue] = [p for p in state[queue] if not (isinstance(p, list) and len(p) == 2 and isinstance(p[1], str)
+                                                            and PROCESS_LINE.match(p[1]))]
+    for told in ("hogs", "orphans", "leftovers", "strays"):
+        state.pop(told, None)
+
+
 def merge_watch_patch(base: dict, patch: dict) -> dict:
     """Recursively merge a JSON object patch into base (RFC 7396: null deletes a key)."""
     out = dict(base)
@@ -4156,6 +4171,15 @@ def main(argv: list[str]) -> int:
         watch = load_json(watch_path)
     lines: list[str] = []
     t0 = now()
+    acks = state.get("acks") if isinstance(state.get("acks"), dict) else {}
+    # the computers whose lines were in a queue dropped here: each is asked to tell its own again, until it answers
+    retell = {n for n in state["retell"] if isinstance(n, str)} if isinstance(state.get("retell"), list) else set()
+    if state and state.get("form") != LINE_FORM:
+        forget_process_lines(state)
+        retell |= set(acks)
+    elif as_computer is not None and isinstance(watch, dict) and watch.get("retell") is True:
+        forget_process_lines(state)
+    state["form"] = LINE_FORM
 
     if not isinstance(watch, dict):
         lines.append(f"note: no readable {'watch.json on standard input' if watch_path == '-' else watch_path}: "
@@ -4209,7 +4233,6 @@ def main(argv: list[str]) -> int:
 
     # Each other computer reached over SSH is checked by its own run-watch while this one checks here.
     jobs = {}
-    acks = state.get("acks") if isinstance(state.get("acks"), dict) else {}
     acks = {n: [a for a in v if isinstance(a, str) and ONCE_ID.fullmatch(a)][-ONCE_KEPT:] for n, v in acks.items()
             if isinstance(v, list) and (n in watch["machines"] if isinstance(watch.get("machines"), dict) else True)}
     # every computer's, kept across a wake that checks none (an unreadable watch.json); one watch.json lists no more
@@ -4236,6 +4259,8 @@ def main(argv: list[str]) -> int:
             sub_watch["finished"] = watch["finished"]
         if isinstance(watch.get("fable_opinions"), dict):
             sub_watch["fable_opinions"] = watch["fable_opinions"]
+        if name in retell:
+            sub_watch["retell"] = True
         sub_watch["codex_short"] = codex_short(run_dir, watch)   # common.md lives here, not there
         res: dict = {}
         job = threading.Thread(target=check_over_ssh, args=(cfg, remote_script(name, cfg, run_dir, sub_watch), res), daemon=True)
@@ -5273,15 +5298,25 @@ def main(argv: list[str]) -> int:
                                              if "cleanup_eligible" in payload else None)
             if why:
                 lines.append(f"note on {name}: {why}")
+            retell.discard(name)    # done as asked, or it is older than LINE_FORM and does it by itself once it is updated
+            older = [m for line in [*(line for _, line in payload.get("once", [])), *payload["lines"]]
+                     if (m := PROCESS_LINE.match(line))] if payload.get("form") != LINE_FORM else []
+            if older:
+                about = sorted({f"{m[1]} {m[2]}" if m[2] else m[1] for m in older})
+                lines.append(f"note on {name}: its run-watch is older than 5.63.0, whose lines about processes can hold a password "
+                             f"from a command line, so {len(older)} of them were left out ({', '.join(about[:8])}"
+                             f"{', …' if len(about) > 8 else ''}): update the skills there, and it tells them again")
             # one-time lines come until the result carrying them arrives here: those this wake's ack named
             # were printed already; the others are new, or a lost result's
             for oid, line in payload.get("once", []):
-                if oid not in acks.get(name, []):
+                if oid not in acks.get(name, []) and not (older and PROCESS_LINE.match(line)):
                     tagged = on_computer(" ".join(line.split("\n")), name)
                     if cleanup_line_valid(tagged):
                         lines.append(tagged)
             new_acks[name] = [oid for oid, _ in payload.get("once", [])]
             for line in payload["lines"]:
+                if older and PROCESS_LINE.match(line):
+                    continue
                 lines.append(on_computer(" ".join(line.split("\n")), name))
             # its own times.log, whose end comes back each time: a time the last check printed but didn't
             # deliver (a dropped connection, a timeout) is added here on the next one
@@ -5314,6 +5349,10 @@ def main(argv: list[str]) -> int:
         state["machines"] = machines_seen
     else:
         state.pop("machines", None)
+    if retell:
+        state["retell"] = sorted(retell)
+    else:
+        state.pop("retell", None)
     if new_acks:   # what each other computer last delivered, until it next delivers
         state["acks"] = new_acks
     if remote_times:   # one that couldn't be added comes again with the next check
@@ -5429,7 +5468,7 @@ def main(argv: list[str]) -> int:
         else:
             once = []
         try:   # out to the orchestrator before the state marks anything told; if it can't be, nothing is saved
-            print(REMOTE_MARK + json.dumps({"protocol": REMOTE_PROTOCOL, "computer": utf8_safe(as_computer), "lines": every,
+            print(REMOTE_MARK + json.dumps({"protocol": REMOTE_PROTOCOL, "form": LINE_FORM, "computer": utf8_safe(as_computer), "lines": every,
                                             "once": once, "blind": sorted(utf8_safe(x) for x in blind_told), "summary": summary,
                                             "times": times, "cleanup_eligible": sorted(utf8_safe(x) for x in cleanup_eligible)}), flush=True)
         except OSError:
