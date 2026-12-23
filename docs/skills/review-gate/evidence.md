@@ -968,6 +968,23 @@ Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers
 
 → *review-gate 8.35.0 (owner, 2026-12-22, after `reviewer-benchmark` Set 1.13).*
 
+## Claude alone as the last resort of a Claude change (2026-12-23)
+
+When Codex, Gemini and the free pool are all out, the gate used to stop, and a run whose tasks Claude writes stood still until a quota reset. The owner decided that Claude then reviews alone. `reviewer-benchmark` Set 1.13 (30 known blockers, 256 known defects) shows what the pair finds together against the pairs with a second family:
+
+| Pair | Blockers found (of 30) | Defects found (of 256) |
+|---|---|---|
+| Claude Opus 5.6, xhigh + Claude Sonnet 5.6, xhigh | 22 | 147 |
+| Gemini Helium, xhigh + GPT-6.2 Sol, medium | 22 | 152 |
+| Claude Opus 5.6, xhigh + GPT-6.2 Sol, medium | 25 | 160 |
+
+- **Good enough for a last resort.** The Claude pair finds as many blockers as Standard's usual pair on a Claude change (Sol and Helium) and five fewer defects, so a change it reviewed is far better checked than one merged unread or left waiting.
+- **Not good enough to come first.** Opus beside Sol finds three more blockers and 13 more defects than Opus beside Sonnet, so every other family with room still comes before it.
+- **Limit:** the set doesn't measure Claude reviewing code Claude wrote separately. A model may share the blind spots of its own family's code, and these numbers can't show it. So the record marks each such gate, and a Deep change keeps a look by another family open until release.
+- **Both read the full diff at Standard,** as Standard's pairs do. **Deep keeps its focus split,** because its Codex-short row already runs Sonnet on logic and Opus on tests: when the last free model fails mid-round, both keep their focus and nothing starts again. The benchmark compares whole-diff reads, so it gives no reason to change the split.
+
+→ *review-gate 8.36.0 (owner, 2026-12-23).*
+
 ## Left out
 
 Weighed and not cited, so later checks don't weigh them again unless they change:
