@@ -18,6 +18,7 @@
   - `integration.md` has a section on a restart of the computer: pause every run there, bring back what doesn't start by itself, run `machine-check`, continue.
   - Why: runs ended with much of their budget unused and nobody noticed, and after a restart each run found out by itself what was missing.
 - **`SKILL.md` is under its size budget again:** three principles that repeated a rule stated earlier in the file are gone, and the ledger's path is given once. No rule is lost.
+- **A cpu lease knows which limits are its own (`scripts/lease`, `references/{machine,task-brief}.md`):** `lease run cpu` records the limits it set in `$LEASE_SET`, and a run inside another narrows only those, so a limit the command set itself stays even when it equals the outer share. For `swift test`, the last of `--parallel` and `--no-parallel` holds, so swift no longer gets a `--num-workers` it refuses. CTest isn't told to take `-j`: it runs one test at a time unless a project asks for more. These are the three follow-ups left open by 5.62.1's review.
 - **One rule for whether a task has a worktree, and three gaps around a cleared one (`scripts/run-watch`, `references/run-watch.md`):** a blank `"worktree"` counts as none everywhere; a cleared task's session log that can't be read gives one `blind` line on a wake, not first at `"finishing"`; a Codex log is found by its whole session ID, never a part of one; and `--update-watch` no longer warns when there was no worktree to clear.
 - Not reviewed yet.
 
