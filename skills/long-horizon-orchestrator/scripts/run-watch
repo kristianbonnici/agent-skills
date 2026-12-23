@@ -81,7 +81,8 @@ Each line starts with a word saying what it is:
                    conversation DB is found, and for the whole run for a task on another computer)
                    a running task whose session log this script can't read (a harness it doesn't
                    know, or a log or conversation DB it didn't find): it sees only that task's
-                   processes and files; or a task whose watch.json "computer" isn't this one
+                   processes and files; a task whose "worktree" was cleared and whose session log
+                   can't be read; or a task whose watch.json "computer" isn't this one
                    (watch.json's own "computer", else this Mac's LocalHostName) and isn't reached
                    over SSH (or wasn't this wake): it reads nothing of that task
   hog <pid>        a process started since the run began, not the run's, above 80% of a core for
@@ -1063,8 +1064,15 @@ def first_time(path: str) -> float | None:
     return None
 
 
+def worktree_of(task: dict) -> str:
+    """A task's worktree, or "" when it has none: the field is missing, null, blank or no string. The one place
+    that decides it, for the scans, the log lookups and --update-watch alike."""
+    wt = task.get("worktree")
+    return wt if isinstance(wt, str) and wt.strip() else ""
+
+
 def find_claude_log(task: dict, launched: float, procs: dict, cwd: dict, remembered: str | None):
-    if not task.get("worktree"):   # cleared at cleanup: only a log known to be the task's, never a guess by folder
+    if not worktree_of(task):   # cleared at cleanup: only a log known to be the task's, never a guess by folder
         named = glob.glob(os.path.join(glob.escape(os.path.join(claude_home(), "projects")), "*",
                                        glob.escape(str(task["session"])) + ".jsonl")) if task.get("session") else []
         return named[0] if len(named) == 1 else remembered if remembered and os.path.exists(remembered) else None
@@ -1085,14 +1093,18 @@ def find_claude_log(task: dict, launched: float, procs: dict, cwd: dict, remembe
     return min(dated)[1] if dated else None
 
 
+CODEX_LOG_PREFIX = re.compile(r"^rollout-(?:\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-)?")   # then the session's ID
+
+
 def find_codex_log(task: dict, launched: float, remembered: str | None):
     if remembered and os.path.exists(remembered):
         return remembered
-    if not task.get("worktree") and not task.get("session"):   # cleared at cleanup, and nothing else names its log
+    session = str(task.get("session") or "")
+    if not worktree_of(task) and not session:   # cleared at cleanup, and nothing else names its log
         return None
     root = os.path.join(codex_home(), "sessions")
-    want = os.path.realpath(task["worktree"]) if task.get("worktree") else None
-    found = []
+    want = os.path.realpath(worktree_of(task)) if worktree_of(task) else None
+    found, named = [], []   # by its folder; and those of them whose own session ID is the task's, never a part of one
     day = launched - 86400
     while day <= now() + 86400:
         folder = os.path.join(root, time.strftime("%Y/%m/%d", time.localtime(day)))
@@ -1105,7 +1117,8 @@ def find_codex_log(task: dict, launched: float, remembered: str | None):
             path = os.path.join(folder, name)
             if not name.endswith(".jsonl") or os.path.getmtime(path) < launched - 60:
                 continue
-            if task.get("session") and task["session"] not in name:
+            its_own = bool(session) and session in (name[:-len(".jsonl")], CODEX_LOG_PREFIX.sub("", name[:-len(".jsonl")]))
+            if not its_own and not want:
                 continue
             try:
                 with open(path, errors="replace") as f:
@@ -1117,8 +1130,8 @@ def find_codex_log(task: dict, launched: float, remembered: str | None):
                 continue
             started = parse_time(meta.get("timestamp")) or os.path.getmtime(path)
             if started >= launched - 120:
-                found.append((started, path))
-    return min(found)[1] if found else None
+                (named if its_own else found).append((started, path))
+    return min(named or found)[1] if named or found else None
 
 
 def t3_userdata() -> str:
@@ -2072,9 +2085,8 @@ def run_paths_for(watch: dict, run_dir: str, include_repo: bool = True, exclude_
     for tid, task in all_tasks.items():
         if tid in elsewhere:
             continue
-        wt = task.get("worktree")
-        if isinstance(wt, str) and wt.strip():
-            raw.append(wt.strip())
+        if worktree_of(task):
+            raw.append(worktree_of(task).strip())
     if include_repo and isinstance(watch, dict):
         repo = watch.get("repo")
         if isinstance(repo, str) and repo.strip():
@@ -3173,7 +3185,7 @@ def next_run_line(watch: dict, run_dir: str, active_siblings: list | None = None
     for t in active:
         v = tasks[t]
         there = v.get("computer") and str(v["computer"]).casefold() != here
-        cd = mine_repo if there else (common_dir(str(v.get("worktree") or "")) or mine_repo)
+        cd = mine_repo if there else (common_dir(worktree_of(v)) or mine_repo)
         if cd is None or cd == theirs:
             return None   # in its repository, or can't tell
     needs = [n for n in nxt.get("needs") or [] if isinstance(n, str)] if isinstance(nxt.get("needs"), list) else []
@@ -3419,14 +3431,14 @@ def canonical_ready_reason(value) -> str | None:
     return next((r for r in READY_REASONS if r.casefold() == said), None)
 
 
-def uncleaned_worktree_warnings(patch: dict, updated: dict) -> list[str]:
-    """L-WA4V: each merged task whose "worktree" the patch clears while it has no "cleaned": the cleanup reminder
+def uncleaned_worktree_warnings(patch: dict, before: dict, updated: dict) -> list[str]:
+    """L-WA4V: each merged task whose "worktree" the patch clears (it had one) while it has no "cleaned": the cleanup reminder
     needs that path, so it stops without anyone having said the cleanup is done."""
     touched = patch.get("tasks")
     return [f"task '{tid}' is merged and this clears its \"worktree\" without \"cleaned\", so its cleanup reminder stops: keep "
             "\"worktree\", and set \"cleaned\": \"<ISO time>\" once its cleanup is done"
-            for tid, tv in (touched.items() if isinstance(touched, dict) else ())
-            if isinstance(tv, dict) and "worktree" in tv and not str(tv["worktree"] or "").strip()
+            for tid in (touched if isinstance(touched, dict) else ())
+            if worktree_of(dict_tasks(before).get(tid) or {}) and not worktree_of(dict_tasks(updated).get(tid) or {})
             and (entry := dict_tasks(updated).get(tid)) is not None
             and entry.get("status") == "merged" and not entry.get("cleaned")]
 
@@ -3553,12 +3565,13 @@ def timed_tasks(local_tasks: dict) -> dict:
     """The local tasks whose times and report-backs are scanned (L-WA4V): any with a branch or a worktree. A cleanup
     that clears "worktree" never hides a task's merge, its report-back or its unfinalized review; only what reads
     the worktree itself (its commits, processes, files and cleanup reminder) needs that field."""
-    return {k: v for k, v in local_tasks.items() if v.get("branch") or v.get("worktree")}
+    return {k: v for k, v in local_tasks.items() if v.get("branch") or worktree_of(v)}
 
 
-def reports_from_logs(run_dir: str, watch: dict, tasks: dict, started: float, sessions: dict) -> tuple[dict, list[str]]:
-    """Each task's report-backs from its session log, found without processes, and the logs that couldn't be read."""
-    reports_by_task, unread = {}, []
+def reports_from_logs(run_dir: str, watch: dict, tasks: dict, started: float, sessions: dict) -> tuple[dict, dict[str, str]]:
+    """Each task's report-backs from its session log, found without processes, and why each log that couldn't be
+    read wasn't, by task."""
+    reports_by_task, unread = {}, {}
     for tid, task in tasks.items():
         kind = harness_kind(task)
         if kind not in ("claude", "codex"):   # no report-backs read from any other harness's log
@@ -3568,10 +3581,9 @@ def reports_from_logs(run_dir: str, watch: dict, tasks: dict, started: float, se
             if log and os.access(log, os.R_OK):
                 reports_by_task[tid] = read_session(kind, log, run_name(watch, run_dir), tid)[1]
             elif log:
-                unread.append(f"{tid}: its session log {log} can't be read, so its report-backs weren't scanned")
+                unread[tid] = f"its session log {log} can't be read, so its report-backs weren't scanned"
         except Exception as e:   # noqa: BLE001 — another program's file: a row of any shape fails this task alone
-            unread.append(f"{tid}: its session log couldn't be read ({type(e).__name__}: {e}), so its report-backs "
-                          "weren't scanned")
+            unread[tid] = f"its session log couldn't be read ({type(e).__name__}: {e}), so its report-backs weren't scanned"
     return reports_by_task, unread
 
 
@@ -3595,7 +3607,7 @@ def add_times(run_dir: str, watch: dict, tasks: dict, started: float, told: dict
         seen = set(told.get(tid, []))
         launched = parse_time(task.get("launched")) or started
         out = []
-        worktree = task.get("worktree")
+        worktree = worktree_of(task)
         if worktree and os.path.isdir(worktree):
             log, why = reflog(worktree, "HEAD")
             if why and os.path.exists(os.path.join(worktree, ".git")):   # a folder outside git has no commits
@@ -3693,7 +3705,7 @@ def times_before_finishing(run_dir: str, watch: dict) -> tuple[list[str], list[s
     if state_changed:
         save_state(state_path, state)
     review_cues = missing_review_lines(run_dir, lines)
-    return lines + review_cues + fc_cues, notes + misses + unread
+    return lines + review_cues + fc_cues, notes + misses + [f"{tid}: {why}" for tid, why in unread.items()]
 
 
 def on_computer(line: str, name: str) -> str:
@@ -3822,7 +3834,7 @@ def main(argv: list[str]) -> int:
                         print(f"run-watch: --update-watch expects task '{tid}' to be a JSON object or null", file=sys.stderr)
                         return 2
                     if tid not in existing_tasks:
-                        has_wt = isinstance(tv.get("worktree"), str) and bool(tv["worktree"].strip())
+                        has_wt = bool(worktree_of(tv))
                         has_thr = isinstance(tv.get("thread"), str) and bool(tv["thread"].strip())
                         if not (has_wt or has_thr):
                             print(f"run-watch: --update-watch refuses unknown task '{tid}' without 'worktree' or 'thread'", file=sys.stderr)
@@ -3863,7 +3875,7 @@ def main(argv: list[str]) -> int:
             except OSError as e:
                 print(f"run-watch: couldn't write {wpath}: {e}", file=sys.stderr)
                 return 1
-            for warning in uncleaned_worktree_warnings(patch, updated):
+            for warning in uncleaned_worktree_warnings(patch, cur or {}, updated):
                 print(f"run-watch: warning: {warning}", file=sys.stderr)
             if isinstance(patch.get("usage_marks"), dict):
                 valid_mk_set = set(valid_usage_mark_keys(run_abs, list(patch["usage_marks"])))
@@ -3959,7 +3971,7 @@ def main(argv: list[str]) -> int:
     for tid, task in elsewhere.items():
         if str(task["computer"]).casefold() in remote_names:
             remote_tasks[remote_names[str(task["computer"]).casefold()]][tid] = task
-    tasks = {k: v for k, v in all_tasks.items() if v.get("worktree") and k not in elsewhere}
+    tasks = {k: v for k, v in all_tasks.items() if worktree_of(v) and k not in elsewhere}
     started = run_started(watch, run_dir)
 
     # Each other computer reached over SSH is checked by its own run-watch while this one checks here.
@@ -4789,8 +4801,14 @@ def main(argv: list[str]) -> int:
     # Exact times for the ledger: commits, merges and report-backs not printed before.
     told = state.get("told", {})
     timed = timed_tasks(local_tasks)
-    reports_by_task.update(reports_from_logs(run_dir, watch, {k: v for k, v in timed.items() if k not in tasks},
-                                             started, sessions)[0])
+    cleared = {k: v for k, v in timed.items() if k not in tasks}
+    cleared_reports, cleared_unread = reports_from_logs(run_dir, watch, cleared, started, sessions)
+    reports_by_task.update(cleared_reports)
+    blind_told -= set(cleared_reports)
+    for tid, why in sorted(cleared_unread.items()):   # as for a task with its worktree: said once, until it can be read
+        if tid not in blind_told:
+            lines.append(f"blind {tid} ({cleared[tid].get('harness')}): {why}: read its thread for its report-back")
+            blind_told.add(tid)
     timed_lines, times_notes, merged_times, _ = add_times(run_dir, watch, timed, started, told, reports_by_task)
     lines.extend(timed_lines)
     lines.extend(missing_review_lines(run_dir, timed_lines))
