@@ -29,7 +29,7 @@ A command removes all it says below, not just what you listed, so describe that 
 | Bun | `bun pm cache rm` | Refuses to work outside a project. Run it from one, or remove `~/.bun/install/cache`, which is purely a cache. |
 | Cargo | Remove `~/.cargo/registry/cache` and `~/.cargo/registry/src` | Keep the index. |
 | Ollama | `ollama rm <model>` | Never delete from `~/.ollama/models/blobs`: blobs are shared between models. |
-| Docker | `docker image prune`, `docker builder prune` | Unused images, and the build cache. `docker system prune` also removes every stopped container and unused network, so a stopped container's data goes too: use it only when the owner chose that. All need Docker running; its disk is under "Virtual disks" below. |
+| Docker | `docker image prune`, `docker builder prune` | Unused images, and the build cache. `docker system prune` also removes every stopped container and unused network, so a stopped container's data goes too: use it only when the owner chose that. All need Docker running, and act on whichever engine is selected: name it ("The right engine" below). |
 | Hugging Face | Remove `~/.cache/huggingface/hub/models--<org>--<name>` | Each model is its own folder. An app may load from here: check first. |
 
 ## Shared stores
@@ -53,13 +53,15 @@ One file holds everything a tool's Linux machine, or a whole VM, keeps. On this 
 4. **Trim,** so the freed blocks leave the file: `sudo fstrim -av` inside the Linux machine. That `sudo` is the machine's, not the Mac's.
 5. **Stop the machine if you started it,** and measure the file with `du -k`.
 
-The commands come from the tools' own help (cua 0.31.18, with its Colima 0.10.3 and Lima 2.2.0; Lume 0.6.1; Docker 29.8) and, for the rest, their official documentation, read on 2026-12-23. Only the listings of cua, Colima and Lima were run while writing this, so check `--help` before you run another.
+**The right engine.** `docker` acts on whichever engine is selected, which can be another tool's or one on another computer, and `podman` likewise. `docker context ls` lists them: find the one whose endpoint is this tool's own socket under the home folder (Docker Desktop's is `desktop-linux`, OrbStack's `orbstack`, Colima's named after its profile), and give it in every command, for looking, rechecking and clearing alike: `docker --context <name> …`. For Podman, `podman system connection list` and `podman --connection <name> …`. If you can't tell which engine a disk belongs to, clear nothing in it.
+
+Versions these were written for: cua 0.31.18 (with Colima 0.10.3 and Lima 2.2.0), Lume 0.6.1, Docker 29.8. Check `--help` before you run one.
 
 | Tool, and its disk | Look inside | Clear, and what it removes | Start, stop and trim |
 |---|---|---|---|
 | **cua**, `~/.cua/runtimes/linux/vm/_lima/_disks/colima-cua/datadisk` | `cua cache du`, `cua cache ls`. "container engine not reachable" means its images were not counted | `cua cache prune --dry-run`, then `cua cache prune`: least recently used cache down to its budget, and orphans. `--all` removes every unused entry. Neither removes a sandbox or what one uses | See "cua's Linux machine" below |
-| **Docker Desktop**, `~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw` | `docker system df -v` | `docker image prune` removes untagged images, `-a` every image no container uses; `docker builder prune` the build cache. `docker volume prune` deletes data: only as an item of its own | `docker desktop start`, `docker desktop stop`. Shrinks after images are deleted, within minutes; `docker run --privileged --pid=host docker/desktop-reclaim-space` forces it. Lowering the disk's size in Settings deletes everything in it |
-| **Colima**, `~/.colima/_lima/` | `colima list`, then `docker system df -v` | Docker's commands above. `colima prune` removes only cached downloads; `colima delete --data` everything | `colima start`, `colima stop`. Trims when it starts, or `colima ssh -- sudo fstrim -av`; `-p <profile>` for another profile |
+| **Docker Desktop**, `~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw` | `docker system df -v` | `docker image prune` removes untagged images, `-a` every image no container uses; `docker builder prune` the build cache. `docker volume prune` deletes data: only as an item of its own | `docker desktop start`, `docker desktop stop`. Shrinks after images are deleted, within minutes; `docker --context desktop-linux run --rm --privileged --pid=host docker/desktop-reclaim-space` forces it. Lowering the disk's size in Settings deletes everything in it |
+| **Colima**, `~/.colima/_lima/` | `colima list`, then `docker system df -v` | Docker's commands above. `colima prune` removes only cached downloads; `colima delete --data` everything | `colima list` tells. `colima start --activate=false` (without it, Colima becomes Docker's selected engine), `colima stop`. Trims when it starts, or `colima ssh -- sudo fstrim -av`; `-p <profile>` for another profile |
 | **Lima**, `~/.lima/<instance>/`, `~/.lima/_disks/` | `limactl list`, `limactl disk list`; inside, `limactl shell <instance> df -h` | `limactl delete <instance>` and `limactl disk delete <disk>` remove all of it; `limactl prune` cached downloads | `limactl start <instance>`, `limactl stop <instance>`, `limactl shell <instance> sudo fstrim -av` |
 | **OrbStack**, `~/Library/Group Containers/HUAQ24HBR6.dev.orbstack/data/` | `orb list`, `docker system df -v` | Docker's commands above; `orb delete <machine>` a whole Linux machine | `orb start`, `orb stop`. Shrinks by itself |
 | **Podman machine**, `~/.local/share/containers/podman/machine/` | `podman machine list`, `podman system df -v` | `podman system prune` removes stopped containers, unused networks and untagged images, `--all` every unused image, `--volumes` data too; `podman machine rm <name>` the whole machine | `podman machine start`, `podman machine stop`, `podman machine ssh <name> sudo fstrim -av` (not in Podman's documentation, so measure) |
@@ -77,7 +79,7 @@ cua keeps its containers in a Colima machine of its own (profile `cua`) and stop
 To look, start the machine (its version folder's name changes with updates):
 
 ```sh
-r=~/.cua/runtimes/linux; c=$(ls -d "$r"/colima-*/ | tail -1)
+r=~/.cua/runtimes/linux; c=$(ls -d "$r"/colima-*/ | sort -V | tail -1); : "${c:?no Colima here}"
 cua_colima() { env HOME="$r/home" COLIMA_HOME="$r/vm" LIMA_HOME="$r/vm/_lima" PATH="${c}bin:${c}lima/bin:$PATH" "${c}bin/colima" "$@"; }
 cua_colima list                           # read-only: is it running?
 cua_colima start cua
