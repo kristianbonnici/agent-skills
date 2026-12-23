@@ -86,8 +86,8 @@ next check ("ready: T2 (waiting for merge window — wait for next merge window)
 lines wake the run when a "checkout dirty" ready task's integration checkout is now clean, when a "waiting
 on pending prerequisite" ready task has no active or queued tasks left (and none of its recorded "needs"
 prerequisites is still retryable), when all recorded tasks are terminal
-("action: all tasks terminal — ready for finish"; with tasks left in watch.json's "reserve", the line names them
-and the usage left, so a run with room doesn't end early unnoticed), or when keep-awake or usage-sampler is unexpectedly DOWN
+("action: all tasks terminal — ready for finish"; with tasks left in watch.json's "reserve" that aren't in "tasks", the line
+names them and the usage left, "unknown, read it live" for a window whose reading is old or that has reset since, so a run with room doesn't end early unnoticed), or when keep-awake or usage-sampler is unexpectedly DOWN
 while tasks are still running (if not already flagged by run-watch). While active (not "finishing" or
 "finished"), it also scans standalone complete settle records inside the run ledger's Events sections
 (<run directory>.md, even with --no-ledger; or the whole file if no level-2+ headings exist) for unresolved
@@ -152,6 +152,7 @@ WEEKLY_RESET_DROP = 20.0
 WEEKLY_JUMP_MIN_PREV = 10.0
 WEEKLY_JUMP_MIN_DROP = 5.0
 WEEKLY_RESET_ADVANCE_S = 12 * 3600
+USAGE_FRESH_S = 4500            # the sampler reads every provider at least hourly; an older reading says nothing of now
 FINAL_DAY_S = 86400
 FINAL_HOURS_S = 5 * 3600        # a weekly window's last 5 hours: its marks no longer bind (quota-recovery.md)
 # L-C8BB: when a run's expiring-peer line speaks (peer_launch_cues); which weeks are peers is watch.json's to say
@@ -1737,7 +1738,7 @@ RUN_WATCH_SHARED = ("MERGE_WINDOW_WAIT", "READY_REASONS", "canonical_ready_reaso
                     "WATCH_KEYS", "WATCH_KEY_HINTS", "USAGE_MARK_PROVIDERS", "USAGE_MARK_KEYS",
                     "USAGE_MARK_PROVIDER_ALIASES", "PEER_WEEKS", "json_type", "watch_key_hint", "observed_usage_mark_keys",
                     "valid_usage_mark_keys", "usage_mark_hint", "usage_mark_faults", "watch_key_faults",
-                    "task_weekly_windows", "watch_key_lines")
+                    "task_weekly_windows", "watch_key_lines", "reserve_ids")
 _RUN_WATCH = {}
 
 
@@ -1773,12 +1774,28 @@ def from_run_watch(name: str):
     return _RUN_WATCH[name]
 
 
-def reserve_left(watch: dict, reading: dict) -> str:
+def current_used(w, key_used: str, observed_at, newest, now_ts: float):
+    """A window's percent used if its reading still holds, else None: it is under USAGE_FRESH_S old, no newer one was
+    seen (newest), and the window hasn't reset since."""
+    used = w.get(key_used) if isinstance(w, dict) else None
+    if not finite_num(used) or not finite_num(observed_at) or now_ts - observed_at > USAGE_FRESH_S:
+        return None
+    resets_ts = parse_iso(w["resets_at"]) if isinstance(w.get("resets_at"), str) else None
+    if (finite_num(newest) and observed_at < newest) or w.get("reset") or w.get("reset_since_observed") or (
+            resets_ts is not None and resets_ts <= now_ts):
+        return None
+    return used
+
+
+def reserve_left(watch: dict, reading: dict, observed: dict) -> str:
     """What the "ready for finish" line adds when watch.json's "reserve" (ranked task IDs, launched while there is
-    room) still has tasks: them, and what is left of each of Claude's windows (the tasks' subscription) and of each
-    budget in "usage_marks". '' without a reserve, so a run that has none sees the plain line."""
-    reserve = watch.get("reserve")
-    names = [" ".join(str(t).split()) for t in reserve if isinstance(t, (str, int)) and str(t).strip()] if isinstance(reserve, list) else []
+    room) still has tasks that weren't launched: them, and what is left of each of Claude's windows (the tasks'
+    subscription) and of each budget in "usage_marks", "unknown" where the reading no longer holds (current_used).
+    '' without such a task, so a run that has none sees the plain line."""
+    try:
+        names = from_run_watch("reserve_ids")(watch)
+    except OSError:
+        names = []
     if not names:
         return ""
     marks = watch.get("usage_marks") if isinstance(watch.get("usage_marks"), dict) else {}
@@ -1787,11 +1804,13 @@ def reserve_left(watch: dict, reading: dict) -> str:
     for name, p in sorted(providers.items(), key=lambda item: (item[0] != "claude", item[0])):
         windows = p.get("windows") if isinstance(p, dict) and isinstance(p.get("windows"), dict) else {}
         for key, w in sorted(windows.items()):
-            used, mark = w.get(reading.get("used")) if isinstance(w, dict) else None, marks.get(f"{name}.{key}")
-            if finite_num(used) and (name == "claude" or finite_num(mark)):
-                left.append(f"{name} {key} {max(0, 100 - used):g}%"
-                            + (f" ({max(0, mark - used):g} of the run's budget)" if finite_num(mark) else ""))
-    return (f"; the reserve still has {', '.join(names)}; usage left: {', '.join(left) or 'no reading, run provider-usage'}; "
+            wkey, mark = f"{name}.{key}", marks.get(f"{name}.{key}")
+            if name != "claude" and not finite_num(mark):
+                continue
+            used = current_used(w, reading.get("used"), (reading.get("obs") or {}).get(wkey), observed.get(wkey), effective_now())
+            left.append(f"{name} {key} unknown, read it live" if used is None else f"{name} {key} {max(0, 100 - used):g}%"
+                        + (f" ({max(0, mark - used):g} of the run's budget)" if finite_num(mark) else ""))
+    return (f"; the reserve still has {', '.join(names)}; usage left: {', '.join(left) or 'unknown, read it live'}; "
             "launch the next one if there is room, else finish and say in the report why the rest wasn't run")
 
 
@@ -2160,7 +2179,7 @@ def main(argv):
             limits += peer_launch_cues(reading, usage_windows, usage_observed, tasks, running, peer_sent, effective_now(),
                                        peer_primary_weeks(watch))
         if READY_FOR_FINISH in action_cues:
-            action_cues[action_cues.index(READY_FOR_FINISH)] += reserve_left(watch, reading)
+            action_cues[action_cues.index(READY_FOR_FINISH)] += reserve_left(watch, reading, usage_observed)
         bits.append(usage_line)
         summary = ". ".join(bits) + "."
         release = [l for l in (release_line(watch),) if l]
