@@ -999,7 +999,7 @@ Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers
   table shows where to act, not that a choice will help. No gate has made one yet.
 → *review-gate 8.37.0, a trial: `check-next` asks for the author's `choice` before the next round. Its end is 30 gates
 with a choice (a gate with a return has 3.7 such blockers on average, so 30 blockers would be about 8 gates). Keep it
-only if fewer than about 40% of them stop; `review-records totals` counts both.*
+only if fewer than about 40% of them stop; `review-records totals` prints both ("With a choice").*
 
 ## Claude alone as the last resort of a Claude change (2026-12-23)
 
