@@ -12,7 +12,7 @@ Reviewers come from four families: Claude (`Opus 5.6` and `Sonnet 5.6` on `claud
 
 | Reviewer | `claudeAgent` | Antigravity's `claude_and_gpt_models` bucket |
 |---|---|---|
-| Opus | `Claude Opus 5.6` at `xhigh`, on every look | `Claude Opus 5.5` at `high`, on every look |
+| Opus | `Claude Opus 5.6`: `high` on first reads of the whole diff at every level (round 1, whole-diff fresh looks); `xhigh` on every later look, on visual looks, on Deep second opinions and when it launches as one of the Claude-only pair at Standard or Deep | `Claude Opus 5.5` at `high`, on every look |
 | Sonnet | `Claude Sonnet 5.6`: `xhigh` on first reads at Standard and Deep (round 1, whole-diff fresh looks, visual looks, Deep second opinions); `high` at Light and on every later look (round 2+ re-reviews, scoped fix-up looks, rebase looks, tag replies) | `Claude Sonnet 5.5` at `high`, on every look |
 
 Antigravity has no Claude 5.6, so a reviewer that moves to the other bucket changes version and level with it: `scripts/choose-reviewers` names the model each fallback launches, and [record.md](record.md) says how to record it. `Claude Haiku 5.5` (`high`) runs on `claudeAgent` only and is no part of this slot.
@@ -95,8 +95,8 @@ When an availability state holds ("Gemini" is the Gemini slot's model for the pl
 **Who reviews:** Claude Sonnet and a fresh Claude Opus (a new agent with the brief alone, whichever Claude model wrote the change; Sonnet is fresh too on a Sonnet change), at the version and level the Claude slot gives. A whole-diff fresh look (after a split or a rewrite) is a first read too, and goes to the same reviewers as the level's round 1.
 
 - **Light:** the Claude model you aren't, alone. Light's chain already ends there (Sonnet for an Opus, Fable or Haiku change, Opus for a Sonnet one), so nothing is added.
-- **Standard:** **Sonnet + fresh Opus, both on the full diff.** Mid-round, the one already running goes on and the other is launched.
-- **Deep:** **Sonnet (logic, security, failure paths) + fresh Opus (tests, docs, UX, project rules)**, the split of the Codex-short row, so mid-round both are already running and nobody is added.
+- **Standard:** **Sonnet + fresh Opus, both on the full diff.** Mid-round, the one already running goes on at its own level and the other is launched.
+- **Deep:** **Sonnet (logic, security, failure paths) + fresh Opus (tests, docs, UX, project rules)**, the split of the Codex-short row, so mid-round both are already running, each at its own level, and nobody is added.
 - **Later looks** need no rule of their own: the reviewers who found the fixed findings re-review, and the cross reviewer is the Claude model you aren't. Once another family has room again, the later looks go by its own rows, and what a reviewer those rows don't list found (at Standard, the fresh Opus) goes to their cross reviewer, a re-review and a tag question alike, as the script's rule says.
 
 **What doesn't change:** every other family still comes first, and a required free slot keeps its whole order and deadlines. Fable never reviews, a forbidden instance stays forbidden, and with both Claude buckets out there is still `no reviewer available`. Changes by Codex, Gemini or a free model never get this state.

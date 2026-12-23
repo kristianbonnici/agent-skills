@@ -968,6 +968,21 @@ Both flash models gained 5.5–7.1 percentage points and nearly doubled blockers
 
 → *review-gate 8.35.0 (owner, 2026-12-22, after `reviewer-benchmark` Set 1.13).*
 
+## Opus 5.6 at `high` on first reads of the whole diff (2026-12-23)
+
+`reviewer-benchmark` Set 1.14 ran each Claude 5.6 setup a second time over the same 16 changes (269 known defects, 30 blockers), to see how much of Set 1.13's difference between levels was chance:
+
+| `xhigh` against `high` | First pass | Second pass | Average (95% interval) |
+|---|---|---|---|
+| Claude Opus 5.6, defects found | +15 | −11.5 | +1.8 (−6.5 to +10) |
+| Claude Sonnet 5.6, defects found | ahead | ahead | +11.8 (2 to 21) |
+
+- **Opus moves to `high` there.** Its lead at `xhigh` didn't repeat, the blockers found were level, and `xhigh` took about 1.5 times the minutes and 55% more output tokens.
+- **Sonnet stays at `xhigh`,** which was ahead in both passes.
+- **Opus stays at `xhigh` elsewhere:** the set measures first reads of a whole diff, so it says nothing of later looks, visual looks or second opinions. The Claude-only pair stays too, as the one lineup with no other family to catch what it misses.
+
+→ *review-gate 8.37.0 (owner, 2026-12-23; replaces "`xhigh` on every look" above).*
+
 ## Claude alone as the last resort of a Claude change (2026-12-23)
 
 When Codex, Gemini and the free pool are all out, the gate used to stop, and a run whose tasks Claude writes stood still until a quota reset. The owner decided that Claude then reviews alone. `reviewer-benchmark` Set 1.13 (30 known blockers, 256 known defects) shows what the pair finds together against the pairs with a second family:
