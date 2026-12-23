@@ -60,9 +60,11 @@ DISK_SUFFIXES = (".qcow", ".qcow2", ".vhd", ".vhdx", ".vmdk", ".vdi", ".hds", ".
 MAYBE_DISK_SUFFIXES = (".raw", ".img", ".ext4")
 DISK_PACKAGES = (".sparsebundle", ".vmwarevm", ".pvm")  # folders that hold one disk in many files
 GROWING_FORMATS = (b"QFI\xfb", b"vhdxfile", b"conectix", b"KDMV", b"sprs", b"shdw")  # the length isn't the cap
-RAW_SIGNS = (  # where a partition table or file system says what it is
-    (510, b"\x55\xaa"), (512, b"EFI PART"), (32, b"NXSB"), (1080, b"\x53\xef"), (0, b"XFSB"), (65600, b"_BHRfS_M"),
+RAW_SIGNS = (  # where a partition table or file system says what it is: enough alone, however full the disk
+    (512, b"EFI PART"), (32, b"NXSB"), (0, b"XFSB"), (65600, b"_BHRfS_M"), (0, b"LUKS\xba\xbe"),
 )
+ISO_SIGN = (32769, b"CD001")  # an installer, which can carry a partition table too
+HEAD_BYTES = 66000
 NOT_DOWNLOADED = 0x40000000  # SF_DATALESS: reading such a file would download it
 DISKS_MARK = "# virtual disks measured"  # in a saved scan, so an older one isn't read as having had none
 TOOL_PARENTS = (  # the next folder names the tool
@@ -284,6 +286,41 @@ def large_files(sizes, home, floor_kb):
     return sorted(files, key=lambda item: (-item[0], item[1]))
 
 
+def is_raw_disk(head):
+    """Whether a file's first bytes are those of a whole disk or file system, however full it is."""
+    if head.startswith(ISO_SIGN[1], ISO_SIGN[0]):
+        return False
+    if any(head.startswith(sign, at) for at, sign in RAW_SIGNS):
+        return True
+
+    def number(at):
+        return int.from_bytes(head[at:at + 4], "little")
+
+    # these two have a sign of only two bytes, which any file may hold, so the fields around it must fit
+    if head[510:512] == b"\x55\xaa":  # a partition table: four entries, one of them with a type and a size
+        entries = range(446, 510, 16)
+        if all(head[at] in (0, 0x80) for at in entries) and any(head[at + 4] and number(at + 12) for at in entries):
+            return True
+    return head[1080:1082] == b"\x53\xef" and number(1024) > 0 and number(1048) <= 6 and number(1100) <= 1  # ext2 to ext4
+
+
+def first_bytes(path, limit):
+    """The start of a plain file on this Mac, or nothing: never through a link, from a pipe that
+    would block, or from a file reading would download."""
+    try:
+        opened = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return b""
+    with os.fdopen(opened, "rb") as handle:
+        try:
+            status = os.fstat(opened)
+            if not stat.S_ISREG(status.st_mode) or getattr(status, "st_flags", 0) & NOT_DOWNLOADED:
+                return b""
+            return handle.read(limit)
+        except OSError:
+            return b""
+
+
 def disk_cap(path, kb, status):
     """Whether this is a virtual disk, and its cap in KiB, None when its format doesn't tell us."""
     name = os.path.basename(path).lower()
@@ -293,18 +330,12 @@ def disk_cap(path, kb, status):
                 return True, int(plistlib.load(handle)["size"]) // 1024  # a sparse bundle says it here
         except Exception:  # other packages, or a damaged plist: plistlib raises many kinds
             return True, None
-    head = b""
-    if not getattr(status, "st_flags", 0) & NOT_DOWNLOADED:
-        try:
-            with open(path, "rb") as handle:
-                head = handle.read(66000)
-        except OSError:
-            pass
-    raw = any(head.startswith(sign, at) for at, sign in RAW_SIGNS)
+    head = first_bytes(path, HEAD_BYTES)
+    raw = is_raw_disk(head)
     growing = head.startswith(GROWING_FORMATS) or (name.endswith(DISK_SUFFIXES) and not raw)
     maybe = name.endswith(MAYBE_DISK_SUFFIXES)
     sparse = kb * 1024 < SPARSE * status.st_size
-    if not (growing or name in DISK_NAMES or name.endswith(DISK_SUFFIXES) or (raw and (sparse or maybe)) or (sparse and maybe)):
+    if not (raw or growing or name in DISK_NAMES or name.endswith(DISK_SUFFIXES) or (sparse and maybe)):
         return False, None
     if head.startswith(b"QFI\xfb"):
         return True, int.from_bytes(head[24:32], "big") // 1024
