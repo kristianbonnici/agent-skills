@@ -102,7 +102,12 @@ cua_colima stop cua                       # only if it was stopped before, and a
 
 cua's daemon stops a machine with no Space in it at its five-minute check, so a step may find it stopped: start it again. Never stop it while a Space runs (`cua sb ls`).
 
-**What fills it:** the warm pool. With `pool.auto` on (the default), cua prepares images so a new Linux Space opens at once, and makes them again each time the base image updates, which can be several times a day; the old ones stay while the cleanup can't see them. `cua config set pool.auto off` stops that. The cost: the first Linux Space takes a minute or two to start. `cua config list` shows the setting and where it comes from, and `cua config unset pool.auto` brings the default back.
+**What fills it:** two makers, each with its own switch. Turning one off leaves the other.
+
+- **The automatic pool.** With `pool.auto` on (the default), cua prepares images so a new Linux Space opens at once, and makes them again each time the base image updates, which can be several times a day; the old ones stay while the cleanup can't see them. `cua config set pool.auto off` turns it off, but cua's daemon was seen to keep the value it started with, so nothing changes until the daemon starts again. `cua config list` shows the saved value and where it comes from, not the one the daemon uses, and `cua config unset pool.auto` brings the default back.
+- **Cua Spaces' [Warm start](https://cua.ai/docs/spaces/guides/warm-start)** (read on 2026-12-23) keeps one hidden Linux Space ready whatever `pool.auto` says, with a saved copy of about 5.7 GB. It is always on and has no setting: only `CUA_WARM_START=0` in the daemon's own environment turns it off, which cua calls an emergency override. It gives the waiting Space back after 30 minutes without a new one, so the disk space, not the Space, is what stays.
+
+The cost of turning off either: the next Linux Space takes a minute or two to start. The daemon serves every Space and starts with Cua Spaces, so restart it only with no Space running (`cua sb ls`) and with the owner's yes; else the change waits for the next start. Record "not confirmed" until the daemon started after the change, and a later round finds no image and no hidden Space made since (`cua cache ls`, `cua sb ls`). A restart with `pool.auto` off alone doesn't do that: Warm start still makes its own.
 
 ## Editor extensions
 

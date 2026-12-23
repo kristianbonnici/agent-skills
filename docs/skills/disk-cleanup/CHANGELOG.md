@@ -1,5 +1,11 @@
 # disk-cleanup changelog
 
+## 2.1.1 (2026-12-23)
+
+- **A source counts as stopped only when the running service has the new value and a later look finds nothing new (`SKILL.md` §4 and §6, the Cleared entry; `L-FBLZ`):** reading a setting back shows what is saved, not what a service already running uses. Until then the record says "not confirmed", with what to look for. Why: a round turned off a tool's setting, read it back and reported the source stopped; the tool's daemon, up for days, kept the old value and made new images twice in the next hours.
+- **cua's Linux machine has two makers, not one (`references/macos.md`):** the automatic pool (`pool.auto`, seen to take effect only when cua's daemon starts) and Cua Spaces' Warm start, which is always on and has no setting. The claim that `pool.auto off` stops the filling was wrong: after a restart with it off, a warm Space still came back.
+- Not reviewed yet.
+
 ## 2.1.0 (2026-12-23)
 
 - `scripts/scan` lists virtual disks and VM images of 500 MB or more (`--min-mb`), `~/Library` and hidden folders included: what each uses on this Mac, its cap and how full that is, when it last changed, the tool its path names, and its change since the last scan of an earlier day. It knows them by name, extension or first bytes (a partition table or file system, however full the disk), not by product, so a disk from a tool nobody listed is found too, and disks kept in many files (sparse bundles, VMware and Parallels packages) count once. It starts nothing. A sandbox tool's private Linux machine had filled one sparse file with old generations of prepared images until a disk was full, and the scan had shown only one big folder.
