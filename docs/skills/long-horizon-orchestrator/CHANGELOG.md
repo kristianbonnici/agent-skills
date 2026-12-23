@@ -2,9 +2,9 @@
 
 ## 5.62.1 (2026-12-23)
 
-- **A cpu slot now holds a command's tests to its share of the cores, not only its build (`scripts/lease`, `references/machine.md`):** `lease run cpu` also sets the limits of Swift Testing, `cargo test`, CTest, Go and `pytest -n auto`, from one table beside the build limits, unless the command sets its own. Vitest, Playwright and Jest read no variable, so briefs pass them `$LEASE_JOBS` as an option.
+- **A cpu slot now holds a command's tests to its share of the cores, not only its build (`scripts/lease`, `references/{machine,task-brief}.md`):** `lease run cpu` also limits Swift Testing, `cargo test`, nextest, Go and `pytest -n auto`, from one table with the build limits, and the workers of `swift test --parallel`, unless the command sets its own. A test limit only holds back what a tool runs in parallel anyway, so CTest gets none; Vitest, Jest, Playwright and CTest take `$LEASE_JOBS` as an option. A run inside another keeps to the smaller share of the two, in every variable.
 - Why: `swift test --jobs 4` limits only the compiler. Two leased test runs with a share of 4 cores each used about 14 of 18, the load passed 57, and tests with time limits fail on a computer in that state. Measured on a small Swift package on a busy Mac: 3.7 cores without the limit, 2.5 at a limit of 6 and 2.2 at 4, with the same work done.
-- Tests in `tests/orchestrator-scripts-test` (`lease`): every limit at the share, a limit the command set, and none for other resources.
+- Tests in `tests/orchestrator-scripts-test` (`lease`): every limit at the share, a limit the command set (empty too), none for other resources, XCTest's workers, unequal nested shares both ways, and a check that no name in the table goes untested.
 
 ## 5.62.0 (2026-12-23)
 

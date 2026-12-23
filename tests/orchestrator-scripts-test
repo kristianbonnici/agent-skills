@@ -5,7 +5,7 @@
 set -eu
 # Run as a run's tasks must, inside `lease run cpu`, the outer lease's job caps would reach the leases
 # under test, which keep caps already set: start without them.
-unset MAKEFLAGS CARGO_BUILD_JOBS CMAKE_BUILD_PARALLEL_LEVEL SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH RUST_TEST_THREADS CTEST_PARALLEL_LEVEL GOMAXPROCS PYTEST_XDIST_AUTO_NUM_WORKERS LEASE_JOBS LEASE_REAL_SWIFT ANTIGRAVITY_CONVERSATIONS_DIR
+unset MAKEFLAGS CARGO_BUILD_JOBS CMAKE_BUILD_PARALLEL_LEVEL SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH RUST_TEST_THREADS NEXTEST_TEST_THREADS PYTEST_XDIST_AUTO_NUM_WORKERS GOMAXPROCS LEASE_JOBS LEASE_REAL_SWIFT ANTIGRAVITY_CONVERSATIONS_DIR
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 script_self="$script_dir/$(basename -- "$0")"
@@ -872,8 +872,7 @@ acquire5 A 2
 unset LEASE_IOREG
 
 # lease: "run cpu" starts its command at low priority with its parallel jobs capped at cores ÷ slots
-# (MAKEFLAGS, CARGO_BUILD_JOBS, CMAKE_BUILD_PARALLEL_LEVEL and the test tools' own limits unless set,
-# since a build limit doesn't hold a tool's tests, and a swift wrapper that adds
+# (the variables in JOB_VARIABLES unless set, and a swift wrapper that adds
 # --jobs unless the command names it); "jobs" sets the cap; other resources run as they are.
 mkdir -p "$run5/fakebin"
 printf '%s\n' '#!/bin/sh' 'echo "swift $*"' > "$run5/fakebin/swift"
@@ -897,13 +896,34 @@ printf '%s\n' '{"cpu": {"slots": 2, "max_minutes": 15, "jobs": 3}, "gpu": {"slot
 env -u MAKEFLAGS PATH="$run5/fakebin:$PATH" LEASE_CORES=8 "$lease5" run cpu --owner A -- sh -c 'echo "make $MAKEFLAGS"; swift build' > "$run5/cpu.out" 2>&1
 grep -q '^make -j3$' "$run5/cpu.out"
 grep -q '^swift build --jobs 3$' "$run5/cpu.out"
-limits='echo "tests ${SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH:-} ${RUST_TEST_THREADS:-} ${CTEST_PARALLEL_LEVEL:-} ${GOMAXPROCS:-} ${PYTEST_XDIST_AUTO_NUM_WORKERS:-} jobs ${LEASE_JOBS:-}"'
-PATH="$run5/fakebin:$PATH" LEASE_CORES=8 "$lease5" run cpu --owner A -- sh -c "$limits" > "$run5/cpu.out" 2>&1
-grep -q '^tests 3 3 3 3 3 jobs 3$' "$run5/cpu.out"          # tests are held to the share, not only builds
-PATH="$run5/fakebin:$PATH" LEASE_CORES=8 SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH=1 GOMAXPROCS=7 "$lease5" run cpu --owner A -- sh -c "$limits" > "$run5/cpu.out" 2>&1
-grep -q '^tests 1 3 3 7 3 jobs 3$' "$run5/cpu.out"          # a limit the command set stays
-PATH="$run5/fakebin:$PATH" "$lease5" run gpu --owner A -- sh -c "$limits" > "$run5/gpu.out" 2>&1
-grep -q '^tests      jobs $' "$run5/gpu.out"                # other resources run as they are
+# Tests are held to the share too, not only builds: every name in JOB_VARIABLES, each only if unset. A tool
+# that runs its tests one at a time (CTest) gets no variable, since that would start them in parallel.
+cat > "$run5/limits" <<'EOF'
+#!/bin/sh
+echo "make ${MAKEFLAGS-none} ${CARGO_BUILD_JOBS-none} ${CMAKE_BUILD_PARALLEL_LEVEL-none} tests ${SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH-none} ${RUST_TEST_THREADS-none} ${NEXTEST_TEST_THREADS-none} ${PYTEST_XDIST_AUTO_NUM_WORKERS-none} go ${GOMAXPROCS-none} ctest ${CTEST_PARALLEL_LEVEL-none} jobs ${LEASE_JOBS-none}"
+EOF
+chmod +x "$run5/limits"
+python3 - "$scripts/lease" "$run5/limits" "$0" <<'EOF'
+import ast, re, sys
+lease, limits, suite = (open(path, encoding="utf-8").read() for path in sys.argv[1:4])
+names = next({key.value for key in node.value.keys} for node in ast.parse(lease).body
+             if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "JOB_VARIABLES")
+shown = set(re.findall(r"\$\{([A-Z_]+)-none\}", limits)) - {"CTEST_PARALLEL_LEVEL", "LEASE_JOBS"}
+cleared = set(re.search(r"^unset (.*)$", suite, re.M).group(1).split())
+assert names == shown and names <= cleared, (names ^ shown, names - cleared)
+EOF
+PATH="$run5/fakebin:$PATH" LEASE_CORES=8 "$lease5" run cpu --owner A -- "$run5/limits" > "$run5/cpu.out" 2>&1
+grep -q '^make -j3 3 3 tests 3 3 3 3 go 1 ctest none jobs 3$' "$run5/cpu.out"
+PATH="$run5/fakebin:$PATH" LEASE_CORES=8 SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH=1 RUST_TEST_THREADS= GOMAXPROCS=7 "$lease5" run cpu --owner A -- "$run5/limits" > "$run5/cpu.out" 2>&1
+grep -q '^make -j3 3 3 tests 1  3 3 go 7 ctest none jobs 3$' "$run5/cpu.out"   # what the command set stays, empty too
+PATH="$run5/fakebin:$PATH" "$lease5" run gpu --owner A -- "$run5/limits" > "$run5/gpu.out" 2>&1
+grep -q '^make none none none tests none none none none go none ctest none jobs none$' "$run5/gpu.out"
+# swift test --parallel: XCTest's workers are held to the share as well, unless named; not without --parallel
+PATH="$run5/fakebin:$PATH" LEASE_CORES=8 "$lease5" run cpu --owner A -- sh -c 'swift test --parallel --filter A; swift test --parallel --num-workers 2; swift test --num-workers=2 --parallel -j 1; swift build --parallel' > "$run5/cpu.out" 2>&1
+grep -q '^swift test --jobs 3 --num-workers 3 --parallel --filter A$' "$run5/cpu.out"
+grep -q '^swift test --jobs 3 --parallel --num-workers 2$' "$run5/cpu.out"
+grep -q '^swift test --num-workers=2 --parallel -j 1$' "$run5/cpu.out"
+grep -q '^swift build --jobs 3 --parallel$' "$run5/cpu.out"
 env -u MAKEFLAGS PATH="$run5/fakebin:$PATH" "$lease5" run gpu --owner A -- sh -c 'echo "nice $(ps -o nice= -p $$) make [${MAKEFLAGS:-}]"; swift build' > "$run5/gpu.out" 2>&1
 grep -q "^nice *$base make \\[\\]\$" "$run5/gpu.out"
 grep -q '^swift build$' "$run5/gpu.out"
@@ -923,6 +943,17 @@ mkdir -p "$work/rel/other" && cp "$run5/leases.json" "$work/rel/other/leases.jso
 (cd "$work/rel" && env -u MAKEFLAGS PATH="$run5/fakebin:$PATH" LEASE_CORES=8 perl -e 'alarm 20; exec @ARGV' \
   "$lease5" run cpu --owner A --run relrun -- "$lease5" run cpu --owner B --run other -- swift build) > "$run5/other.out" 2>&1
 grep -q '^swift build --jobs 3$' "$run5/other.out"
+# nested runs with unequal shares keep to the smaller one, whichever is inside, in every variable; what the
+# command set for itself stays
+for pair in "9 4" "4 9"; do
+  printf '{"cpu": {"slots": 2, "jobs": %s}}\n' "${pair% *}" > "$work/rel/relrun/leases.json"
+  printf '{"cpu": {"slots": 2, "jobs": %s}}\n' "${pair#* }" > "$work/rel/other/leases.json"
+  (cd "$work/rel" && PATH="$run5/fakebin:$PATH" RUST_TEST_THREADS=7 perl -e 'alarm 20; exec @ARGV' \
+    "$lease5" run cpu --owner A --run relrun -- "$lease5" run cpu --owner B --run other -- sh -c '"$0"; swift build' "$run5/limits") > "$run5/unequal.out" 2>&1
+  grep -q '^make -j4 4 4 tests 4 7 4 4 go 2 ctest none jobs 4$' "$run5/unequal.out"
+  grep -q '^swift build --jobs 4$' "$run5/unequal.out"
+done
+cp "$run5/leases.json" "$work/rel/relrun/leases.json"
 # a wrapper whose real swift is itself stops at once instead of running itself
 (cd "$work/rel" && LEASE_REAL_SWIFT="$work/rel/relrun/locks/bin/swift" perl -e 'alarm 20; exec @ARGV' \
   "$work/rel/relrun/locks/bin/swift" build) > "$run5/self.out" 2>&1 && exit 1
